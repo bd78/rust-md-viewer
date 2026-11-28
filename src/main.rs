@@ -1,4 +1,5 @@
-// Documents, links and paths are hostile input: the viewer returns errors, it never panics (AGENTS.md, Rust rule 1).
+//! md-view: a read-only desktop viewer for Markdown, Mermaid, CSV, SVG and images.
+
 #![forbid(unsafe_code)]
 #![deny(
     clippy::unwrap_used,
@@ -9,14 +10,40 @@
     clippy::unreachable
 )]
 
-use std::io::Write;
+use md_view::app::ViewerApp;
+use md_view::cli::parse_args;
 use std::process::ExitCode;
 
-// A placeholder until the UI stack is chosen (AGENTS.md): it only says what it is.
 fn main() -> ExitCode {
-    // println! panics when stdout is closed or full; report a failed write instead.
-    let (name, version) = (md_view::config::APP_NAME, env!("CARGO_PKG_VERSION"));
-    match writeln!(std::io::stdout(), "{name} {version}") {
+    let args: Vec<String> = std::env::args().collect();
+    let parsed = match parse_args(args.into_iter().skip(1)) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if parsed.help {
+        println!(
+            "md-view {} — read-only document viewer",
+            env!("CARGO_PKG_VERSION")
+        );
+        println!("Usage: md-view [OPTIONS] [FILES...]");
+        return ExitCode::SUCCESS;
+    }
+
+    if parsed.version {
+        println!("md-view {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+
+    let native_options = eframe::NativeOptions::default();
+    let app = ViewerApp::new(parsed);
+
+    let res = eframe::run_native("md-view", native_options, Box::new(|_cc| Ok(Box::new(app))));
+
+    match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }
