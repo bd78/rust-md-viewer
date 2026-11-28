@@ -25,6 +25,7 @@ pub mod html;
 pub mod links;
 pub mod markdown_render;
 pub mod mermaid_render;
+pub mod security;
 pub mod shortcuts;
 pub mod tabs;
 pub mod watcher;
