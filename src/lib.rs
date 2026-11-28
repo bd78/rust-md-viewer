@@ -27,3 +27,4 @@ pub mod markdown_render;
 pub mod mermaid_render;
 pub mod tabs;
 pub mod watcher;
+pub mod zoom;
