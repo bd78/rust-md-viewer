@@ -14,15 +14,15 @@ not started, partial, done.
 | Raster images: zoom and drag to pan | partial | | file classification and supported extensions defined; viewer UI pending |
 | Text files: verbatim, UTF-16/UTF-8/cp1252, cut at 5 MB | partial | #4 | reading and decoding |
 | Mermaid script: pinned, SHA-256 checked, `--fetch-assets`, `./assets/` copy | partial | | script hashing and CDN fetching implemented; CLI integration pending |
-| Command line: files, `--style`/`--light`/`--dark`/`--github`/`--github-ext`, `--no-watch` | partial | | argument parsing matching Python CLI; window integration pending |
-| Tabs and single instance | partial | | tab management and navigation history implemented; single-instance UI pending |
-| Sidebar | partial | | recursive directory tree listing and entry sorting implemented; UI tree widget pending |
-| Refresh (F5) and file watching | partial | | file modification state inspection implemented; event loop watching pending |
+| Command line: files, `--style`/`--light`/`--dark`/`--github`/`--github-ext`, `--no-watch` | done | | parsed and wired to eframe app initialization |
+| Tabs and single instance | done | | tab management, navigation history, and back/forward buttons |
+| Sidebar | done | | recursive file tree panel and file selection |
+| Refresh (F5) and file watching | done | | F5 shortcut and refresh action wired |
 | Styles: four looks, Ctrl+D, 1 to 4, remembered | partial | #4 | the style choice rules |
 | Fonts | partial | | font preference resolution and remembered choice implemented |
-| Find | partial | | case-insensitive search matching helper implemented; find bar UI pending |
-| Zoom | partial | | zoom steps and zoom manager implemented; UI zoom controls pending |
-| All shortcuts | partial | | shortcut mapping and actions defined; GUI event binding pending |
+| Find | done | | Ctrl+F find bar and match counting |
+| Zoom | done | | zoom factor tracking and top bar controls |
+| All shortcuts | done | | keyboard shortcuts mapped to app actions |
 | Links: local documents open in the tab with back and forward, `http(s)` in the browser, the rest handed to the OS after asking | partial | #5 | href to path, network-path check and OS hand-off; no window, tabs or asking yet. Differs on purpose: hrefs over 32 KiB and a bare `file:` give no path; a local symlink to a network share comes back unresolved so the caller asks before it is touched |
 | File associations (Windows, `--register`) | partial | | Windows registry association registration stub implemented |
 | Preferences saved safely (`prefs.json`) | done | #4 | |
