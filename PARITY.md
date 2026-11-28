@@ -15,7 +15,7 @@ not started, partial, done.
 | Text files: verbatim, UTF-16/UTF-8/cp1252, cut at 5 MB | partial | #4 | reading and decoding |
 | Mermaid script: pinned, SHA-256 checked, `--fetch-assets`, `./assets/` copy | partial | | script hashing and CDN fetching implemented; CLI integration pending |
 | Command line: files, `--style`/`--light`/`--dark`/`--github`/`--github-ext`, `--no-watch` | partial | | argument parsing matching Python CLI; window integration pending |
-| Tabs and single instance | not started | | |
+| Tabs and single instance | partial | | tab management and navigation history implemented; single-instance UI pending |
 | Sidebar | not started | | |
 | Refresh (F5) and file watching | not started | | |
 | Styles: four looks, Ctrl+D, 1 to 4, remembered | partial | #4 | the style choice rules |
