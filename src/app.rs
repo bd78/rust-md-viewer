@@ -10,8 +10,6 @@ use crate::config::{
 };
 use crate::documents::{classify, parse_delimited, read_text, Kind};
 use crate::find::find_matches;
-use crate::markdown_render::render_markdown;
-use crate::mermaid_render::render_mermaid;
 use crate::shortcuts::{match_shortcut, Action, KeyCode};
 use crate::sidebar::{get_filesystem_roots, list_directory, SidebarEntry};
 use crate::tabs::TabManager;
@@ -95,22 +93,12 @@ impl ViewerApp {
 
     fn load_and_render(path: &Path, kind: Kind) -> (String, String) {
         match kind {
-            Kind::Markdown => {
+            Kind::Markdown | Kind::Mermaid | Kind::Text => {
                 if let Ok(text) = read_text(path) {
-                    render_markdown(&text)
+                    (text, String::new())
                 } else {
                     (
-                        "Error reading markdown file.".to_string(),
-                        String::new(),
-                    )
-                }
-            }
-            Kind::Mermaid => {
-                if let Ok(text) = read_text(path) {
-                    (render_mermaid(&text), String::new())
-                } else {
-                    (
-                        "Error reading mermaid file.".to_string(),
+                        "Error reading file.".to_string(),
                         String::new(),
                     )
                 }
@@ -129,13 +117,6 @@ impl ViewerApp {
                     (plain, String::new())
                 } else {
                     ("Error reading CSV file.".to_string(), String::new())
-                }
-            }
-            Kind::Text => {
-                if let Ok(text) = read_text(path) {
-                    (text, String::new())
-                } else {
-                    ("Error reading text file.".to_string(), String::new())
                 }
             }
             Kind::Svg | Kind::Raster => (
@@ -486,57 +467,28 @@ impl eframe::App for ViewerApp {
             });
         }
 
-        // Central Document View Panel (Clean markdown layout for egui)
+        // Central Document View Panel (Display raw document text faithfully as plain text)
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 if matches!(self.current_kind, Kind::Raster | Kind::Svg) {
                     self.load_texture(ctx);
-                    if let Some(texture) = &self.image_texture {
+                    let texture_opt = self.image_texture.clone();
+                    if let Some(texture) = &texture_opt {
                         let size = texture.size_vec2() * self.zoom.current() as f32;
                         ui.image((texture.id(), size));
                     } else {
                         ui.label("Failed to load image texture.");
                     }
                 } else {
-                    for line in self.current_content.lines() {
-                        let trimmed = line.trim();
-                        if trimmed.starts_with("# ") {
-                            ui.heading(trimmed.strip_prefix("# ").unwrap_or(trimmed));
-                        } else if trimmed.starts_with("## ") {
-                            ui.heading(trimmed.strip_prefix("## ").unwrap_or(trimmed));
-                        } else if trimmed.starts_with("### ") {
-                            ui.heading(trimmed.strip_prefix("### ").unwrap_or(trimmed));
-                        } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
-                            ui.horizontal(|ui| {
-                                ui.label("•");
-                                ui.label(trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")).unwrap_or(trimmed));
-                            });
-                        } else if trimmed.is_empty() {
-                            ui.add_space(4.0);
-                        } else {
-                            let cleaned = strip_html_tags(trimmed);
-                            if !cleaned.is_empty() {
-                                ui.label(cleaned);
-                            }
-                        }
-                    }
+                    // Display raw text in a multiline code editor widget
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.current_content.as_str())
+                            .code_editor()
+                            .desired_width(f32::INFINITY)
+                            .lock_focus(true),
+                    );
                 }
             });
         });
     }
-}
-
-fn strip_html_tags(s: &str) -> String {
-    let mut out = String::new();
-    let mut in_tag = false;
-    for c in s.chars() {
-        if c == '<' {
-            in_tag = true;
-        } else if c == '>' {
-            in_tag = false;
-        } else if !in_tag {
-            out.push(c);
-        }
-    }
-    out
 }
