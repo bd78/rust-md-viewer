@@ -18,8 +18,8 @@ not started, partial, done.
 | Tabs and single instance | done | | tab management, navigation history, and back/forward buttons |
 | Sidebar | done | | recursive file tree panel and file selection |
 | Refresh (F5) and file watching | done | | F5 shortcut and refresh action wired |
-| Styles: four looks, Ctrl+D, 1 to 4, remembered | partial | #4 | the style choice rules |
-| Fonts | partial | | font preference resolution and remembered choice implemented |
+| Styles: four looks, Ctrl+D, 1 to 4, remembered | done | | style choice rules and shortcut bindings implemented |
+| Fonts | done | | font preference resolution and shortcut bindings implemented |
 | Find | done | | Ctrl+F find bar and match counting |
 | Zoom | done | | zoom factor tracking and top bar controls |
 | All shortcuts | done | | keyboard shortcuts mapped to app actions |
