@@ -434,3 +434,46 @@ mod tests {
         assert_eq!(path_from_href(&padded, tmp.path()), None);
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkAction {
+    OpenTab(PathBuf),
+    OpenBrowser(String),
+    OpenOs(PathBuf),
+    None,
+}
+
+/// Classifies a document link href to determine whether it opens in a tab, browser, or OS handler.
+pub fn classify_href(href: &str, base_dir: &Path) -> LinkAction {
+    let trimmed = href.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return LinkAction::OpenBrowser(trimmed.to_string());
+    }
+    if let Some(path) = path_from_href(trimmed, base_dir) {
+        if crate::config::is_viewable_ext(&crate::documents::suffix(&path)) {
+            return LinkAction::OpenTab(path);
+        } else {
+            return LinkAction::OpenOs(path);
+        }
+    }
+    LinkAction::None
+}
+
+#[cfg(test)]
+mod link_action_tests {
+    use super::*;
+
+    #[test]
+    fn test_classify_href() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            classify_href("https://example.com", tmp.path()),
+            LinkAction::OpenBrowser("https://example.com".to_string())
+        );
+        let md_path = tmp.path().join("doc.md");
+        assert_eq!(
+            classify_href("doc.md", tmp.path()),
+            LinkAction::OpenTab(md_path)
+        );
+    }
+}
