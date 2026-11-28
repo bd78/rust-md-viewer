@@ -23,7 +23,7 @@ pub fn register_file_associations(app_path: &Path) -> io::Result<()> {
                     "/t",
                     "REG_SZ",
                     "/d",
-                    &format!(r#""{exe}" "%1""#),
+                    &format!(r#""{}" "%1""#, exe),
                     "/f",
                 ])
                 .output();

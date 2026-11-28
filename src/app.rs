@@ -33,7 +33,6 @@ pub struct ViewerApp {
     current_image_path: Option<PathBuf>,
     image_texture: Option<egui::TextureHandle>,
     _file_state: Option<FileState>,
-    sidebar_root: Option<PathBuf>,
     expanded_paths: HashSet<PathBuf>,
 }
 
@@ -90,7 +89,6 @@ impl ViewerApp {
             current_image_path,
             image_texture: None,
             _file_state,
-            sidebar_root,
             expanded_paths,
         }
     }
@@ -391,7 +389,6 @@ impl eframe::App for ViewerApp {
                 for (i, title) in tabs_list {
                     let selected = i == active_idx;
                     if ui.selectable_label(selected, title).clicked() {
-                        // Switch active tab
                         let target_path = self.tabs.tabs()[i].path.clone();
                         self.tabs.open_tab(target_path);
                         self.update_active_tab();
