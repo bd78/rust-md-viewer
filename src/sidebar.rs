@@ -1,5 +1,6 @@
-//! Sidebar file tree representation, recursive listing, and sorting.
+//! Sidebar file tree representation, recursive listing, sorting, and roots (Computer tree & Open docs).
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -8,11 +9,49 @@ pub struct SidebarEntry {
     pub path: PathBuf,
     pub name: String,
     pub is_dir: bool,
+    pub expanded: bool,
     pub children: Option<Vec<SidebarEntry>>,
 }
 
-pub fn list_directory_recursive(dir: &Path, max_depth: usize) -> Vec<SidebarEntry> {
-    if max_depth == 0 {
+/// Get filesystem roots (Home, Desktop, Documents, Downloads, and Windows logical drives or Unix root).
+pub fn get_filesystem_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+    {
+        roots.push(home.clone());
+        for sub in ["Desktop", "Documents", "Downloads"] {
+            let p = home.join(sub);
+            if p.is_dir() {
+                roots.push(p);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        for c in b'C'..=b'Z' {
+            let drive = format!("{}:\\", c as char);
+            let path = PathBuf::from(drive);
+            if path.is_dir() {
+                roots.push(path);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        roots.push(PathBuf::from("/"));
+    }
+    roots
+}
+
+pub fn list_directory(
+    dir: &Path,
+    expanded_paths: &HashSet<PathBuf>,
+    max_depth: usize,
+    current_depth: usize,
+) -> Vec<SidebarEntry> {
+    if current_depth >= max_depth {
         return Vec::new();
     }
     let mut entries = Vec::new();
@@ -30,8 +69,14 @@ pub fn list_directory_recursive(dir: &Path, max_depth: usize) -> Vec<SidebarEntr
             continue;
         }
         let is_dir = path.is_dir();
-        let children = if is_dir && max_depth > 1 {
-            Some(list_directory_recursive(&path, max_depth - 1))
+        let expanded = expanded_paths.contains(&path);
+        let children = if is_dir && expanded {
+            Some(list_directory(
+                &path,
+                expanded_paths,
+                max_depth,
+                current_depth + 1,
+            ))
         } else {
             None
         };
@@ -39,6 +84,7 @@ pub fn list_directory_recursive(dir: &Path, max_depth: usize) -> Vec<SidebarEntr
             path,
             name,
             is_dir,
+            expanded,
             children,
         });
     }

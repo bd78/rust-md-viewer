@@ -1,6 +1,7 @@
 //! eGUI application window and state container for rust-md-viewer (py-md-view parity).
 
 use eframe::egui;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::cli::Args;
@@ -12,7 +13,7 @@ use crate::find::find_matches;
 use crate::markdown_render::render_markdown;
 use crate::mermaid_render::render_mermaid;
 use crate::shortcuts::{match_shortcut, Action, KeyCode};
-use crate::sidebar::list_directory_recursive;
+use crate::sidebar::{get_filesystem_roots, list_directory, SidebarEntry};
 use crate::tabs::TabManager;
 use crate::watcher::FileState;
 use crate::zoom::ZoomManager;
@@ -33,6 +34,7 @@ pub struct ViewerApp {
     image_texture: Option<egui::TextureHandle>,
     _file_state: Option<FileState>,
     sidebar_root: Option<PathBuf>,
+    expanded_paths: HashSet<PathBuf>,
 }
 
 impl ViewerApp {
@@ -68,6 +70,11 @@ impl ViewerApp {
         let current_image_path =
             matches!(current_kind, Kind::Raster | Kind::Svg).then_some(file_path);
 
+        let mut expanded_paths = HashSet::new();
+        if let Some(ref root) = sidebar_root {
+            expanded_paths.insert(root.clone());
+        }
+
         Self {
             tabs,
             zoom: ZoomManager::new(),
@@ -84,6 +91,7 @@ impl ViewerApp {
             image_texture: None,
             _file_state,
             sidebar_root,
+            expanded_paths,
         }
     }
 
@@ -174,6 +182,46 @@ impl ViewerApp {
                     );
                     self.image_texture = Some(texture);
                 }
+            }
+        }
+    }
+
+    fn render_tree_entry(&mut self, ui: &mut egui::Ui, entry: &SidebarEntry) {
+        if entry.is_dir {
+            let id = ui.make_persistent_id(&entry.path);
+            let is_expanded = self.expanded_paths.contains(&entry.path);
+
+            let header_res = ui.horizontal(|ui| {
+                let arrow = if is_expanded { "▼" } else { "▶" };
+                if ui.small_button(arrow).clicked() {
+                    if is_expanded {
+                        self.expanded_paths.remove(&entry.path);
+                    } else {
+                        self.expanded_paths.insert(entry.path.clone());
+                    }
+                }
+                if ui.selectable_label(false, format!("📁 {}", entry.name)).clicked() {
+                    if is_expanded {
+                        self.expanded_paths.remove(&entry.path);
+                    } else {
+                        self.expanded_paths.insert(entry.path.clone());
+                    }
+                }
+            });
+
+            if is_expanded {
+                ui.indent(id, |ui| {
+                    let children = list_directory(&entry.path, &self.expanded_paths, 10, 0);
+                    for child in children {
+                        self.render_tree_entry(ui, &child);
+                    }
+                });
+            }
+            let _ = header_res;
+        } else {
+            if ui.selectable_label(false, format!("📄 {}", entry.name)).clicked() {
+                self.tabs.open_tab(entry.path.clone());
+                self.update_active_tab();
             }
         }
     }
@@ -339,38 +387,60 @@ impl eframe::App for ViewerApp {
                     .enumerate()
                     .map(|(i, t)| (i, t.title.clone()))
                     .collect();
+                let active_idx = self.tabs.active_index();
                 for (i, title) in tabs_list {
-                    let selected = i == self.tabs.active_index();
+                    let selected = i == active_idx;
                     if ui.selectable_label(selected, title).clicked() {
-                        // Switch tab
+                        // Switch active tab
+                        let target_path = self.tabs.tabs()[i].path.clone();
+                        self.tabs.open_tab(target_path);
+                        self.update_active_tab();
                     }
                 }
             });
         });
 
-        // Sidebar Panel: Open Documents (top) + File Explorer (below)
+        // Sidebar Panel: Open Documents (top) + Real File Explorer (below)
         if self.sidebar_open {
             egui::SidePanel::left("sidebar_panel").show(ctx, |ui| {
                 ui.heading("Open Documents");
-                for (i, tab) in self.tabs.tabs().iter().enumerate() {
-                    let selected = i == self.tabs.active_index();
-                    if ui.selectable_label(selected, &tab.title).clicked() {
-                        // Switch active tab
-                    }
-                }
-                ui.separator();
-                ui.heading("File Explorer");
-                if let Some(root) = &self.sidebar_root.clone() {
-                    let entries = list_directory_recursive(root, 2);
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        for entry in entries {
-                            if ui.selectable_label(false, &entry.name).clicked() && !entry.is_dir {
-                                self.tabs.open_tab(entry.path.clone());
-                                self.update_active_tab();
-                            }
+                let tabs_snapshot: Vec<_> = self
+                    .tabs
+                    .tabs()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| (i, t.title.clone(), t.path.clone()))
+                    .collect();
+                let active_idx = self.tabs.active_index();
+                for (i, title, path) in tabs_snapshot {
+                    let selected = i == active_idx;
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(selected, title).clicked() {
+                            self.tabs.open_tab(path);
+                            self.update_active_tab();
+                        }
+                        if ui.small_button("×").clicked() {
+                            self.tabs.close_tab(i);
+                            self.update_active_tab();
                         }
                     });
                 }
+
+                ui.separator();
+                ui.heading("File Explorer");
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let roots = get_filesystem_roots();
+                    for root in roots {
+                        let root_entry = SidebarEntry {
+                            path: root.clone(),
+                            name: root.to_string_lossy().into_owned(),
+                            is_dir: true,
+                            expanded: self.expanded_paths.contains(&root),
+                            children: None,
+                        };
+                        self.render_tree_entry(ui, &root_entry);
+                    }
+                });
             });
         }
 
