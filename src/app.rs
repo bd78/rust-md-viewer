@@ -26,6 +26,9 @@ pub struct ViewerApp {
     find_query: String,
     current_content: String,
     current_toc: String,
+    current_kind: Kind,
+    current_image_path: Option<PathBuf>,
+    image_texture: Option<egui::TextureHandle>,
     _file_state: Option<FileState>,
     sidebar_root: Option<PathBuf>,
 }
@@ -58,7 +61,10 @@ impl ViewerApp {
         let tabs = TabManager::new(file_path.clone());
         let _file_state = Some(FileState::inspect(&file_path));
 
-        let (current_content, current_toc) = Self::load_and_render(&file_path);
+        let current_kind = classify(&file_path);
+        let (current_content, current_toc) = Self::load_and_render(&file_path, current_kind);
+        let current_image_path =
+            matches!(current_kind, Kind::Raster | Kind::Svg).then_some(file_path);
 
         Self {
             tabs,
@@ -71,13 +77,16 @@ impl ViewerApp {
             find_query: String::new(),
             current_content,
             current_toc,
+            current_kind,
+            current_image_path,
+            image_texture: None,
             _file_state,
             sidebar_root,
         }
     }
 
-    fn load_and_render(path: &Path) -> (String, String) {
-        match classify(path) {
+    fn load_and_render(path: &Path, kind: Kind) -> (String, String) {
+        match kind {
             Kind::Markdown => {
                 if let Ok(text) = read_text(path) {
                     render_markdown(&text)
@@ -117,23 +126,47 @@ impl ViewerApp {
                     ("<p>Error reading text file.</p>".to_string(), String::new())
                 }
             }
-            Kind::Svg | Kind::Raster => {
-                let path_str = path.to_string_lossy();
-                (
-                    format!(r#"<div class="image-view"><img src="{}"/></div>"#, path_str),
-                    String::new(),
-                )
-            }
+            Kind::Svg | Kind::Raster => (
+                format!(
+                    "<div class=\"image-view\">Raster/SVG image: {}</div>",
+                    path.display()
+                ),
+                String::new(),
+            ),
         }
     }
 
     fn update_active_tab(&mut self) {
         if let Some(tab) = self.tabs.active_tab() {
             let path = tab.path.clone();
-            let (content, toc) = Self::load_and_render(&path);
+            let kind = classify(&path);
+            let (content, toc) = Self::load_and_render(&path, kind);
             self.current_content = content;
             self.current_toc = toc;
+            self.current_kind = kind;
+            self.current_image_path =
+                matches!(kind, Kind::Raster | Kind::Svg).then_some(path.clone());
+            self.image_texture = None; // Reset texture to reload on demand
             self._file_state = Some(FileState::inspect(&path));
+        }
+    }
+
+    fn load_texture(&mut self, ctx: &egui::Context) {
+        if self.image_texture.is_none() {
+            if let Some(path) = &self.current_image_path {
+                if let Ok(img) = image::open(path) {
+                    let rgba = img.to_rgba8();
+                    let size = [rgba.width() as usize, rgba.height() as usize];
+                    let pixels = rgba.into_raw();
+                    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, &pixels);
+                    let texture = ctx.load_texture(
+                        path.to_string_lossy(),
+                        color_image,
+                        egui::TextureOptions::default(),
+                    );
+                    self.image_texture = Some(texture);
+                }
+            }
         }
     }
 }
@@ -271,7 +304,17 @@ impl eframe::App for ViewerApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.label(&self.current_content);
+                if matches!(self.current_kind, Kind::Raster | Kind::Svg) {
+                    self.load_texture(ctx);
+                    if let Some(texture) = &self.image_texture {
+                        let size = texture.size_vec2() * self.zoom.current() as f32;
+                        ui.image((texture.id(), size));
+                    } else {
+                        ui.label("Failed to load image texture.");
+                    }
+                } else {
+                    ui.label(&self.current_content);
+                }
             });
         });
     }
