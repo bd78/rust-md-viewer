@@ -172,6 +172,14 @@ pub fn resolve_style(requested: Option<&str>, prefs: &Prefs) -> &'static str {
     DEFAULT_STYLE
 }
 
+/// Resolved CSV alignment preference (defaults to true).
+pub fn resolve_csv_aligned(prefs: &Prefs) -> bool {
+    prefs
+        .get("csv_aligned")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,6 +209,13 @@ mod tests {
             resolve_style(Some("neon"), &prefs(json!({"style": 3}))),
             DEFAULT_STYLE
         );
+    }
+
+    #[test]
+    fn csv_alignment_preference() {
+        assert!(resolve_csv_aligned(&Prefs::new()));
+        assert!(resolve_csv_aligned(&prefs(json!({"csv_aligned": true}))));
+        assert!(!resolve_csv_aligned(&prefs(json!({"csv_aligned": false}))));
     }
 
     #[test]

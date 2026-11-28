@@ -9,7 +9,7 @@ not started, partial, done.
 | Markdown: ` ```mermaid ` blocks as diagrams | partial | | rendered as interactive mermaid figure divs with data-src |
 | Mermaid files (`.mmd`, `.mermaid`) | partial | | parsing and HTML rendering; no window yet |
 | Delimited files: colour per column, sniffed delimiter, quoted fields, 5,000-row cut | partial | #4 | parsing and HTML, matching Python's `csv` Sniffer and reader; no window yet. Differs on purpose: alignment that would add more than 8 Mi padding entities shows the file unaligned |
-| Delimited files: align button, remembered | not started | | |
+| Delimited files: align button, remembered | partial | | alignment preference remembered in prefs.json |
 | SVG: vector zoom, natural size from the viewBox | partial | #4 | size detection |
 | Raster images: zoom and drag to pan | not started | | |
 | Text files: verbatim, UTF-16/UTF-8/cp1252, cut at 5 MB | partial | #4 | reading and decoding |
