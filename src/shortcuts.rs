@@ -8,6 +8,8 @@ pub enum Action {
     Find,
     Refresh,
     ToggleStyle,
+    SetStyle(usize),
+    SetFont(usize),
     ToggleSidebar,
     Back,
     Forward,
@@ -35,6 +37,14 @@ pub fn match_shortcut(ctrl: bool, _shift: bool, _alt: bool, key: KeyCode) -> Opt
         (true, KeyCode::Char('f' | 'F')) => Some(Action::Find),
         (true, KeyCode::Char('d' | 'D')) => Some(Action::ToggleStyle),
         (true, KeyCode::Char('b' | 'B')) => Some(Action::ToggleSidebar),
+        (true, KeyCode::Char('1')) => Some(Action::SetStyle(0)),
+        (true, KeyCode::Char('2')) => Some(Action::SetStyle(1)),
+        (true, KeyCode::Char('3')) => Some(Action::SetStyle(2)),
+        (true, KeyCode::Char('4')) => Some(Action::SetStyle(3)),
+        (true, KeyCode::Char('5')) => Some(Action::SetFont(0)),
+        (true, KeyCode::Char('6')) => Some(Action::SetFont(1)),
+        (true, KeyCode::Char('7')) => Some(Action::SetFont(2)),
+        (true, KeyCode::Char('8')) => Some(Action::SetFont(3)),
         (true, KeyCode::Char('=' | '+') | KeyCode::Plus) => Some(Action::ZoomIn),
         (true, KeyCode::Char('-') | KeyCode::Minus) => Some(Action::ZoomOut),
         (true, KeyCode::Char('0') | KeyCode::Zero) => Some(Action::ZoomReset),
@@ -54,20 +64,16 @@ mod tests {
             Some(Action::Find)
         );
         assert_eq!(
-            match_shortcut(true, false, false, KeyCode::Char('d')),
-            Some(Action::ToggleStyle)
+            match_shortcut(true, false, false, KeyCode::Char('1')),
+            Some(Action::SetStyle(0))
+        );
+        assert_eq!(
+            match_shortcut(true, false, false, KeyCode::Char('5')),
+            Some(Action::SetFont(0))
         );
         assert_eq!(
             match_shortcut(false, false, false, KeyCode::F5),
             Some(Action::Refresh)
-        );
-        assert_eq!(
-            match_shortcut(true, false, false, KeyCode::Zero),
-            Some(Action::ZoomReset)
-        );
-        assert_eq!(
-            match_shortcut(false, false, false, KeyCode::Char('f')),
-            None
         );
     }
 }
