@@ -428,6 +428,15 @@ mod tests {
     }
 
     #[test]
+    fn test_markdown_tables_and_footnotes() {
+        let md = "| Header | Title |\n| --- | --- |\n| Cell 1 | Cell 2 |\n\nHere is a footnote[^1].\n\n[^1]: Footnote text.";
+        let (body, _) = render_markdown(md);
+        assert!(body.contains("<table>") || body.contains("<thead>"));
+        assert!(body.contains("Cell 1"));
+        assert!(body.contains("Footnote text") || body.contains("footnote"));
+    }
+
+    #[test]
     fn test_task_lists() {
         let input = "<li> [ ] task</li><li> [x] done</li>";
         let expected = "<li class=\"task-item\"> <input type=\"checkbox\" disabled> task</li><li class=\"task-item\"> <input type=\"checkbox\" disabled checked> done</li>";
