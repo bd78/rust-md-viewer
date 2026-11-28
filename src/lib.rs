@@ -16,6 +16,7 @@
     )
 )]
 
+pub mod app;
 pub mod assets;
 pub mod cli;
 pub mod config;
@@ -27,6 +28,7 @@ pub mod markdown_render;
 pub mod mermaid_render;
 pub mod security;
 pub mod shortcuts;
+pub mod sidebar;
 pub mod tabs;
 pub mod watcher;
 pub mod zoom;
