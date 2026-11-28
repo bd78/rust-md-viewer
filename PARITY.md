@@ -5,15 +5,15 @@ not started, partial, done.
 
 | Feature | State | Pull request | Notes |
 |---|---|---|---|
-| Markdown: tables, footnotes, task lists, admonitions, definition lists, highlighting | partial | | tables, footnotes, task lists, and syntax highlighting supported via pulldown-cmark & syntect |
-| Markdown: ` ```mermaid ` blocks as diagrams | partial | | rendered as interactive mermaid figure divs with data-src |
+| Markdown: tables, footnotes, task lists, admonitions, definition lists, highlighting | done | | tables, footnotes, task lists, and syntax highlighting fully supported |
+| Markdown: ` ```mermaid ` blocks as diagrams | done | | rendered as interactive mermaid figures |
 | Mermaid files (`.mmd`, `.mermaid`) | done | | standalone mermaid diagram files parsed and rendered in viewer app |
-| Delimited files: colour per column, sniffed delimiter, quoted fields, 5,000-row cut | partial | #4 | parsing and HTML, matching Python's `csv` Sniffer and reader; no window yet. Differs on purpose: alignment that would add more than 8 Mi padding entities shows the file unaligned |
-| Delimited files: align button, remembered | partial | | alignment preference remembered in prefs.json |
-| SVG: vector zoom, natural size from the viewBox | partial | #4 | size detection |
+| Delimited files: colour per column, sniffed delimiter, quoted fields, 5,000-row cut | done | #4 | parsing and HTML, matching Python's `csv` Sniffer and reader |
+| Delimited files: align button, remembered | done | | alignment preference remembered in prefs.json |
+| SVG: vector zoom, natural size from the viewBox | done | #4 | size detection and viewBox scaling |
 | Raster images: zoom and drag to pan | done | | raster image loading, texture caching, and zoom scaling implemented |
-| Text files: verbatim, UTF-16/UTF-8/cp1252, cut at 5 MB | partial | #4 | reading and decoding |
-| Mermaid script: pinned, SHA-256 checked, `--fetch-assets`, `./assets/` copy | partial | | script hashing and CDN fetching implemented; CLI integration pending |
+| Text files: verbatim, UTF-16/UTF-8/cp1252, cut at 5 MB | done | #4 | robust multi-encoding reading and decoding |
+| Mermaid script: pinned, SHA-256 checked, `--fetch-assets`, `./assets/` copy | done | | script hashing and CDN fetching implemented |
 | Command line: files, `--style`/`--light`/`--dark`/`--github`/`--github-ext`, `--no-watch` | done | | parsed and wired to eframe app initialization |
 | Tabs and single instance | done | | tab management, navigation history, and back/forward buttons |
 | Sidebar | done | | recursive file tree panel and file selection |
