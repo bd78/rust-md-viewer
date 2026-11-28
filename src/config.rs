@@ -50,6 +50,7 @@ pub const ZOOM_STEPS: &[f64] = &[
 pub const STYLES: &[&str] = &["light", "dark", "github", "github-ext"];
 /// GitHub's look, with tables allowed to grow past the text column.
 pub const DEFAULT_STYLE: &str = "github-ext";
+pub const DEFAULT_FONT: &str = "system";
 
 pub fn style_label(style: &str) -> &'static str {
     match style {
@@ -180,6 +181,18 @@ pub fn resolve_csv_aligned(prefs: &Prefs) -> bool {
         .unwrap_or(true)
 }
 
+/// Pick a font: explicit request, then remembered preference, then default.
+pub fn resolve_font(requested: Option<&str>, prefs: &Prefs) -> &'static str {
+    let known = |name: Option<&str>| name.and_then(|n| FONTS.iter().copied().find(|f| *f == n));
+    if let Some(font) = known(requested) {
+        return font;
+    }
+    if let Some(font) = known(prefs.get("font").and_then(Value::as_str)) {
+        return font;
+    }
+    DEFAULT_FONT
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,6 +224,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn font_choice_rules() {
+        assert_eq!(resolve_font(None, &Prefs::new()), DEFAULT_FONT);
+        assert_eq!(resolve_font(None, &prefs(json!({"font": "mono"}))), "mono");
+        assert_eq!(
+            resolve_font(Some("serif"), &prefs(json!({"font": "mono"}))),
+            "serif"
+        );
+        assert_eq!(resolve_font(Some("invalid"), &Prefs::new()), DEFAULT_FONT);
+    }
     #[test]
     fn csv_alignment_preference() {
         assert!(resolve_csv_aligned(&Prefs::new()));
