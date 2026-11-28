@@ -17,7 +17,7 @@ not started, partial, done.
 | Command line: files, `--style`/`--light`/`--dark`/`--github`/`--github-ext`, `--no-watch` | partial | | argument parsing matching Python CLI; window integration pending |
 | Tabs and single instance | partial | | tab management and navigation history implemented; single-instance UI pending |
 | Sidebar | not started | | |
-| Refresh (F5) and file watching | not started | | |
+| Refresh (F5) and file watching | partial | | file modification state inspection implemented; event loop watching pending |
 | Styles: four looks, Ctrl+D, 1 to 4, remembered | partial | #4 | the style choice rules |
 | Fonts | not started | | |
 | Find | not started | | |
