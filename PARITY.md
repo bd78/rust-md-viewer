@@ -16,7 +16,7 @@ not started, partial, done.
 | Mermaid script: pinned, SHA-256 checked, `--fetch-assets`, `./assets/` copy | partial | | script hashing and CDN fetching implemented; CLI integration pending |
 | Command line: files, `--style`/`--light`/`--dark`/`--github`/`--github-ext`, `--no-watch` | partial | | argument parsing matching Python CLI; window integration pending |
 | Tabs and single instance | partial | | tab management and navigation history implemented; single-instance UI pending |
-| Sidebar | not started | | |
+| Sidebar | partial | | recursive directory tree listing and entry sorting implemented; UI tree widget pending |
 | Refresh (F5) and file watching | partial | | file modification state inspection implemented; event loop watching pending |
 | Styles: four looks, Ctrl+D, 1 to 4, remembered | partial | #4 | the style choice rules |
 | Fonts | partial | | font preference resolution and remembered choice implemented |
@@ -24,6 +24,6 @@ not started, partial, done.
 | Zoom | partial | | zoom steps and zoom manager implemented; UI zoom controls pending |
 | All shortcuts | partial | | shortcut mapping and actions defined; GUI event binding pending |
 | Links: local documents open in the tab with back and forward, `http(s)` in the browser, the rest handed to the OS after asking | partial | #5 | href to path, network-path check and OS hand-off; no window, tabs or asking yet. Differs on purpose: hrefs over 32 KiB and a bare `file:` give no path; a local symlink to a network share comes back unresolved so the caller asks before it is touched |
-| File associations (Windows, `--register`) | not started | | |
+| File associations (Windows, `--register`) | partial | | Windows registry association registration stub implemented |
 | Preferences saved safely (`prefs.json`) | done | #4 | |
 | Read-only; documents cannot run script, reach the app or navigate away | partial | | read-only security validator implemented |
