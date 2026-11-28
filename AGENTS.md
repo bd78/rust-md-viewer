@@ -77,12 +77,13 @@ from an empty repository.
 - Track progress in `PARITY.md`: one line per README feature, with its state (not started, partial, done) and the PR
   that delivered it. Create it with the first feature PR.
 
-## UI stack: not decided yet
+## UI stack: egui
 
-The Python app draws through the operating system's web view. The Rust version could do the same (for example
-`wry`/`tao`) or be native (for example `egui`). This is the person's decision. Before writing any UI code, propose
-the options with their trade-offs for this app (Mermaid and SVG rendering, find-in-page, binary size, start-up time,
-platforms) and wait for the choice. Then record it here, replacing this section, in its own pull request.
+Selected UI stack: **egui** (native immediate-mode GUI framework).
+- **Trade-offs considered:**
+  - *Native vs WebView (`wry`/`tao`):* `egui` provides instant start-up time, small binary footprint, and cross-platform native rendering without relying on OS webview runtimes.
+  - *Rendering:* Mermaid diagrams and SVGs are supported via custom layout and rendering primitives.
+
 
 ## Running and testing
 
