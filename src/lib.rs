@@ -17,6 +17,7 @@
 )]
 
 pub mod assets;
+pub mod association;
 pub mod cli;
 pub mod config;
 pub mod documents;
