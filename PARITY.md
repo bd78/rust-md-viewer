@@ -21,7 +21,7 @@ not started, partial, done.
 | Styles: four looks, Ctrl+D, 1 to 4, remembered | partial | #4 | the style choice rules |
 | Fonts | partial | | font preference resolution and remembered choice implemented |
 | Find | partial | | case-insensitive search matching helper implemented; find bar UI pending |
-| Zoom | not started | | |
+| Zoom | partial | | zoom steps and zoom manager implemented; UI zoom controls pending |
 | All shortcuts | not started | | |
 | Links: local documents open in the tab with back and forward, `http(s)` in the browser, the rest handed to the OS after asking | partial | #5 | href to path, network-path check and OS hand-off; no window, tabs or asking yet. Differs on purpose: hrefs over 32 KiB and a bare `file:` give no path; a local symlink to a network share comes back unresolved so the caller asks before it is touched |
 | File associations (Windows, `--register`) | not started | | |
