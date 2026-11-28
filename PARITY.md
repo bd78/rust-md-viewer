@@ -19,7 +19,7 @@ not started, partial, done.
 | Sidebar | not started | | |
 | Refresh (F5) and file watching | partial | | file modification state inspection implemented; event loop watching pending |
 | Styles: four looks, Ctrl+D, 1 to 4, remembered | partial | #4 | the style choice rules |
-| Fonts | not started | | |
+| Fonts | partial | | font preference resolution and remembered choice implemented |
 | Find | not started | | |
 | Zoom | not started | | |
 | All shortcuts | not started | | |
