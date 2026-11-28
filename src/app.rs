@@ -8,7 +8,7 @@ use crate::cli::Args;
 use crate::config::{
     font_label, load_prefs, prefs_path, resolve_font, resolve_style, style_label, FONTS, STYLES,
 };
-use crate::documents::{classify, parse_delimited, read_text, render_delimited, Kind};
+use crate::documents::{classify, parse_delimited, read_text, Kind};
 use crate::find::find_matches;
 use crate::markdown_render::render_markdown;
 use crate::mermaid_render::render_mermaid;
@@ -100,7 +100,7 @@ impl ViewerApp {
                     render_markdown(&text)
                 } else {
                     (
-                        "<p>Error reading markdown file.</p>".to_string(),
+                        "Error reading markdown file.".to_string(),
                         String::new(),
                     )
                 }
@@ -110,7 +110,7 @@ impl ViewerApp {
                     (render_mermaid(&text), String::new())
                 } else {
                     (
-                        "<p>Error reading mermaid file.</p>".to_string(),
+                        "Error reading mermaid file.".to_string(),
                         String::new(),
                     )
                 }
@@ -118,24 +118,28 @@ impl ViewerApp {
             Kind::Csv => {
                 if let Ok(text) = read_text(path) {
                     let (rows, delim, truncated) = parse_delimited(&text, ".csv");
-                    (
-                        render_delimited(&rows, delim, true, truncated),
-                        String::new(),
-                    )
+                    let mut plain = format!("{} rows x {} columns (delimiter: '{}')\n\n", rows.len(), rows.first().map_or(0, |r| r.len()), delim);
+                    for r in rows.iter().take(200) {
+                        plain.push_str(&r.join("\t"));
+                        plain.push('\n');
+                    }
+                    if truncated {
+                        plain.push_str("\n(Truncated at 5,000 rows)");
+                    }
+                    (plain, String::new())
                 } else {
-                    ("<p>Error reading CSV file.</p>".to_string(), String::new())
+                    ("Error reading CSV file.".to_string(), String::new())
                 }
             }
             Kind::Text => {
                 if let Ok(text) = read_text(path) {
-                    let escaped = crate::html::escape(&text);
-                    (format!("<pre>{}</pre>", escaped), String::new())
+                    (text, String::new())
                 } else {
-                    ("<p>Error reading text file.</p>".to_string(), String::new())
+                    ("Error reading text file.".to_string(), String::new())
                 }
             }
             Kind::Svg | Kind::Raster => (
-                format!("<div class=\"image-view\">Image: {}</div>", path.display()),
+                format!("Image: {}", path.display()),
                 String::new(),
             ),
         }
@@ -162,6 +166,8 @@ impl ViewerApp {
             .insert("style".to_string(), serde_json::json!(self.style));
         self.prefs
             .insert("font".to_string(), serde_json::json!(self.font));
+        self.prefs
+            .insert("zoom".to_string(), serde_json::json!(self.zoom.current()));
         crate::config::save_prefs(&prefs_file, &self.prefs);
     }
 
@@ -227,6 +233,22 @@ impl ViewerApp {
 
 impl eframe::App for ViewerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Apply zoom as pixels_per_point
+        ctx.set_pixels_per_point(self.zoom.current() as f32);
+
+        // Apply Style theme to egui visuals
+        match self.style {
+            "light" => ctx.set_visuals(egui::Visuals::light()),
+            "dark" => ctx.set_visuals(egui::Visuals::dark()),
+            "github" | "github-ext" => {
+                let mut vis = egui::Visuals::light();
+                vis.window_fill = egui::Color32::from_rgb(255, 255, 255);
+                vis.panel_fill = egui::Color32::from_rgb(246, 248, 250);
+                ctx.set_visuals(vis);
+            }
+            _ => ctx.set_visuals(egui::Visuals::dark()),
+        }
+
         let scroll_delta = ctx.input(|i| i.smooth_scroll_delta.y);
         if ctx.input(|i| i.modifiers.ctrl) && scroll_delta != 0.0 {
             if scroll_delta > 0.0 {
@@ -234,6 +256,7 @@ impl eframe::App for ViewerApp {
             } else {
                 self.zoom.zoom_out();
             }
+            self.save_preferences();
         }
 
         ctx.input(|i| {
@@ -269,12 +292,15 @@ impl eframe::App for ViewerApp {
                         match action {
                             Action::ZoomIn => {
                                 self.zoom.zoom_in();
+                                self.save_preferences();
                             }
                             Action::ZoomOut => {
                                 self.zoom.zoom_out();
+                                self.save_preferences();
                             }
                             Action::ZoomReset => {
                                 self.zoom.reset();
+                                self.save_preferences();
                             }
                             Action::Find => {
                                 self.find_open = !self.find_open;
@@ -366,10 +392,12 @@ impl eframe::App for ViewerApp {
 
                     if ui.button("➕").on_hover_text("Zoom In").clicked() {
                         self.zoom.zoom_in();
+                        self.save_preferences();
                     }
                     ui.label(format!("{:.0}%", self.zoom.current() * 100.0));
                     if ui.button("➖").on_hover_text("Zoom Out").clicked() {
                         self.zoom.zoom_out();
+                        self.save_preferences();
                     }
                 });
             });
@@ -458,7 +486,7 @@ impl eframe::App for ViewerApp {
             });
         }
 
-        // Central Document View Panel
+        // Central Document View Panel (Clean markdown layout for egui)
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 if matches!(self.current_kind, Kind::Raster | Kind::Svg) {
@@ -470,9 +498,45 @@ impl eframe::App for ViewerApp {
                         ui.label("Failed to load image texture.");
                     }
                 } else {
-                    ui.label(&self.current_content);
+                    for line in self.current_content.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.starts_with("# ") {
+                            ui.heading(trimmed.strip_prefix("# ").unwrap_or(trimmed));
+                        } else if trimmed.starts_with("## ") {
+                            ui.heading(trimmed.strip_prefix("## ").unwrap_or(trimmed));
+                        } else if trimmed.starts_with("### ") {
+                            ui.heading(trimmed.strip_prefix("### ").unwrap_or(trimmed));
+                        } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+                            ui.horizontal(|ui| {
+                                ui.label("•");
+                                ui.label(trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")).unwrap_or(trimmed));
+                            });
+                        } else if trimmed.is_empty() {
+                            ui.add_space(4.0);
+                        } else {
+                            let cleaned = strip_html_tags(trimmed);
+                            if !cleaned.is_empty() {
+                                ui.label(cleaned);
+                            }
+                        }
+                    }
                 }
             });
         });
     }
+}
+
+fn strip_html_tags(s: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in s.chars() {
+        if c == '<' {
+            in_tag = true;
+        } else if c == '>' {
+            in_tag = false;
+        } else if !in_tag {
+            out.push(c);
+        }
+    }
+    out
 }
