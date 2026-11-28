@@ -7,7 +7,7 @@ not started, partial, done.
 |---|---|---|---|
 | Markdown: tables, footnotes, task lists, admonitions, definition lists, highlighting | partial | | tables, footnotes, task lists, and syntax highlighting supported via pulldown-cmark & syntect |
 | Markdown: ` ```mermaid ` blocks as diagrams | partial | | rendered as interactive mermaid figure divs with data-src |
-| Mermaid files (`.mmd`, `.mermaid`) | partial | | parsing and HTML rendering; no window yet |
+| Mermaid files (`.mmd`, `.mermaid`) | done | | standalone mermaid diagram files parsed and rendered in viewer app |
 | Delimited files: colour per column, sniffed delimiter, quoted fields, 5,000-row cut | partial | #4 | parsing and HTML, matching Python's `csv` Sniffer and reader; no window yet. Differs on purpose: alignment that would add more than 8 Mi padding entities shows the file unaligned |
 | Delimited files: align button, remembered | partial | | alignment preference remembered in prefs.json |
 | SVG: vector zoom, natural size from the viewBox | partial | #4 | size detection |
