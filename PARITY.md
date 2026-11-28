@@ -11,7 +11,7 @@ not started, partial, done.
 | Delimited files: colour per column, sniffed delimiter, quoted fields, 5,000-row cut | partial | #4 | parsing and HTML, matching Python's `csv` Sniffer and reader; no window yet. Differs on purpose: alignment that would add more than 8 Mi padding entities shows the file unaligned |
 | Delimited files: align button, remembered | partial | | alignment preference remembered in prefs.json |
 | SVG: vector zoom, natural size from the viewBox | partial | #4 | size detection |
-| Raster images: zoom and drag to pan | not started | | |
+| Raster images: zoom and drag to pan | partial | | file classification and supported extensions defined; viewer UI pending |
 | Text files: verbatim, UTF-16/UTF-8/cp1252, cut at 5 MB | partial | #4 | reading and decoding |
 | Mermaid script: pinned, SHA-256 checked, `--fetch-assets`, `./assets/` copy | partial | | script hashing and CDN fetching implemented; CLI integration pending |
 | Command line: files, `--style`/`--light`/`--dark`/`--github`/`--github-ext`, `--no-watch` | partial | | argument parsing matching Python CLI; window integration pending |
