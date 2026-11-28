@@ -6,7 +6,7 @@ not started, partial, done.
 | Feature | State | Pull request | Notes |
 |---|---|---|---|
 | Markdown: tables, footnotes, task lists, admonitions, definition lists, highlighting | partial | | tables, footnotes, task lists, and syntax highlighting supported via pulldown-cmark & syntect |
-| Markdown: ` ```mermaid ` blocks as diagrams | not started | | |
+| Markdown: ` ```mermaid ` blocks as diagrams | partial | | rendered as interactive mermaid figure divs with data-src |
 | Mermaid files (`.mmd`, `.mermaid`) | partial | | parsing and HTML rendering; no window yet |
 | Delimited files: colour per column, sniffed delimiter, quoted fields, 5,000-row cut | partial | #4 | parsing and HTML, matching Python's `csv` Sniffer and reader; no window yet. Differs on purpose: alignment that would add more than 8 Mi padding entities shows the file unaligned |
 | Delimited files: align button, remembered | not started | | |
