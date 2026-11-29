@@ -4,25 +4,24 @@ use crate::config::{style_bg, style_label};
 
 /// Assembles the full HTML page shell matching py-md-view's page.py.
 pub fn build_page(style: &str, font: &str, zoom: f64, csv_aligned: bool) -> String {
-    let bg = if style == "dark" || style == "github" {
-        "#0d1117"
-    } else {
-        style_bg(style)
+    let bg = style_bg(style);
+    let fg = match style {
+        "dark" => "#c9d1d9",
+        "github" => "#24292e",
+        "github-ext" => "#24292e",
+        _ => "#1f2328",
     };
-    let fg = if style == "dark" || style == "github" {
-        "#c9d1d9"
-    } else {
-        "#24292e"
+    let border = match style {
+        "dark" => "#30363d",
+        "github" => "#e1e4e8",
+        "github-ext" => "#e1e4e8",
+        _ => "#d0d7de",
     };
-    let border = if style == "dark" || style == "github" {
-        "#30363d"
-    } else {
-        "#e1e4e8"
-    };
-    let sidebar_bg = if style == "dark" || style == "github" {
-        "#161b22"
-    } else {
-        "#f6f8fa"
+    let sidebar_bg = match style {
+        "dark" => "#161b22",
+        "github" => "#f6f8fa",
+        "github-ext" => "#f6f8fa",
+        _ => "#f6f8fa",
     };
     let label = style_label(style);
     let zoom_str = format!("{:.2}", zoom);
