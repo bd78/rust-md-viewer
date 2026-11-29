@@ -1,6 +1,9 @@
 //! Page HTML assembly (port of page.py and styles.py).
 
 use crate::config::{style_bg, style_label};
+use crate::sidebar::list_directory_json;
+use std::collections::HashSet;
+use std::path::PathBuf;
 
 /// Assembles the full HTML page shell matching py-md-view's page.py.
 pub fn build_page(style: &str, font: &str, zoom: f64, csv_aligned: bool) -> String {
@@ -25,6 +28,12 @@ pub fn build_page(style: &str, font: &str, zoom: f64, csv_aligned: bool) -> Stri
     };
     let label = style_label(style);
     let zoom_str = format!("{:.2}", zoom);
+
+    // Populate initial file tree from current directory
+    let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let tree_nodes = list_directory_json(&current_dir, &HashSet::new(), 3, 0);
+    let tree_json = serde_json::to_string(&tree_nodes).unwrap_or_else(|_| "[]".to_string());
+
     format!(
         r#"<!DOCTYPE html>
 <html>
@@ -67,6 +76,17 @@ body {{
     padding: 8px;
     font-size: 13px;
 }}
+.tree-item {{
+    padding: 3px 6px;
+    cursor: pointer;
+    border-radius: 3px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}}
+.tree-item:hover {{
+    background-color: var(--border);
+}}
 #main-area {{
     flex: 1;
     display: flex;
@@ -104,9 +124,7 @@ body {{
 <body>
 <div id="sidebar">
     <div id="sidebar-header">File Explorer</div>
-    <div id="sidebar-content">
-        <div style="padding: 8px; opacity: 0.7;">Loading sidebar...</div>
-    </div>
+    <div id="sidebar-content" id="tree-root"></div>
 </div>
 <div id="main-area">
     <div id="toolbar">
@@ -124,6 +142,41 @@ body {{
         <p>Ready. Use the top toolbar or sidebar to open documents.</p>
     </div>
 </div>
+<script>
+const initialTree = {tree_json};
+function renderTree(nodes, container, indent = 0) {{
+    container.innerHTML = '';
+    nodes.forEach(node => {{
+        const div = document.createElement('div');
+        div.className = 'tree-item';
+        div.style.paddingLeft = (indent * 12 + 6) + 'px';
+        div.textContent = (node.is_dir ? '📁 ' : '📄 ') + node.name;
+        div.title = node.path;
+        div.onclick = () => {{
+            if (node.is_dir) {{
+                // toggle expansion in future IPC calls
+            }} else {{
+                window.pywebview.api.open_path(node.path);
+            }}
+        }};
+        container.appendChild(div);
+        if (node.children && node.children.length > 0) {{
+            const childContainer = document.createElement('div');
+            renderTree(node.children, childContainer, indent + 1);
+            container.appendChild(childContainer);
+        }}
+    }});
+}}
+window.addEventListener('pywebviewready', () => {{
+    const root = document.getElementById('sidebar-content');
+    renderTree(initialTree, root);
+}});
+// Fallback if event already fired
+if (window.pywebview) {{
+    const root = document.getElementById('sidebar-content');
+    renderTree(initialTree, root);
+}}
+</script>
 </body>
 </html>"#,
         bg = bg,
@@ -134,7 +187,8 @@ body {{
         label = label,
         font = font,
         zoom_str = zoom_str,
-        csv_aligned = csv_aligned
+        csv_aligned = csv_aligned,
+        tree_json = tree_json
     )
 }
 
@@ -147,6 +201,6 @@ mod tests {
         let html = build_page("github-ext", "system", 1.0, false);
         assert!(html.contains("sidebar"));
         assert!(html.contains("toolbar"));
-        assert!(html.contains("github-ext"));
+        assert!(html.contains("renderTree"));
     }
 }
