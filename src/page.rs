@@ -4,7 +4,26 @@ use crate::config::{style_bg, style_label};
 
 /// Assembles the full HTML page shell matching py-md-view's page.py.
 pub fn build_page(style: &str, font: &str, zoom: f64, csv_aligned: bool) -> String {
-    let bg = style_bg(style);
+    let bg = if style == "dark" || style == "github" {
+        "#0d1117"
+    } else {
+        style_bg(style)
+    };
+    let fg = if style == "dark" || style == "github" {
+        "#c9d1d9"
+    } else {
+        "#24292e"
+    };
+    let border = if style == "dark" || style == "github" {
+        "#30363d"
+    } else {
+        "#e1e4e8"
+    };
+    let sidebar_bg = if style == "dark" || style == "github" {
+        "#161b22"
+    } else {
+        "#f6f8fa"
+    };
     let label = style_label(style);
     let zoom_str = format!("{:.2}", zoom);
     format!(
@@ -15,23 +34,103 @@ pub fn build_page(style: &str, font: &str, zoom: f64, csv_aligned: bool) -> Stri
 <style>
 :root {{
     --bg: {bg};
+    --fg: {fg};
+    --border: {border};
+    --sidebar-bg: {sidebar_bg};
 }}
 body {{
     background-color: var(--bg);
-    font-family: {font}, sans-serif;
+    color: var(--fg);
+    font-family: {font}, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     margin: 0;
-    padding: 20px;
+    padding: 0;
+    display: flex;
+    height: 100vh;
+    overflow: hidden;
+}}
+#sidebar {{
+    width: 260px;
+    background-color: var(--sidebar-bg);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    user-select: none;
+}}
+#sidebar-header {{
+    padding: 12px;
+    font-weight: bold;
+    border-bottom: 1px solid var(--border);
+    font-size: 14px;
+}}
+#sidebar-content {{
+    flex: 1;
+    overflow-y: auto;
+    padding: 8px;
+    font-size: 13px;
+}}
+#main-area {{
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}}
+#toolbar {{
+    height: 40px;
+    background-color: var(--sidebar-bg);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    padding: 0 12px;
+    gap: 8px;
+}}
+.toolbar-btn {{
+    background: none;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 4px 8px;
+    cursor: pointer;
+    color: var(--fg);
+    font-size: 13px;
+}}
+.toolbar-btn:hover {{
+    background-color: var(--border);
+}}
+#content {{
+    flex: 1;
+    overflow-y: auto;
+    padding: 40px;
 }}
 </style>
 </head>
 <body>
-<div id="content">
-    <h1>md-view</h1>
-    <p>Style: {style} ({label}), Font: {font}, Zoom: {zoom_str}, CSV Aligned: {csv_aligned}</p>
+<div id="sidebar">
+    <div id="sidebar-header">File Explorer</div>
+    <div id="sidebar-content">
+        <div style="padding: 8px; opacity: 0.7;">Loading sidebar...</div>
+    </div>
+</div>
+<div id="main-area">
+    <div id="toolbar">
+        <button class="toolbar-btn" onclick="window.pywebview.api.toggle_sidebar()">📁 Sidebar</button>
+        <button class="toolbar-btn" onclick="window.pywebview.api.open_file()">📂 Open</button>
+        <button class="toolbar-btn" onclick="window.pywebview.api.refresh()">🔄 Refresh</button>
+        <span style="flex: 1;"></span>
+        <button class="toolbar-btn" onclick="window.pywebview.api.zoom_out()">➖</button>
+        <span style="font-size: 12px;">Zoom: {zoom_str}</span>
+        <button class="toolbar-btn" onclick="window.pywebview.api.zoom_in()">➕</button>
+    </div>
+    <div id="content">
+        <h1>md-view</h1>
+        <p>Style: {style} ({label}), Font: {font}, CSV Aligned: {csv_aligned}</p>
+        <p>Ready. Use the top toolbar or sidebar to open documents.</p>
+    </div>
 </div>
 </body>
 </html>"#,
         bg = bg,
+        fg = fg,
+        border = border,
+        sidebar_bg = sidebar_bg,
         style = style,
         label = label,
         font = font,
@@ -47,7 +146,8 @@ mod tests {
     #[test]
     fn test_build_page() {
         let html = build_page("github-ext", "system", 1.0, false);
-        assert!(html.contains("md-view"));
+        assert!(html.contains("sidebar"));
+        assert!(html.contains("toolbar"));
         assert!(html.contains("github-ext"));
     }
 }
