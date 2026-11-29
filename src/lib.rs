@@ -29,4 +29,5 @@ pub mod page;
 pub mod security;
 pub mod sidebar;
 pub mod tabs;
+pub mod viewer;
 pub mod watcher;

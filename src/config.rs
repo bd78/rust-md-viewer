@@ -89,7 +89,7 @@ pub const CSV_MAX_ROWS: usize = 5000;
 // Paths, preferences, style
 // --------------------------------------------------------------------------- //
 
-fn home() -> PathBuf {
+pub(crate) fn home() -> PathBuf {
     env::var_os("USERPROFILE")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(PathBuf::from))
