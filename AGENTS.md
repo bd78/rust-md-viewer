@@ -39,6 +39,7 @@ These apply to every agent and every session in this repository. A later section
     next begins; review fixes are new commits on the same branch. Fix every finding from the CodeRabbit review and
     the ponytail review, not only the major ones; a finding you judge wrong gets a reply with the reason. Rules 10
     and 17 still stop you.
+19. **Never stop until `todo.md` is completely finished.** Do not wait for prompt acknowledgments or ask whether to continue when tasks remain in `todo.md`. Proceed continuously through all tasks until every single item in `todo.md` is fully implemented, verified, and tested.
 
 ## Rust rules
 
@@ -77,12 +78,12 @@ from an empty repository.
 - Track progress in `PARITY.md`: one line per README feature, with its state (not started, partial, done) and the PR
   that delivered it. Create it with the first feature PR.
 
-## UI stack: egui
+## UI stack: wry + tao (WebView2)
 
-Selected UI stack: **egui** (native immediate-mode GUI framework).
+Selected UI stack: **wry + tao** (WebView host, WebView2 on Windows, WebKitGTK on Linux).
 - **Trade-offs considered:**
-  - *Native vs WebView (`wry`/`tao`):* `egui` provides instant start-up time, small binary footprint, and cross-platform native rendering without relying on OS webview runtimes.
-  - *Rendering:* Mermaid diagrams and SVGs are supported via custom layout and rendering primitives.
+  - *Native vs WebView (`wry`/`tao`):* `wry` provides pixel-identical rendering to py-md-view because the page (HTML, CSS, JS) is the exact same one py-md-view builds. Rust replaces the Python process around it.
+  - *Requirements:* Needs the WebView2 runtime on Windows, WebKitGTK on Linux.
 
 
 ## Running and testing

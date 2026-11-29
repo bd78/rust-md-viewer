@@ -16,12 +16,17 @@ path = "src/main.rs"
 dunce = "1"
 open = { version = "5", features = ["shellexecute-on-windows"] }
 regex = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 pulldown-cmark = "0.12"
 syntect = "5"
 sha2 = "0.10"
+getrandom = "0.2"
+hex = "0.4"
 ureq = "2"
-eframe = "0.31"
+wry = "0.49"
+tao = "0.31"
+rfd = "0.15"
 image = "0.25"
 
 [dev-dependencies]

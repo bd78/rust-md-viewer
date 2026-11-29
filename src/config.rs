@@ -90,7 +90,10 @@ pub const CSV_MAX_ROWS: usize = 5000;
 // --------------------------------------------------------------------------- //
 
 fn home() -> PathBuf {
-    env::home_dir().unwrap_or_default()
+    env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(PathBuf::from))
+        .unwrap_or_default()
 }
 
 /// Per-user directory for cached assets and preferences.
@@ -173,12 +176,13 @@ pub fn resolve_style(requested: Option<&str>, prefs: &Prefs) -> &'static str {
     DEFAULT_STYLE
 }
 
-/// Resolved CSV alignment preference (defaults to true).
+/// Resolved CSV alignment preference (defaults to false in py-md-view, T3.2).
 pub fn resolve_csv_aligned(prefs: &Prefs) -> bool {
     prefs
-        .get("csv_aligned")
+        .get("csv_align")
+        .or_else(|| prefs.get("csv_aligned"))
         .and_then(Value::as_bool)
-        .unwrap_or(true)
+        .unwrap_or(false)
 }
 
 /// Pick a font: explicit request, then remembered preference, then default.
@@ -236,9 +240,10 @@ mod tests {
     }
     #[test]
     fn csv_alignment_preference() {
-        assert!(resolve_csv_aligned(&Prefs::new()));
+        assert!(!resolve_csv_aligned(&Prefs::new()));
+        assert!(resolve_csv_aligned(&prefs(json!({"csv_align": true}))));
         assert!(resolve_csv_aligned(&prefs(json!({"csv_aligned": true}))));
-        assert!(!resolve_csv_aligned(&prefs(json!({"csv_aligned": false}))));
+        assert!(!resolve_csv_aligned(&prefs(json!({"csv_align": false}))));
     }
 
     #[test]

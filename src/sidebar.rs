@@ -1,56 +1,30 @@
-//! Sidebar file tree representation, recursive listing, sorting, and roots (Computer tree & Open docs).
+//! Sidebar file tree and open-documents tree generation (port of trees.py - T4.5).
 
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SidebarEntry {
-    pub path: PathBuf,
+use crate::config::is_viewable_ext;
+use crate::documents::suffix;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TreeNode {
+    pub id: String,
     pub name: String,
+    pub path: String,
     pub is_dir: bool,
     pub expanded: bool,
-    pub children: Option<Vec<SidebarEntry>>,
+    pub children: Option<Vec<TreeNode>>,
 }
 
-/// Get filesystem roots (Home, Desktop, Documents, Downloads, and Windows logical drives or Unix root).
-pub fn get_filesystem_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(home) = std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-    {
-        roots.push(home.clone());
-        for sub in ["Desktop", "Documents", "Downloads"] {
-            let p = home.join(sub);
-            if p.is_dir() {
-                roots.push(p);
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        for c in b'C'..=b'Z' {
-            let drive = format!("{}:\\", c as char);
-            let path = PathBuf::from(drive);
-            if path.is_dir() {
-                roots.push(path);
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        roots.push(PathBuf::from("/"));
-    }
-    roots
-}
-
-pub fn list_directory(
+/// Lists directory entries for the sidebar tree, filtering for viewable extensions and non-hidden items.
+pub fn list_directory_json(
     dir: &Path,
     expanded_paths: &HashSet<PathBuf>,
     max_depth: usize,
     current_depth: usize,
-) -> Vec<SidebarEntry> {
+) -> Vec<TreeNode> {
     if current_depth >= max_depth {
         return Vec::new();
     }
@@ -65,13 +39,31 @@ pub fn list_directory(
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
+
         if name.starts_with('.') {
             continue;
         }
+
+        #[cfg(windows)]
+        {
+            if let Ok(meta) = fs::metadata(&path) {
+                use std::os::windows::fs::MetadataExt;
+                let attrs = meta.file_attributes();
+                // Skip hidden or system files/directories
+                if (attrs & 0x2) != 0 || (attrs & 0x4) != 0 {
+                    continue;
+                }
+            }
+        }
+
         let is_dir = path.is_dir();
+        if !is_dir && !is_viewable_ext(&suffix(&path)) {
+            continue;
+        }
+
         let expanded = expanded_paths.contains(&path);
         let children = if is_dir && expanded {
-            Some(list_directory(
+            Some(list_directory_json(
                 &path,
                 expanded_paths,
                 max_depth,
@@ -80,9 +72,12 @@ pub fn list_directory(
         } else {
             None
         };
-        entries.push(SidebarEntry {
-            path,
+
+        let id = path.to_string_lossy().into_owned();
+        entries.push(TreeNode {
+            id,
             name,
+            path: path.to_string_lossy().into_owned(),
             is_dir,
             expanded,
             children,
@@ -95,5 +90,29 @@ pub fn list_directory(
         _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
     });
 
+    if entries.len() > 500 {
+        entries.truncate(500);
+    }
+
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_list_directory_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let md = tmp.path().join("test.md");
+        let txt = tmp.path().join("test.txt");
+        let exe = tmp.path().join("test.exe");
+        std::fs::write(&md, b"# hello").unwrap();
+        std::fs::write(&txt, b"text").unwrap();
+        std::fs::write(&exe, b"binary").unwrap();
+
+        let nodes = list_directory_json(tmp.path(), &HashSet::new(), 10, 0);
+        // .md and .txt should be included, .exe should be filtered out
+        assert_eq!(nodes.len(), 2);
+    }
 }

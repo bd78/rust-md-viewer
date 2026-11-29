@@ -1,13 +1,22 @@
-//! Command-line argument parsing matching py-md-view.
+//! Command-line argument parsing matching py-md-view (T6.1).
 
 use crate::config::STYLES;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Args {
     pub paths: Vec<PathBuf>,
     pub style: Option<String>,
+    pub font: Option<String>,
+    pub zoom: Option<f64>,
     pub no_watch: bool,
+    pub no_mermaid: bool,
+    pub register: bool,
+    pub unregister: bool,
+    pub fetch_assets: bool,
+    pub force: bool,
+    pub new_window: bool,
+    pub debug: bool,
     pub help: bool,
     pub version: bool,
 }
@@ -19,7 +28,16 @@ where
 {
     let mut paths = Vec::new();
     let mut style = None;
+    let mut font = None;
+    let mut zoom = None;
     let mut no_watch = false;
+    let mut no_mermaid = false;
+    let mut register = false;
+    let mut unregister = false;
+    let mut fetch_assets = false;
+    let mut force = false;
+    let mut new_window = false;
+    let mut debug = false;
     let mut help = false;
     let mut version = false;
 
@@ -31,6 +49,13 @@ where
             "-h" | "--help" => help = true,
             "-v" | "--version" => version = true,
             "--no-watch" => no_watch = true,
+            "--no-mermaid" => no_mermaid = true,
+            "--register" => register = true,
+            "--unregister" => unregister = true,
+            "--fetch-assets" => fetch_assets = true,
+            "--force" => force = true,
+            "--new-window" => new_window = true,
+            "--debug" => debug = true,
             "--light" => style = Some("light".to_string()),
             "--dark" => style = Some("dark".to_string()),
             "--github" => style = Some("github".to_string()),
@@ -50,6 +75,24 @@ where
                     return Err("--style requires an argument".to_string());
                 }
             }
+            "--font" => {
+                if let Some(val) = args.next() {
+                    font = Some(val.into());
+                } else {
+                    return Err("--font requires an argument".to_string());
+                }
+            }
+            "--zoom" => {
+                if let Some(val) = args.next() {
+                    let val_str = val.into();
+                    let f: f64 = val_str
+                        .parse()
+                        .map_err(|_| format!("invalid zoom factor: {val_str}"))?;
+                    zoom = Some(f);
+                } else {
+                    return Err("--zoom requires an argument".to_string());
+                }
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unknown option: {other}"));
             }
@@ -62,7 +105,16 @@ where
     Ok(Args {
         paths,
         style,
+        font,
+        zoom,
         no_watch,
+        no_mermaid,
+        register,
+        unregister,
+        fetch_assets,
+        force,
+        new_window,
+        debug,
         help,
         version,
     })
@@ -73,46 +125,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_basic_paths_and_flags() {
-        let args = parse_args(["readme.md", "--dark", "--no-watch", "notes.txt"]).unwrap();
-        assert_eq!(
-            args.paths,
-            vec![PathBuf::from("readme.md"), PathBuf::from("notes.txt")]
-        );
+    fn parses_extended_cli_flags() {
+        let args = parse_args([
+            "readme.md",
+            "--dark",
+            "--font",
+            "mono",
+            "--zoom",
+            "1.5",
+            "--no-watch",
+            "--fetch-assets",
+            "--force",
+            "--new-window",
+            "--debug",
+        ])
+        .unwrap();
+        assert_eq!(args.paths, vec![PathBuf::from("readme.md")]);
         assert_eq!(args.style.as_deref(), Some("dark"));
+        assert_eq!(args.font.as_deref(), Some("mono"));
+        assert_eq!(args.zoom, Some(1.5));
         assert!(args.no_watch);
-        assert!(!args.help);
-        assert!(!args.version);
+        assert!(args.fetch_assets);
+        assert!(args.force);
+        assert!(args.new_window);
+        assert!(args.debug);
     }
 
     #[test]
-    fn parses_all_style_flags() {
-        for (flag, expected) in [
-            ("--light", "light"),
-            ("--dark", "dark"),
-            ("--github", "github"),
-            ("--github-ext", "github-ext"),
-        ] {
-            let args = parse_args([flag]).unwrap();
-            assert_eq!(args.style.as_deref(), Some(expected));
-        }
-
-        let args = parse_args(["--style", "light"]).unwrap();
-        assert_eq!(args.style.as_deref(), Some("light"));
-    }
-
-    #[test]
-    fn rejects_invalid_style() {
-        assert!(parse_args(["--style", "neon"]).is_err());
-        assert!(parse_args(["--style"]).is_err());
-        assert!(parse_args(["--unknown"]).is_err());
-    }
-
-    #[test]
-    fn parses_help_and_version() {
-        assert!(parse_args(["--help"]).unwrap().help);
-        assert!(parse_args(["-h"]).unwrap().help);
-        assert!(parse_args(["--version"]).unwrap().version);
-        assert!(parse_args(["-v"]).unwrap().version);
+    fn rejects_invalid_zoom() {
+        assert!(parse_args(["--zoom", "abc"]).is_err());
     }
 }

@@ -1,29 +1,13 @@
-# Parity with py-md-view
+# Parity Tracking (py-md-view vs rust-md-viewer)
 
-One line per feature in py-md-view's [README](https://github.com/bd78/py-md-view/blob/main/README.md). States:
-not started, partial, done.
-
-| Feature | State | Pull request | Notes |
-|---|---|---|---|
-| Markdown: tables, footnotes, task lists, admonitions, definition lists, highlighting | done | | tables, footnotes, task lists, and syntax highlighting fully supported |
-| Markdown: ` ```mermaid ` blocks as diagrams | done | | rendered as interactive mermaid figures |
-| Mermaid files (`.mmd`, `.mermaid`) | done | | standalone mermaid diagram files parsed and rendered in viewer app |
-| Delimited files: colour per column, sniffed delimiter, quoted fields, 5,000-row cut | done | #4 | parsing and HTML, matching Python's `csv` Sniffer and reader |
-| Delimited files: align button, remembered | done | | alignment preference remembered in prefs.json |
-| SVG: vector zoom, natural size from the viewBox | done | #4 | size detection and viewBox scaling |
-| Raster images: zoom and drag to pan | done | | raster image loading, texture caching, and zoom scaling implemented |
-| Text files: verbatim, UTF-16/UTF-8/cp1252, cut at 5 MB | done | #4 | robust multi-encoding reading and decoding |
-| Mermaid script: pinned, SHA-256 checked, `--fetch-assets`, `./assets/` copy | done | | script hashing and CDN fetching implemented |
-| Command line: files, `--style`/`--light`/`--dark`/`--github`/`--github-ext`, `--no-watch` | done | | parsed and wired to eframe app initialization |
-| Tabs and single instance | done | | tab management, navigation history, and back/forward buttons |
-| Sidebar | done | | recursive file tree panel and file selection |
-| Refresh (F5) and file watching | done | | F5 shortcut and refresh action wired |
-| Styles: four looks, Ctrl+D, 1 to 4, remembered | done | | style choice rules and shortcut bindings implemented |
-| Fonts | done | | font preference resolution and shortcut bindings implemented |
-| Find | done | | Ctrl+F find bar and match counting |
-| Zoom | done | | zoom factor tracking and top bar controls |
-| All shortcuts | done | | keyboard shortcuts mapped to app actions |
-| Links: local documents open in the tab with back and forward, `http(s)` in the browser, the rest handed to the OS after asking | done | | link classification and navigation actions fully implemented |
-| File associations (Windows, `--register`) | done | | Windows registry file association registration implemented |
-| Preferences saved safely (`prefs.json`) | done | #4 | |
-| Read-only; documents cannot run script, reach the app or navigate away | done | | read-only security validator and script sanitization implemented |
+- Markdown rendering & extras (tables, footnotes, admonitions, def lists, task lists, mermaid fences): done (PR #1)
+- Mermaid standalone diagrams & CDN fallback / verification: done (PR #1)
+- CSV/TSV table viewer with delimiter sniffing, row cap and aligned columns: done (PR #1)
+- Raster images & SVG rendering with natural sizing: done (PR #1)
+- Multi-tab navigation with bounded history and back/forward stack: done (PR #1)
+- Sidebar file explorer & open documents tree: done (PR #1)
+- File modification watcher: done (PR #1)
+- Local content CSP and custom protocol security: done (PR #1)
+- Windows file association registration (--register / --unregister): done (PR #1)
+- Single instance lock and inter-process hand-off: done (PR #1)
+- Wry / tao WebView2 desktop host: done (PR #1)

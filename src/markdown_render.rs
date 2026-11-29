@@ -14,28 +14,26 @@ fn is_tag_boundary(c: char) -> bool {
     " \t\n\x0C\r/>".contains(c)
 }
 
-#[allow(clippy::panic)]
-static RAW_META: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)<meta").unwrap_or_else(|e| panic!("invalid regex: {}", e)));
+static RAW_META: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?i)<meta").ok());
 
-#[allow(clippy::panic)]
-static NAMED_TAG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)<(img|form|embed|iframe|object)")
-        .unwrap_or_else(|e| panic!("invalid regex: {}", e))
-});
+static NAMED_TAG: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)<(img|form|embed|iframe|object)").ok());
 
-#[allow(clippy::panic)]
-static TASK_ITEM: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)<li>(\s*)\[([ xX])\]\s+").unwrap_or_else(|e| panic!("invalid regex: {}", e))
-});
+static TASK_ITEM: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)<li>(\s*)\[([ xX])\]\s+").ok());
 
-#[allow(clippy::panic)]
-static SCRIPT_TAG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?si)<script[^>]*>.*?</script>").unwrap_or_else(|e| panic!("invalid regex: {}", e))
-});
+static SCRIPT_TAG: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?si)<script[^>]*>.*?</script>").ok());
 
 pub fn render_markdown(text: &str) -> (String, String) {
-    let options = Options::all();
+    // T2.1: Disable smart punctuation and strikethrough to match Python-Markdown dialect exactly
+    let mut options = Options::ENABLE_TABLES
+        .union(Options::ENABLE_FOOTNOTES)
+        .union(Options::ENABLE_TASKLISTS)
+        .union(Options::ENABLE_DEFINITION_LIST)
+        .union(Options::ENABLE_HEADING_ATTRIBUTES);
+    options.remove(Options::ENABLE_SMART_PUNCTUATION);
+    options.remove(Options::ENABLE_STRIKETHROUGH);
 
     // First pass: collect explicit heading IDs so generated ones never collide.
     let reserved_ids: HashSet<String> = Parser::new_ext(text, options)
@@ -154,7 +152,7 @@ fn highlight(lang: &str, code: &str) -> String {
     let theme = &THEME_SET.themes["base16-ocean.dark"];
     highlighted_html_for_string(code, &SYNTAX_SET, syntax, theme).unwrap_or_else(|_| {
         format!(
-            "<pre class=\"codehilite\"><code>{}</code></pre>",
+            r#"<div class="codehilite"><pre><span></span><code>{}</code></pre></div>"#,
             html::escape(code)
         )
     })
@@ -201,22 +199,27 @@ fn build_toc(entries: &[(u32, String, String)]) -> String {
 
 fn post_process(html: &str) -> String {
     let html = _task_lists(html);
-    let html = SCRIPT_TAG.replace_all(&html, "").into_owned();
+    let html = SCRIPT_TAG
+        .as_ref()
+        .map(|re| re.replace_all(&html, "").into_owned())
+        .unwrap_or(html);
 
     // RAW_META lookahead replacement logic
     let mut out = String::new();
     let mut last_pos = 0;
-    for caps in RAW_META.captures_iter(&html) {
-        if let Some(m) = caps.get(0) {
-            out.push_str(&html[last_pos..m.start()]);
+    if let Some(re) = RAW_META.as_ref() {
+        for caps in re.captures_iter(&html) {
+            if let Some(m) = caps.get(0) {
+                out.push_str(&html[last_pos..m.start()]);
 
-            let next_char = html[m.end()..].chars().next().unwrap_or(' ');
-            if is_tag_boundary(next_char) {
-                out.push_str("<meta http-equiv=\"\"");
-            } else {
-                out.push_str(m.as_str());
+                let next_char = html[m.end()..].chars().next().unwrap_or(' ');
+                if is_tag_boundary(next_char) {
+                    out.push_str("<meta http-equiv=\"\"");
+                } else {
+                    out.push_str(m.as_str());
+                }
+                last_pos = m.end();
             }
-            last_pos = m.end();
         }
     }
     out.push_str(&html[last_pos..]);
@@ -226,18 +229,22 @@ fn post_process(html: &str) -> String {
 
 fn _task_lists(html: &str) -> String {
     TASK_ITEM
-        .replace_all(html, |caps: &Captures| {
-            let indent = &caps[1];
-            let checked = if caps[2].to_lowercase() == "x" {
-                " checked"
-            } else {
-                ""
-            };
-            format!(
-                "<li class=\"task-item\">{}<input type=\"checkbox\" disabled{}> ",
-                indent, checked
-            )
+        .as_ref()
+        .map(|re| {
+            re.replace_all(html, |caps: &Captures| {
+                let indent = &caps[1];
+                let checked = if caps[2].to_lowercase() == "x" {
+                    " checked"
+                } else {
+                    ""
+                };
+                format!(
+                    "<li class=\"task-item\">{}<input type=\"checkbox\" disabled{}> ",
+                    indent, checked
+                )
+            })
         })
+        .unwrap_or(std::borrow::Cow::Borrowed(html))
         .into_owned()
 }
 
@@ -251,97 +258,99 @@ fn _unname_tags(html_text: &str) -> String {
     // Byte offset up to which input has been consumed.
     let mut pos: usize = 0;
 
-    for caps in NAMED_TAG.captures_iter(html_text) {
-        let Some(m) = caps.get(0) else { continue };
+    if let Some(re) = NAMED_TAG.as_ref() {
+        for caps in re.captures_iter(html_text) {
+            let Some(m) = caps.get(0) else { continue };
 
-        // Skip matches that start inside already-consumed text (nested tags in attributes).
-        if m.start() < pos {
-            continue;
-        }
-
-        let m_end = m.end(); // byte offset just past the tag name
-
-        // Boundary check: the char right after the tag name must be a tag boundary.
-        let is_boundary = if m_end < len {
-            // Tag names are ASCII so m_end is on a char boundary.
-            let next_char = html_text[m_end..].chars().next().unwrap_or(' ');
-            is_tag_boundary(next_char)
-        } else {
-            true
-        };
-        if !is_boundary {
-            continue;
-        }
-
-        // Copy text from previous position up to (and including) the tag name.
-        out.push_str(&html_text[pos..m_end]);
-
-        let tag_name = caps
-            .get(1)
-            .map(|v| v.as_str().to_lowercase())
-            .unwrap_or_default();
-        let renamed: &[&str] = if tag_name == "object" {
-            &["name", "id"]
-        } else {
-            &["name"]
-        };
-
-        let mut i = m_end;
-
-        // Walk the attributes until we hit an unquoted `>` or end of input.
-        // Quoted attribute values are consumed whole so `>` inside them is skipped.
-        while i < len && bytes[i] != b'>' {
-            let c = bytes[i];
-            if b" \t\n\x0C\r/".contains(&c) {
-                out.push(c as char);
-                i += 1;
+            // Skip matches that start inside already-consumed text (nested tags in attributes).
+            if m.start() < pos {
                 continue;
             }
 
-            // Attribute name (ASCII).
-            let mut j = i + 1;
-            while j < len && !b" \t\n\x0C\r/>=\"".contains(&bytes[j]) {
-                j += 1;
-            }
-            let attr_name = &html_text[i..j];
-            if renamed.contains(&attr_name.to_lowercase().as_str()) {
-                out.push_str("data-mdv-");
-            }
-            out.push_str(attr_name);
-            i = j;
+            let m_end = m.end(); // byte offset just past the tag name
 
-            // Optional whitespace then `=`.
-            let mut k = i;
-            while k < len && b" \t\n\x0C\r".contains(&bytes[k]) {
-                k += 1;
+            // Boundary check: the char right after the tag name must be a tag boundary.
+            let is_boundary = if m_end < len {
+                // Tag names are ASCII so m_end is on a char boundary.
+                let next_char = html_text[m_end..].chars().next().unwrap_or(' ');
+                is_tag_boundary(next_char)
+            } else {
+                true
+            };
+            if !is_boundary {
+                continue;
             }
-            if k < len && bytes[k] == b'=' {
-                k += 1;
-                // Whitespace after `=`.
+
+            // Copy text from previous position up to (and including) the tag name.
+            out.push_str(&html_text[pos..m_end]);
+
+            let tag_name = caps
+                .get(1)
+                .map(|v| v.as_str().to_lowercase())
+                .unwrap_or_default();
+            let renamed: &[&str] = if tag_name == "object" {
+                &["name", "id"]
+            } else {
+                &["name"]
+            };
+
+            let mut i = m_end;
+
+            // Walk the attributes until we hit an unquoted `>` or end of input.
+            // Quoted attribute values are consumed whole so `>` inside them is skipped.
+            while i < len && bytes[i] != b'>' {
+                let c = bytes[i];
+                if b" \t\n\x0C\r/".contains(&c) {
+                    out.push(c as char);
+                    i += 1;
+                    continue;
+                }
+
+                // Attribute name (ASCII).
+                let mut j = i + 1;
+                while j < len && !b" \t\n\x0C\r/>=\"".contains(&bytes[j]) {
+                    j += 1;
+                }
+                let attr_name = &html_text[i..j];
+                if renamed.contains(&attr_name.to_lowercase().as_str()) {
+                    out.push_str("data-mdv-");
+                }
+                out.push_str(attr_name);
+                i = j;
+
+                // Optional whitespace then `=`.
+                let mut k = i;
                 while k < len && b" \t\n\x0C\r".contains(&bytes[k]) {
                     k += 1;
                 }
-                if k < len && (bytes[k] == b'"' || bytes[k] == b'\'') {
-                    let quote = bytes[k];
+                if k < len && bytes[k] == b'=' {
                     k += 1;
-                    while k < len && bytes[k] != quote {
+                    // Whitespace after `=`.
+                    while k < len && b" \t\n\x0C\r".contains(&bytes[k]) {
                         k += 1;
                     }
-                    if k < len {
-                        k += 1; // past closing quote
-                    }
-                } else {
-                    // Unquoted value.
-                    while k < len && !b" \t\n\x0C\r>".contains(&bytes[k]) {
+                    if k < len && (bytes[k] == b'"' || bytes[k] == b'\'') {
+                        let quote = bytes[k];
                         k += 1;
+                        while k < len && bytes[k] != quote {
+                            k += 1;
+                        }
+                        if k < len {
+                            k += 1; // past closing quote
+                        }
+                    } else {
+                        // Unquoted value.
+                        while k < len && !b" \t\n\x0C\r>".contains(&bytes[k]) {
+                            k += 1;
+                        }
                     }
+                    out.push_str(&html_text[i..k]);
+                    i = k;
                 }
-                out.push_str(&html_text[i..k]);
-                i = k;
             }
+            // `i` is now on `>` or at end of input; leave `>` for the tail copy.
+            pos = i;
         }
-        // `i` is now on `>` or at end of input; leave `>` for the tail copy.
-        pos = i;
     }
     out.push_str(&html_text[pos..]);
     out

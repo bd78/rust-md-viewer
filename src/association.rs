@@ -1,20 +1,44 @@
-//! Windows file association registration (--register).
+//! Windows file association registration and unregistration (--register / --unregister) (T6.3).
 
 use std::io;
 use std::path::Path;
 
 /// Registers file associations on Windows under HKCU\Software\Classes.
-/// On non-Windows platforms, this is a no-op returning Ok(()).
 pub fn register_file_associations(app_path: &Path) -> io::Result<()> {
-    #[cfg(windows)]
+    #[cfg(all(windows, not(test)))]
     {
         use std::process::Command;
         let abs_path = std::path::absolute(app_path).unwrap_or_else(|_| app_path.to_path_buf());
         let exe = abs_path.to_string_lossy();
 
-        let extensions = [".md", ".markdown", ".mmd", ".mermaid", ".csv", ".svg", ".txt"];
-        for ext in extensions {
-            let prog_id = format!("md_view_file{}", ext.replace('.', ""));
+        let markdown_exts = crate::config::MARKDOWN_EXTS;
+        let mermaid_exts = crate::config::MERMAID_EXTS;
+
+        for ext in markdown_exts.iter().chain(mermaid_exts.iter()) {
+            let prog_id = if markdown_exts.contains(ext) {
+                "md-view.markdown"
+            } else {
+                "md-view.mermaid"
+            };
+            let type_name = if markdown_exts.contains(ext) {
+                "Markdown Document"
+            } else {
+                "Mermaid Diagram"
+            };
+
+            let _ = Command::new("reg")
+                .args([
+                    "add",
+                    &format!(r#"HKCU\Software\Classes\{prog_id}"#),
+                    "/ve",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    type_name,
+                    "/f",
+                ])
+                .output();
+
             let _ = Command::new("reg")
                 .args([
                     "add",
@@ -27,6 +51,7 @@ pub fn register_file_associations(app_path: &Path) -> io::Result<()> {
                     "/f",
                 ])
                 .output();
+
             let _ = Command::new("reg")
                 .args([
                     "add",
@@ -34,13 +59,32 @@ pub fn register_file_associations(app_path: &Path) -> io::Result<()> {
                     "/ve",
                     "/t",
                     "REG_SZ",
-                    &prog_id,
+                    "/d",
+                    prog_id,
                     "/f",
                 ])
                 .output();
         }
     }
     let _ = app_path;
+    Ok(())
+}
+
+/// Unregisters file associations on Windows under HKCU\Software\Classes.
+pub fn unregister_file_associations() -> io::Result<()> {
+    #[cfg(all(windows, not(test)))]
+    {
+        use std::process::Command;
+        for prog_id in &["md-view.markdown", "md-view.mermaid"] {
+            let _ = Command::new("reg")
+                .args([
+                    "delete",
+                    &format!(r#"HKCU\Software\Classes\{prog_id}"#),
+                    "/f",
+                ])
+                .output();
+        }
+    }
     Ok(())
 }
 
@@ -51,5 +95,6 @@ mod tests {
     #[test]
     fn test_register_association_no_panic() {
         assert!(register_file_associations(Path::new("md-view.exe")).is_ok());
+        assert!(unregister_file_associations().is_ok());
     }
 }

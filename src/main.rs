@@ -10,8 +10,8 @@
     clippy::unreachable
 )]
 
-use md_view::app::ViewerApp;
 use md_view::cli::parse_args;
+use md_view::host::run_host;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -38,13 +38,11 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let native_options = eframe::NativeOptions::default();
-    let app = ViewerApp::new(parsed);
-
-    let res = eframe::run_native("md-view", native_options, Box::new(|_cc| Ok(Box::new(app))));
-
-    match res {
+    match run_host(parsed) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
