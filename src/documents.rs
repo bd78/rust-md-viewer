@@ -241,7 +241,7 @@ const FIELD_LIMIT: usize = 131_072;
 /// `"` quotes, `""` is a literal quote, quoted fields may hold delimiters and newlines,
 /// a blank line is an empty row and stray quotes are kept as text. Returns None where
 /// Python raises: a field longer than its field size limit (an unclosed quote, say).
-fn csv_rows(text: &str, delimiter: char, limit: usize) -> Option<(Vec<Vec<String>>, bool)> {
+fn csv_rows(text: &str, delimiter: char, limit: usize) -> Option<(Table, bool)> {
     #[derive(PartialEq)]
     enum State {
         Start,
@@ -249,8 +249,9 @@ fn csv_rows(text: &str, delimiter: char, limit: usize) -> Option<(Vec<Vec<String
         Quoted,
         QuoteInQuoted,
     }
-    let mut rows = Vec::new();
+    let mut table = Table::default();
     let mut row: Vec<String> = Vec::new();
+    let mut row_width = 0;
     let mut field = String::new();
     let mut field_len = 0;
     let mut state = State::Start;
@@ -261,19 +262,18 @@ fn csv_rows(text: &str, delimiter: char, limit: usize) -> Option<(Vec<Vec<String
             if c == '\r' && chars.peek() == Some(&'\n') {
                 chars.next();
             }
-            if state != State::Start || !row.is_empty() {
-                row.push(std::mem::take(&mut field));
+            if state != State::Start || row_width > 0 {
+                push_field(&mut row, &mut row_width, std::mem::take(&mut field));
             }
-            if rows.len() >= limit {
-                return Some((rows, true));
+            if !table.keep(std::mem::take(&mut row), row_width, limit) {
+                return Some((table, true));
             }
-            rows.push(std::mem::take(&mut row));
-            (state, field_len) = (State::Start, 0);
+            (state, field_len, row_width) = (State::Start, 0, 0);
             continue;
         }
         let add = match state {
             State::Start | State::Field if c == delimiter => {
-                row.push(std::mem::take(&mut field));
+                push_field(&mut row, &mut row_width, std::mem::take(&mut field));
                 (state, field_len) = (State::Start, 0);
                 None
             }
@@ -295,7 +295,7 @@ fn csv_rows(text: &str, delimiter: char, limit: usize) -> Option<(Vec<Vec<String
                 Some('"')
             }
             State::QuoteInQuoted if c == delimiter => {
-                row.push(std::mem::take(&mut field));
+                push_field(&mut row, &mut row_width, std::mem::take(&mut field));
                 (state, field_len) = (State::Start, 0);
                 None
             }
@@ -312,14 +312,43 @@ fn csv_rows(text: &str, delimiter: char, limit: usize) -> Option<(Vec<Vec<String
             field_len += 1;
         }
     }
-    if state != State::Start || !row.is_empty() {
-        row.push(field);
-        if rows.len() >= limit {
-            return Some((rows, true));
+    if state != State::Start || row_width > 0 {
+        push_field(&mut row, &mut row_width, field);
+        if !table.keep(row, row_width, limit) {
+            return Some((table, true));
         }
-        rows.push(row);
     }
-    Some((rows, false))
+    Some((table, false))
+}
+
+/// Parsed rows, bounded: at most CSV_MAX_COLUMNS fields per row and CSV_MAX_CELLS in all.
+#[derive(Default)]
+struct Table {
+    rows: Vec<Vec<String>>,
+    /// The widest kept row's real field count, cut fields included.
+    width: usize,
+    cells: usize,
+}
+
+impl Table {
+    /// Keeps a row unless the row cap or the cell budget is reached; false means stop.
+    fn keep(&mut self, row: Vec<String>, width: usize, limit: usize) -> bool {
+        if self.rows.len() >= limit || self.cells + row.len() > CSV_MAX_CELLS {
+            return false;
+        }
+        self.cells += row.len();
+        self.width = self.width.max(width);
+        self.rows.push(row);
+        true
+    }
+}
+
+/// Counts every field but stores only the first CSV_MAX_COLUMNS.
+fn push_field(row: &mut Vec<String>, row_width: &mut usize, field: String) {
+    *row_width += 1;
+    if row.len() < CSV_MAX_COLUMNS {
+        row.push(field);
+    }
 }
 
 /// Python's `str.splitlines()`: every Unicode line boundary, `\r\n` as one.
@@ -355,34 +384,48 @@ fn split_lines(text: &str) -> Vec<&str> {
     lines
 }
 
-/// Rows, the delimiter used, and whether the file was truncated.
-pub fn parse_delimited(text: &str, ext: &str) -> (Vec<Vec<String>>, char, bool) {
+/// Rows, the widest row's real field count, the delimiter used, and whether the file was truncated.
+pub fn parse_delimited(text: &str, ext: &str) -> (Vec<Vec<String>>, usize, char, bool) {
     let end = text.char_indices().nth(8192).map_or(text.len(), |(i, _)| i);
     let delimiter = sniff_delimiter(&text[..end], ext);
-    match csv_rows(text, delimiter, CSV_MAX_ROWS) {
-        Some((rows, truncated)) => (rows, delimiter, truncated),
-        None => {
-            // Malformed quoting: fall back to a plain split so something still shows.
-            let lines = split_lines(text);
-            let rows = lines
-                .iter()
-                .take(CSV_MAX_ROWS)
-                .map(|line| line.split(delimiter).map(str::to_string).collect())
+    let (table, truncated) = csv_rows(text, delimiter, CSV_MAX_ROWS).unwrap_or_else(|| {
+        // Malformed quoting: fall back to a plain split so something still shows.
+        let mut table = Table::default();
+        let truncated = !split_lines(text).into_iter().all(|line| {
+            let mut fields = line.split(delimiter);
+            let row: Vec<String> = fields
+                .by_ref()
+                .take(CSV_MAX_COLUMNS)
+                .map(str::to_string)
                 .collect();
-            (rows, delimiter, lines.len() > CSV_MAX_ROWS)
-        }
-    }
+            let width = row.len() + fields.count();
+            table.keep(row, width, CSV_MAX_ROWS)
+        });
+        (table, truncated)
+    });
+    (table.rows, table.width, delimiter, truncated)
 }
 
 /// Padding entities, across the whole file, that alignment may add.
 const MAX_ALIGN_PADDING: usize = 8 << 20;
 
-/// Colour every column, optionally padding fields so columns line up.
+/// Most columns shown: one 5 MiB row of commas would otherwise build millions of columns.
+// shortcut: an arbitrary cap (py-md-view has none); raise it if real files are wider.
+const CSV_MAX_COLUMNS: usize = 1000;
+
+/// Most fields kept in all: 5,000 rows of 1,000 empty fields fit the text cap but would
+/// store and render five million cells.
+// shortcut: an arbitrary budget (5,000 rows x 40 columns); raise it if real files hit it.
+const CSV_MAX_CELLS: usize = 200_000;
+
+/// Colour every column, optionally padding fields so columns line up. `width` is the
+/// widest row's real field count, which may exceed what `rows` holds.
 ///
 /// Kept as monospaced text rather than a table: that keeps the file's own shape
 /// visible, and makes alignment something the reader can turn on and off.
 pub fn render_delimited(
     rows: &[Vec<String>],
+    width: usize,
     delimiter: char,
     aligned: bool,
     truncated: bool,
@@ -390,11 +433,12 @@ pub fn render_delimited(
     if rows.is_empty() {
         return r#"<div class="csv-info">Empty file.</div>"#.to_string();
     }
-    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let all_columns = width;
+    let columns = all_columns.min(CSV_MAX_COLUMNS);
     let mut widths = vec![0; columns];
     if aligned {
         for row in rows {
-            for (index, field) in row.iter().enumerate() {
+            for (index, field) in row.iter().enumerate().take(columns) {
                 widths[index] = widths[index].max(field.chars().count());
             }
         }
@@ -435,7 +479,7 @@ pub fn render_delimited(
         } else {
             r#"<div class="csv-row">"#
         });
-        for (index, field) in row.iter().enumerate() {
+        for (index, field) in row.iter().enumerate().take(columns) {
             if index > 0 {
                 out.push_str(&sep);
             }
@@ -452,7 +496,14 @@ pub fn render_delimited(
     if truncated {
         out.push_str(&format!(
             r#"<div class="csv-info csv-cut">Showing the first {} rows.</div>"#,
-            thousands(CSV_MAX_ROWS)
+            thousands(rows.len())
+        ));
+    }
+    if all_columns > columns {
+        out.push_str(&format!(
+            r#"<div class="csv-info csv-cut">Showing the first {} of {} columns.</div>"#,
+            thousands(columns),
+            thousands(all_columns)
         ));
     }
     out
@@ -659,7 +710,7 @@ mod tests {
 
     #[test]
     fn quoted_fields_keep_delimiters_and_newlines() {
-        let (got, delimiter, truncated) =
+        let (got, _, delimiter, truncated) =
             parse_delimited("a,b\n\"x, y\",\"line1\nline2\"\n", ".csv");
         assert_eq!(delimiter, ',');
         assert_eq!(got, rows(&[&["a", "b"], &["x, y", "line1\nline2"]]));
@@ -669,6 +720,7 @@ mod tests {
     #[test]
     fn csv_reader_matches_python_on_quotes_and_blank_lines() {
         let (got, _) = csv_rows("a,\"b\"\"c\"\r\n\nx\"y,\"q\"z\n,", ',', 100).unwrap();
+        let got = got.rows;
         assert_eq!(
             got,
             rows(&[&["a", "b\"c"], &[], &["x\"y", "qz"], &["", ""]])
@@ -677,16 +729,16 @@ mod tests {
 
     #[test]
     fn semicolons_are_sniffed_and_tsv_is_always_tab() {
-        assert_eq!(parse_delimited("a;b;c\n1;2;3\n", ".csv").1, ';');
-        assert_eq!(parse_delimited("a,b\tc\n", ".tsv").1, '\t');
-        assert_eq!(parse_delimited("one\ntwo\n", ".csv").1, ',');
-        assert_eq!(parse_delimited("a|b|c\n1|2\n", ".csv").1, '|');
+        assert_eq!(parse_delimited("a;b;c\n1;2;3\n", ".csv").2, ';');
+        assert_eq!(parse_delimited("a,b\tc\n", ".tsv").2, '\t');
+        assert_eq!(parse_delimited("one\ntwo\n", ".csv").2, ',');
+        assert_eq!(parse_delimited("a|b|c\n1|2\n", ".csv").2, '|');
     }
 
     // csv.Sniffer looks at quoted fields first: here `;` borders them, though `,` is as regular.
     #[test]
     fn delimiter_next_to_quoted_fields_wins() {
-        let (got, delimiter, _) = parse_delimited("a,b;\"c\"\nd,e;\"f\"\n", ".csv");
+        let (got, _, delimiter, _) = parse_delimited("a,b;\"c\"\nd,e;\"f\"\n", ".csv");
         assert_eq!(delimiter, ';');
         assert_eq!(got, rows(&[&["a,b", "c"], &["d,e", "f"]]));
     }
@@ -715,12 +767,12 @@ mod tests {
     #[test]
     fn oversized_field_falls_back_to_a_plain_split() {
         let fits = format!("a,\"b\n{}\"\n", "c".repeat(FIELD_LIMIT - 2));
-        let (got, _, _) = parse_delimited(&fits, ".csv");
+        let (got, _, _, _) = parse_delimited(&fits, ".csv");
         assert_eq!(got.len(), 1);
         assert_eq!(got[0][1].chars().count(), FIELD_LIMIT);
 
         let over = format!("a,\"b\n{}\"\n", "c".repeat(FIELD_LIMIT - 1));
-        let (got, delimiter, truncated) = parse_delimited(&over, ".csv");
+        let (got, _, delimiter, truncated) = parse_delimited(&over, ".csv");
         assert_eq!((delimiter, truncated), (',', false));
         assert_eq!(got.len(), 2);
         assert_eq!(got[0], ["a", "\"b"]);
@@ -739,29 +791,72 @@ mod tests {
     #[test]
     fn alignment_past_the_padding_budget_shows_the_file_unaligned() {
         let wide = "x".repeat(MAX_ALIGN_PADDING + 1);
-        let html = render_delimited(&rows(&[&[&wide, "a"], &["", "b"]]), ',', true, false);
+        let html = render_delimited(&rows(&[&[&wide, "a"], &["", "b"]]), 2, ',', true, false);
         assert!(!html.contains("aligned") && !html.contains("&nbsp;"));
-        let html = render_delimited(&rows(&[&["xx", "a"], &["", "b"]]), ',', true, false);
+        let html = render_delimited(&rows(&[&["xx", "a"], &["", "b"]]), 2, ',', true, false);
         assert!(html.contains("&middot; aligned") && html.contains("&nbsp;&nbsp;"));
     }
 
     #[test]
     fn long_files_are_cut_and_say_so() {
         let text = format!("n\n{}", "1\n".repeat(CSV_MAX_ROWS + 10));
-        let (got, _, truncated) = parse_delimited(&text, ".csv");
+        let (got, width, _, truncated) = parse_delimited(&text, ".csv");
         assert!(got.len() == CSV_MAX_ROWS && truncated);
-        assert!(render_delimited(&got, ',', false, true).contains("Showing the first 5,000 rows."));
+        let html = render_delimited(&got, width, ',', false, true);
+        assert!(html.contains("Showing the first 5,000 rows."));
+    }
+
+    #[test]
+    fn wide_rows_are_cut_and_say_so() {
+        let wide = ",".repeat(CSV_MAX_COLUMNS + 9);
+        let (got, width, _, _) = parse_delimited(&wide, ".csv");
+        assert_eq!(
+            (got[0].len(), width),
+            (CSV_MAX_COLUMNS, CSV_MAX_COLUMNS + 10)
+        );
+        let html = render_delimited(&got, width, ',', true, false);
+        assert_eq!(
+            html.matches(r#"<span class="csv-d">"#).count(),
+            CSV_MAX_COLUMNS - 1
+        );
+        assert!(html.contains("Showing the first 1,000 of 1,010 columns."));
+    }
+
+    // 5,000 rows of 1,000 empty fields fit the text cap but would be five million cells.
+    #[test]
+    fn many_wide_rows_stop_at_the_cell_budget() {
+        let text = format!("{}\n", ",".repeat(CSV_MAX_COLUMNS - 1)).repeat(CSV_MAX_ROWS);
+        assert!(text.len() <= MAX_TEXT_BYTES);
+        let (got, width, delimiter, truncated) = parse_delimited(&text, ".csv");
+        assert_eq!((delimiter, width), (',', CSV_MAX_COLUMNS));
+        assert!(got.iter().map(Vec::len).sum::<usize>() <= CSV_MAX_CELLS && truncated);
+        assert_eq!(got.len(), CSV_MAX_CELLS / CSV_MAX_COLUMNS);
+        let html = render_delimited(&got, width, ',', false, truncated);
+        assert!(html.contains("Showing the first 200 rows."));
+    }
+
+    // An unclosed quote past the field size limit sends a wide line through the plain split.
+    #[test]
+    fn plain_split_keeps_a_wide_line_bounded() {
+        let tabs = "\t".repeat(CSV_MAX_COLUMNS + 9);
+        let text = format!("{tabs}\n\"{}", "c".repeat(FIELD_LIMIT + 1));
+        assert!(csv_rows(&text, '\t', CSV_MAX_ROWS).is_none());
+        let (got, width, _, truncated) = parse_delimited(&text, ".tsv");
+        assert_eq!((got.len(), got[0].len()), (2, CSV_MAX_COLUMNS));
+        assert_eq!(width, CSV_MAX_COLUMNS + 10);
+        let html = render_delimited(&got, width, '\t', false, truncated);
+        assert!(html.contains("Showing the first 1,000 of 1,010 columns."));
     }
 
     #[test]
     fn aligned_columns_are_padded_to_the_widest_field() {
-        let html = render_delimited(&rows(&[&["a", "b"], &["long", "c"]]), ',', true, false);
+        let html = render_delimited(&rows(&[&["a", "b"], &["long", "c"]]), 2, ',', true, false);
         assert!(html.contains(r#"<span class="c0">a&nbsp;&nbsp;&nbsp;</span>"#));
         assert!(html.contains(
             "2 rows &times; 2 columns &middot; delimiter <code>,</code> &middot; aligned"
         ));
         assert_eq!(
-            render_delimited(&[], ',', false, false),
+            render_delimited(&[], 0, ',', false, false),
             r#"<div class="csv-info">Empty file.</div>"#
         );
     }
