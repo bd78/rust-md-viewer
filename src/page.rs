@@ -209,16 +209,18 @@ function treeRow(node, indent) {{
     div.title = node.path;
     return div;
 }}
+// A grey row in place of a folder's children: "empty", or why they could not be listed.
+function noteRow(text, indent) {{
+    const div = document.createElement('div');
+    div.className = 'tree-empty';
+    div.style.paddingLeft = (indent * 12 + 6) + 'px';
+    div.textContent = text;
+    return div;
+}}
 // Folders load their children from the host the first time they open.
 function renderTree(nodes, container, indent = 0) {{
     container.innerHTML = '';
-    if (!nodes.length) {{
-        const empty = document.createElement('div');
-        empty.className = 'tree-empty';
-        empty.style.paddingLeft = (indent * 12 + 6) + 'px';
-        empty.textContent = 'empty';
-        container.appendChild(empty);
-    }}
+    if (!nodes.length) container.appendChild(noteRow('empty', indent));
     nodes.forEach(node => {{
         const div = treeRow(node, indent);
         container.appendChild(div);
@@ -235,7 +237,8 @@ function renderTree(nodes, container, indent = 0) {{
             kids.style.display = open ? '' : 'none';
         }};
         div.onclick = async () => {{
-            open = !open;
+            // A folder whose listing failed stays open and retries.
+            open = !open || !loaded;
             draw();
             if (open && !loaded) {{
                 loaded = true;
@@ -243,7 +246,7 @@ function renderTree(nodes, container, indent = 0) {{
                     renderTree(await api().list_dir(node.path), kids, indent + 1);
                 }} catch (e) {{
                     loaded = false;
-                    console.error(e);
+                    kids.replaceChildren(noteRow('error: ' + (e && e.message || e), indent + 1));
                 }}
             }}
         }};
@@ -341,6 +344,12 @@ mod tests {
         assert!(html.contains("api().refresh();\n</script>"));
         // No document goes in, so the page stays a few KiB whatever is opened.
         assert!(html.len() < 64 * 1024);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_listed_shows_why() {
+        let html = build_page("github", "system", 1.0, false, &[]);
+        assert!(html.contains("kids.replaceChildren(noteRow('error: '"));
     }
 
     fn nonce_of(html: &str) -> Option<&str> {

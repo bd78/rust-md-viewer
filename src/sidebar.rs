@@ -19,7 +19,8 @@ pub struct TreeNode {
 }
 
 /// Lists directory entries for the sidebar tree, filtering for viewable extensions and non-hidden items.
-/// Fails only when `dir` itself cannot be read; an unreadable expanded sub-folder lists as empty.
+/// Fails when `dir` cannot be read, or reading it stops part-way (as py-md-view's `list(scandir)`);
+/// an unreadable expanded sub-folder lists as empty.
 pub fn list_directory_json(
     dir: &Path,
     expanded_paths: &HashSet<PathBuf>,
@@ -32,8 +33,9 @@ pub fn list_directory_json(
     let mut entries = Vec::new();
     let read_dir = fs::read_dir(dir)?;
 
-    for item in read_dir.flatten() {
-        let path = item.path();
+    for item in read_dir {
+        // A failed entry means the listing is incomplete: fail rather than show part of it.
+        let path = item?.path();
         let name = path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -122,8 +124,15 @@ fn root_key(path: &Path) -> String {
 pub fn filesystem_roots(anchor: Option<&Path>) -> Vec<TreeNode> {
     let mut roots: Vec<TreeNode> = Vec::new();
     let mut seen = HashSet::new();
-    let mut add = |name: String, path: PathBuf, expanded: bool| {
-        if seen.insert(root_key(&path)) {
+    // `resolve` folds a symlinked or oddly spelled folder into the one it points at. Off for the
+    // probed drive roots: canonicalizing an offline network drive can stall.
+    let mut add = |name: String, path: PathBuf, expanded: bool, resolve: bool| {
+        let key = if resolve {
+            root_key(&dunce::canonicalize(&path).unwrap_or_else(|_| path.clone()))
+        } else {
+            root_key(&path)
+        };
+        if seen.insert(key) {
             roots.push(root_node(name, &path, expanded));
         }
     };
@@ -132,15 +141,15 @@ pub fn filesystem_roots(anchor: Option<&Path>) -> Vec<TreeNode> {
             || a.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
-        add(format!("{label} (documents)"), a.to_path_buf(), true);
+        add(format!("{label} (documents)"), a.to_path_buf(), true, true);
     }
     let home = crate::config::home();
     if !home.as_os_str().is_empty() {
-        add("Home".to_string(), home.clone(), false);
+        add("Home".to_string(), home.clone(), false, true);
         for folder in ["Desktop", "Documents", "Downloads"] {
             let p = home.join(folder);
             if p.is_dir() {
-                add(folder.to_string(), p, false);
+                add(folder.to_string(), p, false, true);
             }
         }
     }
@@ -150,11 +159,11 @@ pub fn filesystem_roots(anchor: Option<&Path>) -> Vec<TreeNode> {
         for letter in 'A'..='Z' {
             let p = PathBuf::from(format!("{letter}:\\"));
             if p.is_dir() {
-                add(format!("{letter}:\\"), p, false);
+                add(format!("{letter}:\\"), p, false, false);
             }
         }
     } else {
-        add("/".to_string(), PathBuf::from("/"), false);
+        add("/".to_string(), PathBuf::from("/"), false, false);
     }
     roots
 }
@@ -340,8 +349,15 @@ mod tests {
     #[test]
     fn list_fails_only_for_an_unreadable_top_folder() {
         let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("a.md"), b"# a").unwrap();
         assert!(list_directory_json(&tmp.path().join("missing"), &HashSet::new(), 1, 0).is_err());
-        assert!(list_directory_json(tmp.path(), &HashSet::new(), 1, 0)
+        // Below the depth limit the file is listed; at the limit nothing is read.
+        let below = list_directory_json(tmp.path(), &HashSet::new(), 1, 0).unwrap();
+        assert_eq!(
+            below.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
+            ["a.md"]
+        );
+        assert!(list_directory_json(tmp.path(), &HashSet::new(), 1, 1)
             .unwrap()
             .is_empty());
     }
@@ -384,5 +400,11 @@ mod tests {
         let again = filesystem_roots(Some(&crate::config::home()));
         let homes = again.iter().filter(|r| r.path == again[0].path).count();
         assert_eq!(homes, 1);
+        // Another spelling of Home (a symlink, say) is still one root; skipped when there is no Home.
+        if let Ok(home) = dunce::canonicalize(crate::config::home()) {
+            let spelled = filesystem_roots(Some(&home.join(".")));
+            let same = |r: &TreeNode| dunce::canonicalize(&r.path).ok().as_ref() == Some(&home);
+            assert_eq!(spelled.iter().filter(|r| same(r)).count(), 1);
+        }
     }
 }

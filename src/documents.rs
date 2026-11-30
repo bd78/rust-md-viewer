@@ -377,6 +377,10 @@ pub fn parse_delimited(text: &str, ext: &str) -> (Vec<Vec<String>>, char, bool) 
 /// Padding entities, across the whole file, that alignment may add.
 const MAX_ALIGN_PADDING: usize = 8 << 20;
 
+/// Most columns shown: one 5 MiB row of commas would otherwise build millions of columns.
+// shortcut: an arbitrary cap (py-md-view has none); raise it if real files are wider.
+const CSV_MAX_COLUMNS: usize = 1000;
+
 /// Colour every column, optionally padding fields so columns line up.
 ///
 /// Kept as monospaced text rather than a table: that keeps the file's own shape
@@ -390,11 +394,12 @@ pub fn render_delimited(
     if rows.is_empty() {
         return r#"<div class="csv-info">Empty file.</div>"#.to_string();
     }
-    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let all_columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let columns = all_columns.min(CSV_MAX_COLUMNS);
     let mut widths = vec![0; columns];
     if aligned {
         for row in rows {
-            for (index, field) in row.iter().enumerate() {
+            for (index, field) in row.iter().enumerate().take(columns) {
                 widths[index] = widths[index].max(field.chars().count());
             }
         }
@@ -435,7 +440,7 @@ pub fn render_delimited(
         } else {
             r#"<div class="csv-row">"#
         });
-        for (index, field) in row.iter().enumerate() {
+        for (index, field) in row.iter().enumerate().take(columns) {
             if index > 0 {
                 out.push_str(&sep);
             }
@@ -453,6 +458,13 @@ pub fn render_delimited(
         out.push_str(&format!(
             r#"<div class="csv-info csv-cut">Showing the first {} rows.</div>"#,
             thousands(CSV_MAX_ROWS)
+        ));
+    }
+    if all_columns > columns {
+        out.push_str(&format!(
+            r#"<div class="csv-info csv-cut">Showing the first {} of {} columns.</div>"#,
+            thousands(columns),
+            thousands(all_columns)
         ));
     }
     out
@@ -751,6 +763,18 @@ mod tests {
         let (got, _, truncated) = parse_delimited(&text, ".csv");
         assert!(got.len() == CSV_MAX_ROWS && truncated);
         assert!(render_delimited(&got, ',', false, true).contains("Showing the first 5,000 rows."));
+    }
+
+    #[test]
+    fn wide_rows_are_cut_and_say_so() {
+        let wide = ",".repeat(CSV_MAX_COLUMNS + 9);
+        let (got, _, _) = parse_delimited(&wide, ".csv");
+        let html = render_delimited(&got, ',', true, false);
+        assert_eq!(
+            html.matches(r#"<span class="csv-d">"#).count(),
+            CSV_MAX_COLUMNS - 1
+        );
+        assert!(html.contains("Showing the first 1,000 of 1,010 columns."));
     }
 
     #[test]

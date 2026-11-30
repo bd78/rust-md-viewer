@@ -84,15 +84,23 @@ impl State {
     }
 }
 
-/// The step after (`dir` = 1) or before (`dir` = -1) `zoom` in ZOOM_STEPS, clamped at both ends.
+/// The first step in ZOOM_STEPS above `zoom` (`dir` = 1) or the last below it (`dir` = -1),
+/// clamped at both ends; an off-step zoom such as 1.24 goes to 1.25, not past it.
 fn step_zoom(zoom: f64, dir: i32) -> f64 {
-    let nearest = ZOOM_STEPS
-        .iter()
-        .enumerate()
-        .min_by(|a, b| (a.1 - zoom).abs().total_cmp(&(b.1 - zoom).abs()))
-        .map_or(0, |(i, _)| i);
-    let next = (nearest as i32 + dir).clamp(0, ZOOM_STEPS.len() as i32 - 1) as usize;
-    ZOOM_STEPS.get(next).copied().unwrap_or(1.0)
+    let (lo, hi) = (
+        ZOOM_STEPS.first().copied().unwrap_or(1.0),
+        ZOOM_STEPS.last().copied().unwrap_or(1.0),
+    );
+    if dir > 0 {
+        ZOOM_STEPS.iter().copied().find(|&s| s > zoom).unwrap_or(hi)
+    } else {
+        ZOOM_STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&s| s < zoom)
+            .unwrap_or(lo)
+    }
 }
 
 /// The zoom from `--zoom`: finite and positive, clamped to ZOOM_STEPS; anything else is 1.0
@@ -120,7 +128,11 @@ fn register_startup_paths(state: &mut State, paths: &[PathBuf]) -> Option<PathBu
         }
     }
     // shortcut: anchors on the first document's folder, not the common folder of all of them.
-    first_dir.or_else(|| state.docs.first()?.parent().map(Path::to_path_buf))
+    // A missing relative document keeps its spelling, so its parent can be "": no anchor then.
+    first_dir.or_else(|| {
+        let parent = state.docs.first()?.parent()?;
+        (!parent.as_os_str().is_empty()).then(|| parent.to_path_buf())
+    })
 }
 
 /// `navigation_allowed`, remembering in `loaded` once the page has loaded. A refused URL
@@ -299,6 +311,13 @@ mod tests {
         assert_eq!(step_zoom(1.0, -1), 0.90);
         assert_eq!(step_zoom(5.0, 1), 5.0);
         assert_eq!(step_zoom(0.25, -1), 0.25);
+        // Off-step values move to the neighbouring step, not one past it.
+        assert_eq!(step_zoom(1.24, 1), 1.25);
+        assert_eq!(step_zoom(1.26, -1), 1.25);
+        assert_eq!(step_zoom(1.3, 1), 1.50);
+        assert_eq!(step_zoom(1.3, -1), 1.25);
+        assert_eq!(step_zoom(9.0, 1), 5.0);
+        assert_eq!(step_zoom(0.1, -1), 0.25);
     }
 
     #[test]
@@ -399,6 +418,11 @@ mod tests {
         let mut s = empty_state().into_inner().unwrap();
         let anchor = register_startup_paths(&mut s, std::slice::from_ref(&file));
         assert_eq!(anchor, Some(canon(dir.path())));
+
+        // A missing relative document has an empty parent: no anchor, not "".
+        let mut s = empty_state().into_inner().unwrap();
+        let anchor = register_startup_paths(&mut s, &[PathBuf::from("no-such-doc-xyz.md")]);
+        assert_eq!(anchor, None);
     }
 
     fn empty_state() -> Mutex<State> {
