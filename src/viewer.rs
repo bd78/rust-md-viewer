@@ -43,8 +43,8 @@ pub fn render_document(path: &Path, csv_aligned: bool) -> String {
     let body = match kind {
         Kind::Markdown => render_markdown(&text).0,
         Kind::Csv => {
-            let (rows, delimiter, truncated) = parse_delimited(&text, &suffix(path));
-            render_delimited(&rows, delimiter, csv_aligned, truncated)
+            let (rows, width, delimiter, truncated) = parse_delimited(&text, &suffix(path));
+            render_delimited(&rows, width, delimiter, csv_aligned, truncated)
         }
         // shortcut: .svgz is gzip and needs decompressing first; shown as a notice until a gzip decoder is added.
         Kind::Svg if suffix(path) == ".svgz" => not_implemented(path),
