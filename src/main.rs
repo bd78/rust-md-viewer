@@ -1,5 +1,7 @@
 //! md-view: a read-only desktop viewer for Markdown, Mermaid, CSV, SVG and images.
 
+// No console window behind the viewer on Windows; `report` shows CLI output in a message box instead.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 #![deny(
     clippy::unwrap_used,
@@ -12,37 +14,139 @@
 
 use md_view::cli::parse_args;
 use md_view::host::run_host;
+use std::io::{self, Write};
 use std::process::ExitCode;
+
+/// Writes one line; a failed write is ignored, as there is nowhere left to report it.
+fn write_line(out: &mut dyn Write, text: &str) {
+    let _ = writeln!(out, "{text}");
+}
+
+/// Whether stdout and stderr exist. A Windows release build started without redirection has
+/// neither; a parent that captures output gives it at least one.
+#[cfg(windows)]
+fn streams() -> (bool, bool) {
+    use std::os::windows::io::AsRawHandle;
+    (
+        !io::stdout().as_raw_handle().is_null(),
+        !io::stderr().as_raw_handle().is_null(),
+    )
+}
+
+#[cfg(not(windows))]
+fn streams() -> (bool, bool) {
+    (true, true)
+}
+
+#[derive(Debug, PartialEq)]
+enum Target {
+    Stdout,
+    Stderr,
+    Dialog,
+}
+
+/// Errors go to stderr and the rest to stdout, falling back to whichever stream exists; a
+/// message box only when neither does, so a script capturing output is never blocked.
+fn target(error: bool, (stdout, stderr): (bool, bool)) -> Target {
+    match (stdout, stderr) {
+        (false, false) => Target::Dialog,
+        (true, false) => Target::Stdout,
+        (false, true) => Target::Stderr,
+        (true, true) if error => Target::Stderr,
+        (true, true) => Target::Stdout,
+    }
+}
+
+/// Prints `text`, or shows it in a message box when there is no stream to print to.
+fn report(text: &str, error: bool) {
+    match target(error, streams()) {
+        Target::Stdout => write_line(&mut io::stdout(), text),
+        Target::Stderr => write_line(&mut io::stderr(), text),
+        Target::Dialog => show_dialog(text, error),
+    }
+}
+
+fn show_dialog(text: &str, error: bool) {
+    let level = if error {
+        rfd::MessageLevel::Error
+    } else {
+        rfd::MessageLevel::Info
+    };
+    rfd::MessageDialog::new()
+        .set_title("md-view")
+        .set_description(text)
+        .set_level(level)
+        .show();
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let parsed = match parse_args(args.into_iter().skip(1)) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("error: {e}");
+            report(&format!("error: {e}"), true);
             return ExitCode::FAILURE;
         }
     };
 
     if parsed.help {
-        println!(
-            "md-view {} — read-only document viewer",
-            env!("CARGO_PKG_VERSION")
+        report(
+            &format!(
+                "md-view {} — read-only document viewer\nUsage: md-view [OPTIONS] [FILES...]",
+                env!("CARGO_PKG_VERSION")
+            ),
+            false,
         );
-        println!("Usage: md-view [OPTIONS] [FILES...]");
         return ExitCode::SUCCESS;
     }
 
     if parsed.version {
-        println!("md-view {}", env!("CARGO_PKG_VERSION"));
+        report(&format!("md-view {}", env!("CARGO_PKG_VERSION")), false);
         return ExitCode::SUCCESS;
     }
 
     match run_host(parsed) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            report(&format!("error: {e}"), true);
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Broken;
+
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_closed_output_does_not_panic() {
+        write_line(&mut Broken, "md-view 0.1.0");
+    }
+
+    #[test]
+    fn output_falls_back_to_the_stream_that_exists() {
+        assert_eq!(target(true, (true, true)), Target::Stderr);
+        assert_eq!(target(false, (true, true)), Target::Stdout);
+        // A captured stdout with no stderr still receives the error.
+        assert_eq!(target(true, (true, false)), Target::Stdout);
+        assert_eq!(target(false, (false, true)), Target::Stderr);
+        assert_eq!(target(true, (false, false)), Target::Dialog);
+        assert_eq!(target(false, (false, false)), Target::Dialog);
+    }
+
+    #[test]
+    fn tests_run_with_output_so_no_dialog_is_shown() {
+        assert_ne!(target(true, streams()), Target::Dialog);
     }
 }
