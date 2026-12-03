@@ -1,47 +1,193 @@
-//! wry & tao desktop window host for rust-md-viewer.
+//! wry & tao window host (port of app.py's `Viewer` and `Api`).
+//!
+//! As py-md-view does, every navigation rebuilds the whole page (`State::paint`); the page is
+//! served by the `mdview` custom protocol (`security.rs`) together with the files under the
+//! open documents' folders, so relative images load and the page has no size limit.
 
+use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tao::{
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopProxy},
-    window::WindowBuilder,
+    window::{Fullscreen, WindowBuilder},
 };
-use wry::WebViewBuilder;
+use wry::http::{header, Request, Response};
+use wry::{RequestAsyncResponder, WebViewBuilder};
 
-use crate::bridge::{pywebview_shim_script, IpcMessage};
+use crate::bridge::{key_matches, parse_message, pywebview_shim_script, reply_script, IpcMessage};
 use crate::cli::Args;
 use crate::config::{
-    load_prefs, prefs_path, resolve_csv_aligned, resolve_font, resolve_style, ZOOM_STEPS,
+    is_viewable_ext, load_prefs, prefs_path, resolve_csv_aligned, resolve_font, resolve_style,
+    save_prefs, style_bg, Prefs, APP_NAME, DEFAULT_STYLE, FONTS, STYLES, ZOOM_STEPS,
 };
-use crate::page::build_page;
-use crate::sidebar::{filesystem_roots, list_directory_json};
-use crate::viewer::render_document;
+use crate::documents::suffix;
+use crate::links::is_network_path;
+use crate::page::{render_document, render_error, render_welcome, token, Sidebar, TabInfo, View};
+use crate::security::{
+    content_type, is_our_page, local_path_from_href, page_number, page_url, path_from_request,
+    read_capped, served_file_in, Refusal, MAX_SERVED_BYTES, SCHEME,
+};
+use crate::sidebar::{
+    build_doc_tree, build_fs_tree, dir_entries, filesystem_roots, is_under, node_key, same_path,
+    FsNode, KEY_SEP,
+};
+use crate::viewer::document_parts;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum UiEvent {
+    /// Settle a call's promise in the page.
     Eval(String),
+    /// Show a freshly built page. `old_key` is the previous bridge key: if the load fails, it is
+    /// restored so the visible page's controls keep working.
+    Load {
+        url: String,
+        title: String,
+        background: (u8, u8, u8, u8),
+        old_key: String,
+    },
+    ToggleFullscreen,
     Quit,
 }
 
-/// What the host remembers between calls from the page.
+/// Bounds the sets saved to prefs: an unbounded set would grow forever (app.py's `_persist`).
+const MAX_SAVED_EXPANDED: usize = 400;
+const MAX_SAVED_COLLAPSED: usize = 200;
+/// app.py keeps this much of the search text for a repaint.
+const MAX_FIND_QUERY_CHARS: usize = 200;
+
+/// What the host remembers between calls from the page: app.py's `Viewer` fields.
 struct State {
-    /// Open documents, in the order they were opened; `active` indexes it.
+    /// Open documents (tabs), canonical; `active` indexes it. None open is the Start tab.
     docs: Vec<PathBuf>,
     active: usize,
+    style: String,
+    font: String,
     zoom: f64,
-    csv_aligned: bool,
+    fit: bool,
+    csv_align: bool,
+    /// Kept for the session only, so a repaint keeps the search.
+    find_query: String,
+    sidebar_visible: bool,
+    sidebar_width: i64,
+    docs_height: i64,
+    panes: Map<String, Value>,
+    doc_collapsed: HashSet<PathBuf>,
+    /// Node keys of expanded computer-tree folders.
+    expanded: HashSet<String>,
+    /// The computer tree's roots, built once: they must not move while the reader browses.
+    roots: Vec<FsNode>,
+    prefs: Prefs,
+    /// Where prefs are saved; `None` keeps tests off the person's own prefs.
+    prefs_path: Option<PathBuf>,
+    /// The page being served, its number and its bridge key.
+    page: String,
+    page_no: u64,
+    key: String,
+    /// Asks the person a yes/no question; a fixed answer in tests.
+    ask: fn(&str) -> bool,
+    /// The file dialog: chosen paths, starting in the given folder.
+    pick: fn(Option<&Path>) -> Vec<PathBuf>,
+}
+
+fn canon(path: &Path) -> PathBuf {
+    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+fn hex_rgba(hex: &str) -> (u8, u8, u8, u8) {
+    let byte = |i: usize| {
+        hex.get(i..i + 2)
+            .and_then(|h| u8::from_str_radix(h, 16).ok())
+            .unwrap_or(255)
+    };
+    (byte(1), byte(3), byte(5), 255)
 }
 
 impl State {
+    fn new(prefs: Prefs, prefs_path: Option<PathBuf>) -> Self {
+        let int = |key: &str, default: i64| {
+            prefs
+                .get(key)
+                .and_then(Value::as_i64)
+                .filter(|n| *n != 0)
+                .unwrap_or(default)
+        };
+        let doc_collapsed = prefs
+            .get("doc_collapsed")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(|p| canon(Path::new(p)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Keys without a root were saved by an older version: dropped rather than guessed at.
+        let expanded = prefs
+            .get("expanded")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|k| k.contains(KEY_SEP))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        State {
+            docs: Vec::new(),
+            active: 0,
+            style: resolve_style(None, &prefs).to_string(),
+            font: resolve_font(None, &prefs).to_string(),
+            zoom: 1.0,
+            fit: prefs.get("fit").and_then(Value::as_bool).unwrap_or(true),
+            csv_align: resolve_csv_aligned(&prefs),
+            find_query: String::new(),
+            sidebar_visible: prefs
+                .get("sidebar")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            sidebar_width: int("sidebar_width", 264),
+            docs_height: int("docs_height", 220),
+            panes: prefs
+                .get("panes")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default(),
+            doc_collapsed,
+            expanded,
+            roots: Vec::new(),
+            prefs,
+            prefs_path,
+            page: String::new(),
+            page_no: 0,
+            key: String::new(),
+            ask: |_| false,
+            pick: |_| Vec::new(),
+        }
+    }
+
+    fn current(&self) -> Option<&PathBuf> {
+        self.docs.get(self.active)
+    }
+
     /// Adds `path` to the open documents unless it is already there, and returns its index.
-    /// Renders nothing, so start-up can register every path and paint once.
+    /// Paints nothing, so start-up can register every path and paint once.
     fn register(&mut self, path: &Path) -> usize {
         // Canonical, so a file reached by two spellings is one document.
-        let path = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let path = canon(path);
         match self.docs.iter().position(|d| *d == path) {
             Some(i) => i,
             None => {
@@ -51,69 +197,510 @@ impl State {
         }
     }
 
-    /// Opens `path` (or switches to it when already open) and returns the script that shows it.
-    fn show(&mut self, path: &Path) -> String {
-        self.active = self.register(path);
+    /// Opens `path` in a new tab after the active one, or focuses the tab that has it.
+    fn open_tab(&mut self, path: &Path) -> UiEvent {
+        self.insert_tab(path);
         self.paint()
     }
 
-    /// Script that renders the active document and the open-documents list.
-    fn paint(&self) -> String {
-        let Some(path) = self.docs.get(self.active) else {
-            return String::new();
-        };
-        let html = render_document(path, self.csv_aligned);
-        let name = |p: &Path| {
-            p.file_name().map_or_else(
-                || p.display().to_string(),
-                |n| n.to_string_lossy().into_owned(),
-            )
-        };
-        let docs: Vec<Value> = self
-            .docs
+    /// `open_tab` without the paint, so several files can be opened with one.
+    fn insert_tab(&mut self, path: &Path) {
+        let path = canon(path);
+        if let Some(i) = self.docs.iter().position(|d| *d == path) {
+            self.active = i;
+        } else if self.docs.is_empty() {
+            self.docs.push(path);
+            self.active = 0;
+        } else {
+            let at = (self.active + 1).min(self.docs.len());
+            self.docs.insert(at, path);
+            self.active = at;
+        }
+    }
+
+    /// Points the active tab at `path` (app.py's `show`; history is not kept yet).
+    fn show(&mut self, path: &Path) -> UiEvent {
+        let path = canon(path);
+        match self.docs.get_mut(self.active) {
+            Some(slot) => *slot = path,
+            None => {
+                self.docs.push(path);
+                self.active = self.docs.len() - 1;
+            }
+        }
+        self.paint()
+    }
+
+    fn tab_infos(&self) -> Vec<TabInfo> {
+        if self.docs.is_empty() {
+            return vec![TabInfo {
+                title: "Start".into(),
+                path: String::new(),
+                stale: false,
+            }];
+        }
+        self.docs
             .iter()
-            .map(|d| json!({"name": name(d), "path": d.to_string_lossy()}))
+            .map(|d| TabInfo {
+                title: file_name(d),
+                path: d.to_string_lossy().into_owned(),
+                stale: false,
+            })
+            .collect()
+    }
+
+    fn sidebar(&self) -> Sidebar {
+        Sidebar {
+            visible: self.sidebar_visible,
+            width: self.sidebar_width,
+            docs_height: self.docs_height,
+            panes: self.panes.clone(),
+            docs: build_doc_tree(&self.docs, self.active, &self.doc_collapsed),
+            files: build_fs_tree(&self.roots, &self.expanded),
+        }
+    }
+
+    /// The page for the active tab (app.py's `_page_for`). Never fails: a bad document gets
+    /// an error page.
+    fn page_for(&self) -> String {
+        let tabs = self.tab_infos();
+        let sidebar = self.sidebar();
+        let view = View {
+            style: &self.style,
+            font: &self.font,
+            zoom: self.zoom,
+            fit: self.fit,
+            scroll: 0.0,
+            can_go_back: false,
+            tabs: &tabs,
+            active_tab: self.active,
+            sidebar: &sidebar,
+            csv_align: self.csv_align,
+            find_query: &self.find_query,
+        };
+        let Some(path) = self.current() else {
+            return render_welcome(&view);
+        };
+        let shown = path.display().to_string();
+        match std::fs::metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                render_error("File not found", &shown, &view)
+            }
+            Err(e) => render_error("Cannot read this file", &e.to_string(), &view),
+            Ok(m) if m.is_dir() => render_error("That is a folder", &shown, &view),
+            // Reading a FIFO or a device would block forever.
+            Ok(m) if !m.is_file() => render_error("Not a regular file", &shown, &view),
+            Ok(_) => match document_parts(path, self.csv_align) {
+                Ok(parts) => render_document(path, &parts, &view),
+                Err(e) => render_error("Cannot read this file", &e.to_string(), &view),
+            },
+        }
+    }
+
+    fn title(&self) -> String {
+        let extra = if self.docs.len() > 1 {
+            format!(" [{}]", self.docs.len())
+        } else {
+            String::new()
+        };
+        match self.current() {
+            Some(p) => format!("{} - {APP_NAME}{extra}", file_name(p)),
+            None => format!("{APP_NAME}{extra}"),
+        }
+    }
+
+    /// Rebuilds the page for the active tab under a new number and bridge key, so the page
+    /// on screen loses access (app.py's `_paint` and `_stage`).
+    fn paint(&mut self) -> UiEvent {
+        self.page = self.page_for();
+        self.page_no += 1;
+        let old_key = self.key.clone();
+        // No randomness leaves the key empty, which no call matches: the page has no bridge.
+        self.key = token(32).unwrap_or_default();
+        UiEvent::Load {
+            url: page_url(self.page_no, &self.key),
+            title: self.title(),
+            background: hex_rgba(style_bg(&self.style)),
+            old_key,
+        }
+    }
+
+    /// Saves the view state (app.py's `_persist`).
+    fn persist(&mut self) {
+        let mut expanded: Vec<&String> = self.expanded.iter().take(MAX_SAVED_EXPANDED).collect();
+        expanded.sort();
+        let mut collapsed: Vec<String> = self
+            .doc_collapsed
+            .iter()
+            .take(MAX_SAVED_COLLAPSED)
+            .map(|p| p.to_string_lossy().into_owned())
             .collect();
-        format!(
-            "window.showDocument({}, {});window.setDocs({}, {});",
-            json!(html),
-            json!(name(path)),
-            Value::Array(docs),
+        collapsed.sort();
+        let zoom = (self.zoom * 10_000.0).round() / 10_000.0;
+        let updates = json!({
+            "style": self.style, "style_default": DEFAULT_STYLE,
+            "zoom": zoom, "fit": self.fit,
+            "font": self.font, "csv_align": self.csv_align,
+            "sidebar": self.sidebar_visible, "sidebar_width": self.sidebar_width,
+            "docs_height": self.docs_height, "panes": self.panes,
+            "expanded": expanded, "doc_collapsed": collapsed,
+        });
+        if let Value::Object(map) = updates {
+            self.prefs.extend(map);
+        }
+        if let Some(path) = &self.prefs_path {
+            save_prefs(path, &self.prefs);
+        }
+    }
+
+    /// Opens a link target: viewable files in the window, anything else via the OS after
+    /// asking (app.py's `open_path`).
+    fn open_path(&mut self, href: &str) -> (bool, Option<UiEvent>) {
+        let base = match self.current().and_then(|p| p.parent()) {
+            Some(dir) => dir.to_path_buf(),
+            None => std::env::current_dir().unwrap_or_default(),
+        };
+        let Some(path) = local_path_from_href(href, &base) else {
+            return (false, None);
+        };
+        // Before any access: a document must not make this PC sign in to another computer
+        // just because the reader clicked a link.
+        if is_network_path(&path)
+            && !(self.ask)(&format!(
+                "This link reads from another computer on the network.\n\
+                 Windows may send your sign-in to it.\n\n{}\n\nOpen it?",
+                path.display()
+            ))
+        {
+            return (false, None);
+        }
+        let ext = suffix(&path);
+        // On macOS a folder with an extension may be a bundle (.app) that `open` launches.
+        if path.is_dir() && !(cfg!(target_os = "macos") && !ext.is_empty()) {
+            let _ = crate::links::open_path(&path);
+            return (false, None);
+        }
+        if is_viewable_ext(&ext) {
+            return (true, Some(self.show(&path)));
+        }
+        // Asked every time, as a browser does for a download: the link may be a program.
+        if (self.ask)(&format!(
+            "md-view cannot show {}.\n\nOpen it with its default app?\n\n{}",
+            file_name(&path),
+            path.display()
+        )) {
+            let _ = crate::links::open_path(&path);
+        }
+        (false, None)
+    }
+
+    /// Expands the computer tree down to the active document under every root holding it.
+    fn reveal_current(&mut self) -> bool {
+        let Some(path) = self.current().cloned() else {
+            return false;
+        };
+        for root in &self.roots {
+            let root_path = Path::new(&root.path);
+            if !is_under(&path, root_path) {
+                continue;
+            }
+            let id = root.root.as_deref().unwrap_or_default();
+            let mut cursor = path.parent();
+            while let Some(dir) = cursor {
+                self.expanded.insert(node_key(id, &dir.to_string_lossy()));
+                if same_path(dir, root_path) {
+                    break;
+                }
+                cursor = dir.parent();
+            }
+        }
+        self.persist();
+        true
+    }
+
+    fn select_tab(&mut self, index: i64) -> Option<UiEvent> {
+        let i = usize::try_from(index).ok()?;
+        if i >= self.docs.len() || i == self.active {
+            return None;
+        }
+        self.active = i;
+        Some(self.paint())
+    }
+
+    fn close_tab(&mut self, index: i64) -> Option<UiEvent> {
+        let i = if index < 0 {
             self.active
-        )
+        } else {
+            usize::try_from(index).ok()?
+        };
+        // The last tab (or the Start tab) closes the window, as a browser does.
+        if self.docs.len() <= 1 && i == 0 {
+            return Some(UiEvent::Quit);
+        }
+        if i >= self.docs.len() {
+            return None;
+        }
+        self.docs.remove(i);
+        if self.active > i || self.active >= self.docs.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+        Some(self.paint())
+    }
+
+    fn step_tab(&mut self, forward: bool) -> Option<UiEvent> {
+        let n = self.docs.len();
+        if n == 0 {
+            return None;
+        }
+        let next = if forward {
+            (self.active + 1) % n
+        } else {
+            (self.active + n - 1) % n
+        };
+        self.select_tab(i64::try_from(next).ok()?)
+    }
+
+    fn pick_file(&mut self, new_tab: bool) -> (Value, Option<UiEvent>) {
+        let start = self
+            .current()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf);
+        let chosen = (self.pick)(start.as_deref());
+        let Some(first) = chosen.first().cloned() else {
+            return (Value::Null, None);
+        };
+        let event = if new_tab || chosen.len() > 1 || self.current().is_some() {
+            // Only the last page is ever seen: one paint, not one per file.
+            for path in &chosen {
+                self.insert_tab(path);
+            }
+            self.paint()
+        } else {
+            self.show(&first)
+        };
+        (json!(first.to_string_lossy()), Some(event))
+    }
+
+    fn list_dir(path: &str) -> Value {
+        let target = Path::new(path);
+        let denied = json!({"path": path, "entries": [], "more": 0, "denied": true});
+        // A path from the page must not make this PC sign in to another host.
+        if is_network_path(target) || !target.is_dir() {
+            return denied;
+        }
+        match dir_entries(target) {
+            Ok((entries, more)) => {
+                json!({"path": path, "entries": entries, "more": more, "denied": false})
+            }
+            Err(_) => denied,
+        }
     }
 }
 
-/// The first step in ZOOM_STEPS above `zoom` (`dir` = 1) or the last below it (`dir` = -1),
-/// clamped at both ends; an off-step zoom such as 1.24 goes to 1.25, not past it.
-fn step_zoom(zoom: f64, dir: i32) -> f64 {
-    let (lo, hi) = (
-        ZOOM_STEPS.first().copied().unwrap_or(1.0),
-        ZOOM_STEPS.last().copied().unwrap_or(1.0),
-    );
-    if dir > 0 {
-        ZOOM_STEPS.iter().copied().find(|&s| s > zoom).unwrap_or(hi)
-    } else {
-        ZOOM_STEPS
+/// The value at `i`, or `None` when it is missing or null.
+fn opt(args: &[Value], i: usize) -> Option<&Value> {
+    args.get(i).filter(|v| !v.is_null())
+}
+
+fn text<'a>(method: &str, args: &'a [Value], i: usize) -> Result<&'a str, String> {
+    args.get(i)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{method}: argument {i} must be text"))
+}
+
+fn int(method: &str, args: &[Value], i: usize, default: Option<i64>) -> Result<i64, String> {
+    match (opt(args, i), default) {
+        (None, Some(d)) => Ok(d),
+        (value, _) => value
+            .and_then(Value::as_i64)
+            .ok_or_else(|| format!("{method}: argument {i} must be a whole number")),
+    }
+}
+
+fn texts(method: &str, args: &[Value], i: usize) -> Result<Vec<String>, String> {
+    match opt(args, i) {
+        None => Ok(Vec::new()),
+        Some(Value::Array(items)) => Ok(items
             .iter()
-            .rev()
-            .copied()
-            .find(|&s| s < zoom)
-            .unwrap_or(lo)
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()),
+        Some(_) => Err(format!("{method}: argument {i} must be a list")),
     }
 }
 
-/// The zoom from `--zoom`: finite and positive, clamped to ZOOM_STEPS; anything else is 1.0
-/// (`setZoom(inf)` or `NaN` would stop the page's script).
-fn initial_zoom(zoom: Option<f64>) -> f64 {
+/// Runs one call from the page (app.py's `Api`): the value its promise resolves to, and what
+/// the window must do next, if anything. Unknown methods and wrong argument types are errors.
+fn handle_call(
+    s: &mut State,
+    method: &str,
+    args: &[Value],
+) -> Result<(Value, Option<UiEvent>), String> {
+    let none = |value: Value| Ok((value, None));
+    match method {
+        "go_back" | "go_forward" | "mermaid_missing" => {
+            Err(format!("{method}: not implemented yet"))
+        }
+        "refresh" => Ok((Value::Null, Some(s.paint()))),
+        "open_path" => {
+            let (opened, event) = s.open_path(text(method, args, 0)?);
+            Ok((json!(opened), event))
+        }
+        "open_external" => {
+            let url = text(method, args, 0)?;
+            let scheme = url.split_once(':').map(|(s, _)| s.to_ascii_lowercase());
+            if matches!(scheme.as_deref(), Some("http" | "https" | "ftp" | "mailto")) {
+                let _ = open::that_detached(url);
+            }
+            none(Value::Null)
+        }
+        "select_tab" => Ok((Value::Null, s.select_tab(int(method, args, 0, None)?))),
+        "close_tab" => Ok((Value::Null, s.close_tab(int(method, args, 0, Some(-1))?))),
+        "next_tab" | "prev_tab" => Ok((Value::Null, s.step_tab(method == "next_tab"))),
+        "new_tab" => Ok(s.pick_file(true)),
+        "pick_file" => Ok(s.pick_file(false)),
+        "list_dir" => none(State::list_dir(text(method, args, 0)?)),
+        "set_expanded" => {
+            s.expanded = texts(method, args, 0)?
+                .into_iter()
+                .filter(|k| k.contains(KEY_SEP))
+                .collect();
+            s.persist();
+            none(json!(true))
+        }
+        "set_doc_collapsed" => {
+            s.doc_collapsed = texts(method, args, 0)?
+                .iter()
+                .filter(|p| !p.is_empty())
+                .map(|p| canon(Path::new(p)))
+                .collect();
+            s.persist();
+            none(json!(true))
+        }
+        "open_from_tree" => {
+            let path = Path::new(text(method, args, 0)?);
+            // Folders are expanded by the tree, not opened; the tree lists only viewable files.
+            if path.is_dir() || !path.exists() || !is_viewable_ext(&suffix(path)) {
+                return none(json!(false));
+            }
+            Ok((json!(true), Some(s.open_tab(path))))
+        }
+        "set_sidebar" => {
+            let visible = match opt(args, 0) {
+                None => true,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| format!("{method}: argument 0 must be true or false"))?,
+            };
+            let width = int(method, args, 1, Some(0))?;
+            let panes = match opt(args, 2) {
+                None => None,
+                Some(Value::Object(map)) => Some(map),
+                Some(_) => return Err(format!("{method}: argument 2 must be an object")),
+            };
+            let docs_height = int(method, args, 3, Some(0))?;
+            // Every argument is checked above: a rejected call changes nothing.
+            s.sidebar_visible = visible;
+            if width != 0 {
+                s.sidebar_width = width.clamp(160, 640);
+            }
+            if docs_height != 0 {
+                s.docs_height = docs_height.clamp(60, 1200);
+            }
+            if let Some(map) = panes {
+                // Only the two panes there are: the page cannot grow prefs.json.
+                s.panes = ["docs", "files"]
+                    .iter()
+                    .filter_map(|k| {
+                        map.get(*k)
+                            .and_then(Value::as_bool)
+                            .map(|b| (k.to_string(), json!(b)))
+                    })
+                    .collect();
+            }
+            s.persist();
+            none(json!(true))
+        }
+        "reveal_active" => {
+            if !s.reveal_current() {
+                return none(json!(false));
+            }
+            Ok((json!(true), Some(s.paint())))
+        }
+        "toggle_fullscreen" => Ok((Value::Null, Some(UiEvent::ToggleFullscreen))),
+        "set_find_query" => {
+            let query = match opt(args, 0) {
+                None => "",
+                Some(v) => v
+                    .as_str()
+                    .ok_or_else(|| format!("{method}: argument 0 must be text"))?,
+            };
+            s.find_query = query.chars().take(MAX_FIND_QUERY_CHARS).collect();
+            none(json!(true))
+        }
+        "set_font" => {
+            let name = text(method, args, 0)?;
+            if !FONTS.contains(&name) {
+                return none(json!(false));
+            }
+            s.font = name.to_string();
+            s.persist();
+            none(json!(true))
+        }
+        "toggle_csv_align" => {
+            s.csv_align = !s.csv_align;
+            s.persist();
+            Ok((json!(s.csv_align), Some(s.paint())))
+        }
+        "save_view_prefs" => {
+            let Some(Value::Object(state)) = opt(args, 0) else {
+                return Err(format!("{method}: argument 0 must be an object"));
+            };
+            // Both checked before anything changes: a rejected call changes nothing.
+            let zoom = state.get("zoom").map(Value::as_f64);
+            let fit = state.get("fit").map(Value::as_bool);
+            if matches!(zoom, Some(None)) || matches!(fit, Some(None)) {
+                return none(json!(false));
+            }
+            if let Some(Some(z)) = zoom {
+                s.zoom = clamp_zoom(z);
+            }
+            if let Some(style) = state.get("style").and_then(Value::as_str) {
+                if STYLES.contains(&style) {
+                    s.style = style.to_string();
+                }
+            }
+            if let Some(Some(f)) = fit {
+                s.fit = f;
+            }
+            s.persist();
+            none(json!(true))
+        }
+        other => Err(format!("unknown method {other}")),
+    }
+}
+
+/// A zoom clamped to ZOOM_STEPS; a non-finite one (`setZoom(inf)` would stop the page's
+/// script) is 1.0.
+fn clamp_zoom(zoom: f64) -> f64 {
     let (lo, hi) = (
         ZOOM_STEPS.first().copied().unwrap_or(1.0),
         ZOOM_STEPS.last().copied().unwrap_or(1.0),
     );
-    match zoom {
-        Some(z) if z.is_finite() && z > 0.0 => z.clamp(lo, hi),
-        _ => 1.0,
+    if zoom.is_finite() && zoom > 0.0 {
+        zoom.clamp(lo, hi)
+    } else {
+        1.0
     }
+}
+
+/// `--zoom`, else the remembered zoom, else 1.0, clamped (cli.py).
+fn initial_zoom(zoom: Option<f64>, prefs: &Prefs) -> f64 {
+    clamp_zoom(
+        zoom.filter(|z| *z != 0.0)
+            .or_else(|| prefs.get("zoom").and_then(Value::as_f64))
+            .unwrap_or(1.0),
+    )
 }
 
 /// Registers the command-line files as documents and returns the folder the explorer starts at:
@@ -122,7 +709,7 @@ fn register_startup_paths(state: &mut State, paths: &[PathBuf]) -> Option<PathBu
     let mut first_dir = None;
     for p in paths {
         if p.is_dir() {
-            first_dir.get_or_insert_with(|| dunce::canonicalize(p).unwrap_or_else(|_| p.clone()));
+            first_dir.get_or_insert_with(|| canon(p));
         } else {
             state.register(p);
         }
@@ -135,21 +722,129 @@ fn register_startup_paths(state: &mut State, paths: &[PathBuf]) -> Option<PathBu
     })
 }
 
-/// `navigation_allowed`, remembering in `loaded` once the page has loaded. A refused URL
-/// does not count, so the real page load that follows it is still allowed.
-fn allow_navigation(loaded: &std::cell::Cell<bool>, url: &str) -> bool {
-    let allowed = navigation_allowed(url, !loaded.get());
-    if allowed {
-        loaded.set(true);
+/// Runs a call from the page. Calls from a page other than the one on screen (a stale key,
+/// or none) are refused, as py-md-view's `dispatch` does.
+fn answer(state: &Mutex<State>, msg: &IpcMessage) -> (Result<Value, String>, Option<UiEvent>) {
+    // A dialog on this thread holds the state while it pumps messages: waiting would deadlock.
+    // Anything else (a protocol worker copying the page) holds it only briefly: wait for it.
+    if IN_MODAL.with(Cell::get) {
+        return (Err("busy".to_string()), None);
     }
-    allowed
+    match state.lock() {
+        Ok(mut s) if key_matches(&msg.key, &s.key) => {
+            match handle_call(&mut s, &msg.method, &msg.args) {
+                Ok((value, event)) => (Ok(value), event),
+                Err(e) => (Err(e), None),
+            }
+        }
+        Ok(_) => (Err("stale page".to_string()), None),
+        Err(_) => (Err("state poisoned".to_string()), None),
+    }
 }
 
-/// Whether the webview may load `url`: only the page itself, as the first navigation.
-/// `with_html` loads it as `data:text/html;…` on WebView2 and `about:blank` on WebKitGTK; later
-/// navigations to either would be a document's link, so they are refused too.
-fn navigation_allowed(url: &str, first: bool) -> bool {
-    first && (url == "about:blank" || url.starts_with("data:text/html"))
+thread_local! {
+    /// Whether this thread is showing a native dialog (see `answer`).
+    static IN_MODAL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `show`, a native dialog, with `IN_MODAL` set.
+fn modal<T>(show: impl FnOnce() -> T) -> T {
+    let outer = IN_MODAL.with(|m| m.replace(true));
+    let result = show();
+    IN_MODAL.with(|m| m.set(outer));
+    result
+}
+
+/// Runs a call from the page and settles its promise, then does what the call asked.
+fn dispatch(state: &Mutex<State>, proxy: &EventLoopProxy<UiEvent>, body: &str) {
+    let Some(msg) = parse_message(body) else {
+        return;
+    };
+    let (result, event) = answer(state, &msg);
+    let _ = proxy.send_event(UiEvent::Eval(reply_script(&msg.key, msg.id, &result)));
+    if let Some(event) = event {
+        let _ = proxy.send_event(event);
+    }
+}
+
+fn respond(status: u16, mime: &str, body: Vec<u8>) -> Response<Cow<'static, [u8]>> {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(Cow::<'static, [u8]>::Owned(body))
+        .unwrap_or_else(|_| Response::new(Cow::Borrowed(&[][..])))
+}
+
+/// What the protocol answers for `request_path`: the current page, or a file under the folder
+/// of any open document, as open at request time.
+fn serve(state: &Mutex<State>, request_path: &str) -> Response<Cow<'static, [u8]>> {
+    let refused = |r: Refusal| respond(r.status(), "text/plain", Vec::new());
+    if let Some(n) = page_number(request_path) {
+        let page = state
+            .lock()
+            .ok()
+            .filter(|s| s.page_no == n)
+            .map(|s| s.page.clone().into_bytes());
+        return match page {
+            Some(html) => respond(200, "text/html; charset=utf-8", html),
+            None => refused(Refusal::NotFound),
+        };
+    }
+    let Some(requested) = path_from_request(request_path) else {
+        return refused(Refusal::NotFound);
+    };
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(s) = state.lock() {
+        for dir in s.docs.iter().filter_map(|d| d.parent()) {
+            if !roots.iter().any(|r| r == dir) {
+                roots.push(dir.to_path_buf());
+            }
+        }
+    }
+    let file = served_file_in(&requested, &roots)
+        .and_then(|(real, f)| Ok((read_capped(f, MAX_SERVED_BYTES)?, content_type(&real))));
+    match file {
+        Ok((bytes, mime)) => respond(200, mime, bytes),
+        Err(r) => refused(r),
+    }
+}
+
+/// Threads reading files for the protocol, and how many requests may wait for them: beyond
+/// that a request is refused (503) instead of costing a thread and a read buffer each. The page
+/// has its own worker, so a document's images never hold the next page back.
+const FILE_WORKERS: usize = 4;
+const FILE_QUEUE: usize = 256;
+const PAGE_QUEUE: usize = 8;
+
+/// Starts `workers` threads that run `work` on each job sent to the returned queue, which
+/// holds at most `bound` waiting jobs. A thread the OS refuses is an error, not a panic.
+fn spawn_workers<J: Send + 'static>(
+    name: &str,
+    workers: usize,
+    bound: usize,
+    work: impl Fn(J) + Send + Clone + 'static,
+) -> std::io::Result<SyncSender<J>> {
+    let (queue, jobs) = sync_channel::<J>(bound);
+    let jobs = Arc::new(Mutex::new(jobs));
+    for i in 0..workers {
+        let (jobs, work) = (Arc::clone(&jobs), work.clone());
+        std::thread::Builder::new()
+            .name(format!("{name}-{i}"))
+            .spawn(move || loop {
+                // The lock is released at the end of this statement, before the work runs.
+                let job = match jobs.lock() {
+                    Ok(jobs) => jobs.recv(),
+                    Err(_) => return,
+                };
+                match job {
+                    Ok(job) => work(job),
+                    Err(_) => return, // the queue is gone: the window closed
+                }
+            })?;
+    }
+    Ok(queue)
 }
 
 /// Whether a refused link goes to the system browser: web pages only, never file: or script URLs.
@@ -160,66 +855,42 @@ fn is_web_url(url: &str) -> bool {
 }
 
 fn open_externally(url: &str) {
-    if is_web_url(url) {
+    if is_web_url(url) && !is_our_page(url) {
         let _ = open::that_detached(url);
     }
 }
 
-/// Runs one call from the page: the value its promise resolves to, and a script to run, if any.
-fn handle_call(
-    state: &Mutex<State>,
-    method: &str,
-    args: &Value,
-) -> Result<(Value, String), String> {
-    let mut s = state.lock().map_err(|_| "state poisoned".to_string())?;
-    let arg = |i: usize| args.get(i).ok_or(format!("{method}: missing argument {i}"));
-    match method {
-        "open_path" => {
-            let p = arg(0)?.as_str().ok_or("open_path: path is not text")?;
-            let p = Path::new(p);
-            if !p.is_file() {
-                return Ok((Value::Bool(false), String::new()));
-            }
-            Ok((Value::Bool(true), s.show(p)))
-        }
-        "open_file" => Ok(match rfd::FileDialog::new().pick_file() {
-            Some(p) => (Value::Bool(true), s.show(&p)),
-            None => (Value::Bool(false), String::new()),
-        }),
-        "activate_doc" => {
-            let i = arg(0)?
-                .as_u64()
-                .ok_or("activate_doc: index is not a number")? as usize;
-            if i >= s.docs.len() {
-                return Err(format!("activate_doc: no document {i}"));
-            }
-            s.active = i;
-            Ok((Value::Bool(true), s.paint()))
-        }
-        "refresh" => Ok((Value::Null, s.paint())),
-        "list_dir" => {
-            let p = arg(0)?.as_str().ok_or("list_dir: path is not text")?;
-            // An unreadable folder rejects, so the page can retry.
-            let nodes = list_directory_json(Path::new(p), &HashSet::new(), 1, 0)
-                .map_err(|e| format!("list_dir: cannot read {p}: {e}"))?;
-            Ok((json!(nodes), String::new()))
-        }
-        "zoom_in" | "zoom_out" => {
-            s.zoom = step_zoom(s.zoom, if method == "zoom_in" { 1 } else { -1 });
-            Ok((json!(s.zoom), format!("window.setZoom({});", s.zoom)))
-        }
-        "toggle_sidebar" => Ok((Value::Null, "window.toggleSidebar();".to_string())),
-        other => Err(format!("unknown method {other}")),
-    }
+fn ask_yes_no(question: &str) -> bool {
+    modal(|| {
+        rfd::MessageDialog::new()
+            .set_title(APP_NAME)
+            .set_description(question)
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show()
+    }) == rfd::MessageDialogResult::Yes
 }
 
-/// Runs a call and settles the page's promise for it (see `pywebview_shim_script`).
-fn dispatch(state: &Mutex<State>, proxy: &EventLoopProxy<UiEvent>, msg: &IpcMessage) {
-    let script = match handle_call(state, &msg.method, &msg.args) {
-        Ok((value, js)) => format!("{js}window.__ipcResolve({}, true, {value});", msg.id),
-        Err(e) => format!("window.__ipcResolve({}, false, {});", msg.id, json!(e)),
-    };
-    let _ = proxy.send_event(UiEvent::Eval(script));
+fn pick_files(start: Option<&Path>) -> Vec<PathBuf> {
+    let mut dialog = rfd::FileDialog::new()
+        .add_filter(
+            "Viewable files",
+            &[
+                "md", "markdown", "mmd", "mermaid", "svg", "png", "jpg", "jpeg", "gif", "webp",
+                "bmp", "csv", "tsv", "tab",
+            ],
+        )
+        .add_filter("Markdown", &["md", "markdown", "mdown", "mkd"])
+        .add_filter("Mermaid", &["mmd", "mermaid"])
+        .add_filter(
+            "Images",
+            &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg"],
+        )
+        .add_filter("CSV", &["csv", "tsv", "tab"])
+        .add_filter("All files", &["*"]);
+    if let Some(dir) = start {
+        dialog = dialog.set_directory(dir);
+    }
+    modal(|| dialog.pick_files()).unwrap_or_default()
 }
 
 pub fn run_host(args: Args) -> Result<(), Box<dyn std::error::Error>> {
@@ -227,34 +898,59 @@ pub fn run_host(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let proxy = event_loop.create_proxy();
 
     let prefs = load_prefs(&prefs_path());
-    let style = resolve_style(args.style.as_deref(), &prefs);
-    let font = resolve_font(args.font.as_deref(), &prefs);
-    let csv_aligned = resolve_csv_aligned(&prefs);
-    let zoom = initial_zoom(args.zoom);
-
-    let mut state = State {
-        docs: Vec::new(),
-        active: 0,
-        zoom,
-        csv_aligned,
-    };
+    let mut state = State::new(prefs, Some(prefs_path()));
+    state.style = resolve_style(args.style.as_deref(), &state.prefs).to_string();
+    state.font = resolve_font(args.font.as_deref(), &state.prefs).to_string();
+    state.zoom = initial_zoom(args.zoom, &state.prefs);
+    state.ask = ask_yes_no;
+    state.pick = pick_files;
     let anchor = register_startup_paths(&mut state, &args.paths);
-    let roots = filesystem_roots(anchor.as_deref());
-    let html_content = build_page(style, font, zoom, csv_aligned, &roots);
+    state.roots = filesystem_roots(anchor.as_deref());
+    // Start where the documents live.
+    if let Some(key) = state
+        .roots
+        .first()
+        .filter(|r| r.root.as_deref() == Some("anchor"))
+        .and_then(|r| r.key.clone())
+    {
+        state.expanded.insert(key);
+    }
+    let UiEvent::Load {
+        url,
+        title,
+        background,
+        ..
+    } = state.paint()
+    else {
+        return Err("no start page".into());
+    };
     let state = Arc::new(Mutex::new(state));
 
     let window = WindowBuilder::new()
-        .with_title("md-view")
+        .with_title(&title)
         .with_inner_size(tao::dpi::LogicalSize::new(1100.0, 820.0))
         .with_min_inner_size(tao::dpi::LogicalSize::new(420.0, 320.0))
         .build(&event_loop)?;
 
+    let ipc_state = Arc::clone(&state);
+    // Off the UI thread: a file read must not freeze the window, and the state lock may be
+    // held there by an open dialog.
+    let worker = |state: &Arc<Mutex<State>>| {
+        let state = Arc::clone(state);
+        move |(path, responder): (String, RequestAsyncResponder)| {
+            responder.respond(serve(&state, &path));
+        }
+    };
+    let pages = spawn_workers("mdview-page", 1, PAGE_QUEUE, worker(&state))?;
+    let files = spawn_workers("mdview-file", FILE_WORKERS, FILE_QUEUE, worker(&state))?;
     let ipc_proxy = proxy.clone();
-    let loaded = std::cell::Cell::new(false);
     let webview = WebViewBuilder::new()
-        // The init script, and so the host API, runs in any page this webview loads: keep it on ours.
-        .with_navigation_handler(move |url| {
-            if allow_navigation(&loaded, &url) {
+        .with_background_color(background)
+        .with_devtools(args.debug)
+        // The init script, and so the host API, runs in any page this webview loads: keep it on
+        // ours. Links never navigate (the viewer script cancels them), so this is a backstop.
+        .with_navigation_handler(|url| {
+            if is_our_page(&url) {
                 return true;
             }
             open_externally(&url);
@@ -267,12 +963,28 @@ pub fn run_host(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         // At document creation, so the page's own script can call the API; the main-frame-only
         // variant runs on WebView2's ContentLoading, after the page's inline script.
         .with_initialization_script_for_main_only(pywebview_shim_script(), false)
-        .with_ipc_handler(move |request| {
-            if let Ok(msg) = serde_json::from_str::<IpcMessage>(request.body()) {
-                dispatch(&state, &ipc_proxy, &msg);
+        .with_asynchronous_custom_protocol(
+            SCHEME.into(),
+            move |_id, request: Request<Vec<u8>>, responder: RequestAsyncResponder| {
+                let path = request.uri().path().to_string();
+                let queue = if page_number(&path).is_some() {
+                    &pages
+                } else {
+                    &files
+                };
+                if let Err(full) = queue.try_send((path, responder)) {
+                    let (TrySendError::Full((_, responder))
+                    | TrySendError::Disconnected((_, responder))) = full;
+                    responder.respond(respond(503, "text/plain", Vec::new()));
+                }
+            },
+        )
+        .with_ipc_handler(move |request: Request<String>| {
+            if is_our_page(&request.uri().to_string()) {
+                dispatch(&ipc_state, &ipc_proxy, request.body());
             }
         })
-        .with_html(&html_content)
+        .with_url(&url)
         .build(&window)?;
 
     event_loop.run(move |event, _, control_flow| {
@@ -282,7 +994,12 @@ pub fn run_host(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 event: WindowEvent::CloseRequested,
                 ..
             }
-            | Event::UserEvent(UiEvent::Quit) => *control_flow = ControlFlow::Exit,
+            | Event::UserEvent(UiEvent::Quit) => {
+                if let Ok(mut s) = state.lock() {
+                    s.persist();
+                }
+                *control_flow = ControlFlow::Exit;
+            }
             // wry follows corner drags on its own but not maximize/restore: size it explicitly.
             Event::WindowEvent {
                 event: WindowEvent::Resized(size),
@@ -293,8 +1010,32 @@ pub fn run_host(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     size: wry::dpi::PhysicalSize::new(size.width, size.height).into(),
                 });
             }
-            Event::UserEvent(UiEvent::Eval(script)) if !script.is_empty() => {
+            Event::UserEvent(UiEvent::Eval(script)) => {
                 let _ = webview.evaluate_script(&script);
+            }
+            Event::UserEvent(UiEvent::Load {
+                url,
+                title,
+                background,
+                old_key,
+            }) => {
+                window.set_title(&title);
+                let _ = webview.set_background_color(background);
+                // load_url can fail (WebView2 rejects the URL, the webview is closed). The new
+                // key already rotated, so the old page's controls send a key nothing matches.
+                // Restore it: the old page is still visible, and Refresh keeps working.
+                if let Err(_e) = webview.load_url(&url) {
+                    if let Ok(mut s) = state.lock() {
+                        s.key = old_key;
+                    }
+                }
+            }
+            Event::UserEvent(UiEvent::ToggleFullscreen) => {
+                let next = match window.fullscreen() {
+                    Some(_) => None,
+                    None => Some(Fullscreen::Borderless(None)),
+                };
+                window.set_fullscreen(next);
             }
             _ => {}
         }
@@ -305,72 +1046,514 @@ pub fn run_host(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn zoom_steps_move_and_clamp() {
-        assert_eq!(step_zoom(1.0, 1), 1.10);
-        assert_eq!(step_zoom(1.0, -1), 0.90);
-        assert_eq!(step_zoom(5.0, 1), 5.0);
-        assert_eq!(step_zoom(0.25, -1), 0.25);
-        // Off-step values move to the neighbouring step, not one past it.
-        assert_eq!(step_zoom(1.24, 1), 1.25);
-        assert_eq!(step_zoom(1.26, -1), 1.25);
-        assert_eq!(step_zoom(1.3, 1), 1.50);
-        assert_eq!(step_zoom(1.3, -1), 1.25);
-        assert_eq!(step_zoom(9.0, 1), 5.0);
-        assert_eq!(step_zoom(0.1, -1), 0.25);
+    fn state() -> State {
+        State::new(Prefs::new(), None)
     }
 
-    #[test]
-    fn bad_calls_are_errors() {
-        let st = Mutex::new(State {
-            docs: Vec::new(),
-            active: 0,
-            zoom: 1.0,
-            csv_aligned: false,
-        });
-        assert!(handle_call(&st, "nope", &json!([])).is_err());
-        assert!(handle_call(&st, "open_path", &json!([])).is_err());
-        assert!(handle_call(&st, "activate_doc", &json!([3])).is_err());
+    fn call(s: &mut State, method: &str, args: Value) -> Result<(Value, Option<UiEvent>), String> {
+        let args = args.as_array().cloned().unwrap_or_default();
+        handle_call(s, method, &args)
     }
 
-    #[test]
-    fn opening_twice_keeps_one_document_and_switches_back() {
+    fn files(names: &[&str]) -> (tempfile::TempDir, Vec<PathBuf>) {
         let dir = tempfile::tempdir().unwrap();
-        let (a, b) = (dir.path().join("a.md"), dir.path().join("b.txt"));
-        std::fs::write(&a, "# A").unwrap();
-        std::fs::write(&b, "B").unwrap();
-        let st = Mutex::new(State {
-            docs: Vec::new(),
-            active: 0,
-            zoom: 1.0,
-            csv_aligned: false,
-        });
-        for p in [&a, &b, &a] {
-            handle_call(&st, "open_path", &json!([p])).unwrap();
-        }
-        let s = st.lock().unwrap();
-        assert_eq!(s.docs.len(), 2);
-        assert_eq!(s.active, 0);
-        drop(s);
-        let (missing, js) =
-            handle_call(&st, "open_path", &json!([dir.path().join("x.md")])).unwrap();
-        assert_eq!((missing, js), (json!(false), String::new()));
-        let (listing, _) = handle_call(&st, "list_dir", &json!([dir.path()])).unwrap();
-        assert_eq!(listing.as_array().map(Vec::len), Some(2));
+        let paths = names
+            .iter()
+            .map(|n| {
+                let p = dunce::canonicalize(dir.path()).unwrap().join(n);
+                std::fs::write(&p, format!("# {n}")).unwrap();
+                p
+            })
+            .collect();
+        (dir, paths)
     }
 
     #[test]
-    fn only_the_first_load_of_our_page_is_allowed() {
-        assert!(navigation_allowed("about:blank", true));
-        assert!(navigation_allowed(
-            "data:text/html;charset=utf-8;base64,PGI+",
-            true
-        ));
-        assert!(!navigation_allowed("about:blank", false));
-        assert!(!navigation_allowed("data:text/html;base64,PGI+", false));
-        for url in ["https://x", "file:///C:/x", "javascript:alert(1)"] {
-            assert!(!navigation_allowed(url, true), "{url}");
+    fn unknown_methods_and_wrong_argument_types_are_errors() {
+        let mut s = state();
+        for (method, args) in [
+            ("nope", json!([])),
+            ("_persist", json!([])),
+            ("open_path", json!([])),
+            ("open_path", json!([3])),
+            ("open_external", json!([null])),
+            ("select_tab", json!(["1"])),
+            ("select_tab", json!([])),
+            ("close_tab", json!([1.5])),
+            ("list_dir", json!([{}])),
+            ("set_expanded", json!(["a"])),
+            ("set_doc_collapsed", json!([7])),
+            ("open_from_tree", json!([true])),
+            ("set_sidebar", json!(["yes"])),
+            ("set_sidebar", json!([true, "wide"])),
+            ("set_sidebar", json!([true, 300, []])),
+            ("set_find_query", json!([5])),
+            ("set_font", json!([])),
+            ("save_view_prefs", json!(["zoom"])),
+            ("save_view_prefs", json!([])),
+        ] {
+            assert!(
+                call(&mut s, method, args.clone()).is_err(),
+                "{method} {args}"
+            );
         }
+    }
+
+    #[test]
+    fn features_not_ported_yet_reject_without_breaking_anything() {
+        let mut s = state();
+        for method in ["go_back", "go_forward", "mermaid_missing"] {
+            let err = call(&mut s, method, json!([])).unwrap_err();
+            assert!(err.ends_with("not implemented yet"), "{err}");
+        }
+        assert_eq!(s.page_no, 0);
+    }
+
+    #[test]
+    fn every_page_gets_a_new_number_and_key() {
+        let mut s = state();
+        let first = s.paint();
+        let (no, key) = (s.page_no, s.key.clone());
+        let UiEvent::Load { url, title, .. } = first else {
+            panic!("{first:?}")
+        };
+        assert_eq!(url, page_url(no, &key));
+        assert_eq!(title, "md-view");
+        assert!(s.page.contains(r#"<body class="mode-blank single-tab""#));
+        s.paint();
+        assert_eq!(s.page_no, no + 1);
+        assert!(!key_matches(&key, &s.key), "the old page loses the bridge");
+    }
+
+    #[test]
+    fn calls_from_a_stale_or_keyless_page_are_refused() {
+        let st = Mutex::new(state());
+        let msg = |key: &str, query: &str| IpcMessage {
+            id: 1,
+            key: key.to_string(),
+            method: "set_find_query".into(),
+            args: vec![json!(query)],
+        };
+        // Before the first page there is no key, so nothing passes, not even "".
+        assert!(answer(&st, &msg("", "denied")).0.is_err());
+        st.lock().unwrap().paint();
+        let key = st.lock().unwrap().key.clone();
+        for bad in ["", "wrong", "é"] {
+            assert!(answer(&st, &msg(bad, "denied")).0.is_err(), "{bad}");
+        }
+        assert_eq!(st.lock().unwrap().find_query, "");
+        assert_eq!(answer(&st, &msg(&key, "allowed")).0, Ok(json!(true)));
+        assert_eq!(st.lock().unwrap().find_query, "allowed");
+        st.lock().unwrap().paint();
+        assert!(answer(&st, &msg(&key, "stale")).0.is_err());
+        assert_eq!(st.lock().unwrap().find_query, "allowed");
+        // A call made while a dialog is open on this thread is refused, not waited for.
+        let fresh = st.lock().unwrap().key.clone();
+        assert_eq!(
+            modal(|| answer(&st, &msg(&fresh, "x")).0),
+            Err("busy".into())
+        );
+        assert_eq!(st.lock().unwrap().find_query, "allowed");
+        // A protocol worker holding the state for a moment delays a call; it does not refuse it.
+        let held = st.lock().unwrap();
+        std::thread::scope(|scope| {
+            let call = scope.spawn(|| answer(&st, &msg(&fresh, "waited")).0);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(held);
+            assert_eq!(call.join().unwrap(), Ok(json!(true)));
+        });
+        assert_eq!(st.lock().unwrap().find_query, "waited");
+    }
+
+    #[test]
+    fn opening_switches_or_inserts_tabs_like_app_py() {
+        let (_dir, p) = files(&["a.md", "b.md", "c.md"]);
+        let mut s = state();
+        for path in &p[..2] {
+            s.open_tab(path);
+        }
+        assert_eq!((s.docs.clone(), s.active), (p[..2].to_vec(), 1));
+        s.active = 0;
+        s.open_tab(&p[2]);
+        assert_eq!(s.docs, [p[0].clone(), p[2].clone(), p[1].clone()]);
+        assert_eq!(s.active, 1);
+        s.open_tab(&p[0]);
+        assert_eq!((s.docs.len(), s.active), (3, 0));
+        assert!(s.title().starts_with("a.md - md-view [3]"));
+        // The page shows the hierarchy, all three tabs and the active document.
+        assert!(s
+            .page
+            .contains(r#"<div class="tab" role="tab" data-index="2""#));
+        assert!(s.page.contains("\"docsTree\":[{"));
+        assert!(s.page.contains("<h1"));
+    }
+
+    #[test]
+    fn tab_selection_cycling_and_closing() {
+        let (_dir, p) = files(&["a.md", "b.md", "c.md"]);
+        let mut s = state();
+        for path in &p {
+            s.register(path);
+        }
+        assert!(call(&mut s, "select_tab", json!([2])).unwrap().1.is_some());
+        assert_eq!(s.active, 2);
+        assert!(call(&mut s, "select_tab", json!([2])).unwrap().1.is_none());
+        assert!(call(&mut s, "select_tab", json!([9])).unwrap().1.is_none());
+        assert!(call(&mut s, "select_tab", json!([-1])).unwrap().1.is_none());
+        call(&mut s, "next_tab", json!([])).unwrap();
+        assert_eq!(s.active, 0);
+        call(&mut s, "prev_tab", json!([])).unwrap();
+        assert_eq!(s.active, 2);
+        // Closing before the active tab keeps the same document active.
+        call(&mut s, "close_tab", json!([0])).unwrap();
+        assert_eq!((s.docs.len(), s.current()), (2, Some(&p[2])));
+        call(&mut s, "close_tab", json!([])).unwrap();
+        assert_eq!((s.docs.clone(), s.active), (vec![p[1].clone()], 0));
+        assert_eq!(
+            call(&mut s, "close_tab", json!([-1])).unwrap().1,
+            Some(UiEvent::Quit)
+        );
+        let mut empty = state();
+        assert_eq!(
+            call(&mut empty, "close_tab", json!([])).unwrap().1,
+            Some(UiEvent::Quit)
+        );
+        assert!(call(&mut empty, "next_tab", json!([])).unwrap().1.is_none());
+    }
+
+    #[test]
+    fn open_path_follows_links_resolved_through_the_base() {
+        let (dir, p) = files(&["a.md", "b.md"]);
+        std::fs::write(dir.path().join("setup.exe"), b"MZ").unwrap();
+        let mut s = state();
+        s.open_tab(&p[0]);
+        let href = crate::security::file_url(&p[1]);
+        let (opened, event) = call(&mut s, "open_path", json!([href])).unwrap();
+        assert_eq!(opened, json!(true));
+        assert!(event.is_some());
+        // Replaces the active tab, as app.py's show does.
+        assert_eq!(s.docs, [p[1].clone()]);
+        // A program is only opened after asking; the test answers no.
+        assert_eq!(
+            call(&mut s, "open_path", json!(["setup.exe"])).unwrap(),
+            (json!(false), None)
+        );
+        assert_eq!(
+            call(&mut s, "open_path", json!(["#top"])).unwrap(),
+            (json!(false), None)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn network_links_ask_before_any_access() {
+        let mut s = state();
+        s.ask = |q| {
+            assert!(q.contains("another computer"), "{q}");
+            false
+        };
+        for href in ["file://zeus/share/a.md", r"\\zeus\share\a.md"] {
+            assert_eq!(
+                call(&mut s, "open_path", json!([href])).unwrap(),
+                (json!(false), None)
+            );
+        }
+        let listing = call(&mut s, "list_dir", json!([r"\\zeus\share"]))
+            .unwrap()
+            .0;
+        assert_eq!(listing["denied"], json!(true));
+    }
+
+    #[test]
+    fn the_tree_opens_only_viewable_files_in_a_new_tab() {
+        let (dir, p) = files(&["a.md", "b.md"]);
+        std::fs::write(dir.path().join("setup.exe"), b"MZ").unwrap();
+        let mut s = state();
+        s.open_tab(&p[0]);
+        let open = |s: &mut State, path: &Path| call(s, "open_from_tree", json!([path])).unwrap().0;
+        assert_eq!(open(&mut s, &dir.path().join("setup.exe")), json!(false));
+        assert_eq!(open(&mut s, dir.path()), json!(false));
+        assert_eq!(open(&mut s, &dir.path().join("none.md")), json!(false));
+        assert_eq!(open(&mut s, &p[1]), json!(true));
+        assert_eq!((s.docs.len(), s.active), (2, 1));
+    }
+
+    #[test]
+    fn list_dir_answers_in_trees_py_shape() {
+        let (dir, _p) = files(&["a.md"]);
+        let mut s = state();
+        let path = dir.path().to_string_lossy().into_owned();
+        let listing = call(&mut s, "list_dir", json!([path])).unwrap().0;
+        assert_eq!(listing["denied"], json!(false));
+        assert_eq!(listing["entries"][0]["name"], json!("a.md"));
+        assert_eq!(listing["entries"][0]["dir"], json!(false));
+        let missing = dir.path().join("missing").to_string_lossy().into_owned();
+        let denied = call(&mut s, "list_dir", json!([missing])).unwrap().0;
+        assert_eq!(
+            (denied["denied"].clone(), denied["entries"].clone()),
+            (json!(true), json!([]))
+        );
+    }
+
+    #[test]
+    fn setters_update_the_view_state() {
+        let mut s = state();
+        let sep = KEY_SEP;
+        call(
+            &mut s,
+            "set_expanded",
+            json!([[format!("home{sep}/x"), "no-root"]]),
+        )
+        .unwrap();
+        assert_eq!(s.expanded, [format!("home{sep}/x")].into());
+        call(
+            &mut s,
+            "set_sidebar",
+            json!([false, 5000, {"docs": false, "evil": true}, 10]),
+        )
+        .unwrap();
+        assert_eq!(
+            (s.sidebar_visible, s.sidebar_width, s.docs_height),
+            (false, 640, 60)
+        );
+        assert_eq!(Value::Object(s.panes.clone()), json!({"docs": false}));
+        call(&mut s, "set_sidebar", json!([])).unwrap();
+        assert!(s.sidebar_visible && s.sidebar_width == 640);
+        assert_eq!(
+            call(&mut s, "set_font", json!(["serif"])).unwrap().0,
+            json!(true)
+        );
+        assert_eq!(
+            call(&mut s, "set_font", json!(["comic"])).unwrap().0,
+            json!(false)
+        );
+        assert_eq!(s.font, "serif");
+        call(&mut s, "set_find_query", json!(["é".repeat(300)])).unwrap();
+        assert_eq!(s.find_query.chars().count(), MAX_FIND_QUERY_CHARS);
+        call(&mut s, "set_find_query", json!([null])).unwrap();
+        assert_eq!(s.find_query, "");
+        let saved = call(
+            &mut s,
+            "save_view_prefs",
+            json!([{"zoom": 1e9, "style": "dark", "fit": false, "mode": "doc"}]),
+        );
+        assert_eq!(saved.unwrap().0, json!(true));
+        assert_eq!((s.zoom, s.style.as_str(), s.fit), (5.0, "dark", false));
+        call(&mut s, "save_view_prefs", json!([{"style": "neon"}])).unwrap();
+        assert_eq!(s.style, "dark");
+        assert_eq!(
+            call(&mut s, "save_view_prefs", json!([{"zoom": "x"}]))
+                .unwrap()
+                .0,
+            json!(false)
+        );
+        let (aligned, event) = call(&mut s, "toggle_csv_align", json!([])).unwrap();
+        assert_eq!((aligned, event.is_some()), (json!(true), true));
+        assert_eq!(s.prefs.get("csv_align"), Some(&json!(true)));
+        assert_eq!(s.prefs.get("style_default"), Some(&json!(DEFAULT_STYLE)));
+        assert_eq!(
+            call(&mut s, "toggle_fullscreen", json!([])).unwrap().1,
+            Some(UiEvent::ToggleFullscreen)
+        );
+    }
+
+    #[test]
+    fn prefs_are_written_through_config_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prefs.json");
+        let mut s = State::new(Prefs::new(), Some(path.clone()));
+        call(
+            &mut s,
+            "set_sidebar",
+            json!([false, 300, {"files": false}, 400]),
+        )
+        .unwrap();
+        call(&mut s, "set_font", json!(["mono"])).unwrap();
+        let back = State::new(load_prefs(&path), None);
+        assert_eq!(
+            (
+                back.sidebar_visible,
+                back.sidebar_width,
+                back.docs_height,
+                back.font.as_str()
+            ),
+            (false, 300, 400, "mono")
+        );
+        assert_eq!(Value::Object(back.panes), json!({"files": false}));
+    }
+
+    #[test]
+    fn collapsed_folders_survive_a_repaint() {
+        let (dir, p) = files(&["a.md"]);
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("b.md"), "# b").unwrap();
+        let mut s = state();
+        s.open_tab(&p[0]);
+        s.open_tab(&sub.join("b.md"));
+        let sub = canon(&sub);
+        call(&mut s, "set_doc_collapsed", json!([[sub, ""]])).unwrap();
+        assert_eq!(s.doc_collapsed, [sub.clone()].into());
+        s.paint();
+        let tree = build_doc_tree(&s.docs, s.active, &s.doc_collapsed);
+        let folder = tree[0].children.iter().find(|c| c.is_dir).unwrap();
+        assert!(!folder.open);
+    }
+
+    #[test]
+    fn reveal_expands_every_folder_down_to_the_document() {
+        let (dir, _p) = files(&[]);
+        let root = canon(dir.path());
+        let deep = root.join("x").join("y");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("d.md"), "# d").unwrap();
+        let mut s = state();
+        s.roots = filesystem_roots(Some(&root));
+        assert_eq!(
+            call(&mut s, "reveal_active", json!([])).unwrap(),
+            (json!(false), None)
+        );
+        s.open_tab(&deep.join("d.md"));
+        assert!(call(&mut s, "reveal_active", json!([]))
+            .unwrap()
+            .1
+            .is_some());
+        for dir in [&root, &root.join("x"), &deep] {
+            assert!(
+                s.expanded
+                    .contains(&node_key("anchor", &dir.to_string_lossy())),
+                "{dir:?}"
+            );
+        }
+        assert!(!s.expanded.contains(&node_key(
+            "anchor",
+            &root.parent().unwrap().to_string_lossy()
+        )));
+    }
+
+    #[test]
+    fn missing_folders_and_unreadable_documents_get_error_pages() {
+        let (dir, _p) = files(&[]);
+        let mut s = state();
+        s.docs.push(dir.path().join("gone.md"));
+        s.paint();
+        assert!(s.page.contains("<h1>File not found</h1>"));
+        s.docs[0] = dir.path().to_path_buf();
+        s.paint();
+        assert!(s.page.contains("<h1>That is a folder</h1>"));
+    }
+
+    #[test]
+    fn the_protocol_serves_the_current_page_and_the_documents_folder_only() {
+        let (dir, p) = files(&["a.md"]);
+        let img = dir.path().join("img");
+        std::fs::create_dir(&img).unwrap();
+        std::fs::write(img.join("x.png"), b"PNG").unwrap();
+        let st = Mutex::new(state());
+        st.lock().unwrap().open_tab(&p[0]);
+        let no = st.lock().unwrap().page_no;
+        let page = serve(&st, &format!("/page/{no}"));
+        assert_eq!(page.status(), 200);
+        assert_eq!(page.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(String::from_utf8_lossy(page.body()).contains("<h1"));
+        assert_eq!(serve(&st, &format!("/page/{}", no + 1)).status(), 404);
+        let url = crate::security::file_url(&canon(&img.join("x.png")));
+        let request = &url[crate::security::ORIGIN.len()..];
+        let file = serve(&st, request);
+        assert_eq!(
+            (file.status().as_u16(), file.body().as_ref()),
+            (200, b"PNG".as_ref())
+        );
+        assert_eq!(file.headers()[header::CONTENT_TYPE], "image/png");
+        let outside = crate::security::file_url(&canon(dir.path()).parent().unwrap().join("x"));
+        assert_eq!(
+            serve(&st, &outside[crate::security::ORIGIN.len()..]).status(),
+            403
+        );
+        assert_eq!(serve(&st, "/elsewhere").status(), 404);
+        // With nothing open there is no folder to serve.
+        assert_eq!(serve(&Mutex::new(state()), request).status(), 403);
+    }
+
+    #[test]
+    fn the_protocol_serves_every_open_documents_folder_until_it_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = canon(dir.path());
+        let (a, b) = (base.join("a"), base.join("b"));
+        for d in [&a, &b, &base.join("c")] {
+            std::fs::create_dir(d).unwrap();
+            std::fs::write(d.join("x.png"), b"PNG").unwrap();
+        }
+        std::fs::write(a.join("a.md"), "# a").unwrap();
+        std::fs::write(b.join("b.md"), "# b").unwrap();
+        let st = Mutex::new(state());
+        st.lock().unwrap().open_tab(&b.join("b.md"));
+        st.lock().unwrap().open_tab(&a.join("a.md"));
+        let status = |p: &Path| {
+            let url = crate::security::file_url(p);
+            serve(&st, &url[crate::security::ORIGIN.len()..]).status()
+        };
+        // The second tab is active; the first tab's folder is still served.
+        assert_eq!(st.lock().unwrap().active, 1);
+        assert_eq!(status(&b.join("x.png")), 200);
+        assert_eq!(status(&a.join("x.png")), 200);
+        // Not an open document's folder, nor traversal out of one.
+        assert_eq!(status(&base.join("c").join("x.png")), 403);
+        assert_eq!(status(&a.join("..").join("c").join("x.png")), 403);
+        assert_eq!(status(&a.join("none.png")), 404);
+        // Closed: its folder is refused again.
+        st.lock().unwrap().close_tab(0);
+        assert_eq!(status(&b.join("x.png")), 403);
+        assert_eq!(status(&a.join("x.png")), 200);
+    }
+
+    #[test]
+    fn start_up_zoom_comes_from_the_flag_then_prefs() {
+        let prefs: Prefs = json!({"zoom": 1.5}).as_object().cloned().unwrap();
+        assert_eq!(initial_zoom(None, &Prefs::new()), 1.0);
+        assert_eq!(initial_zoom(None, &prefs), 1.5);
+        assert_eq!(initial_zoom(Some(1.25), &prefs), 1.25);
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -2.0] {
+            assert_eq!(initial_zoom(Some(bad), &Prefs::new()), 1.0, "{bad}");
+        }
+        assert_eq!(initial_zoom(Some(0.01), &prefs), 0.25);
+        assert_eq!(initial_zoom(Some(99.0), &prefs), 5.0);
+    }
+
+    #[test]
+    fn a_directory_argument_anchors_the_explorer_instead_of_opening() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, sub) = (dir.path().join("a.md"), dir.path().join("sub"));
+        std::fs::write(&file, "# A").unwrap();
+        std::fs::create_dir(&sub).unwrap();
+
+        let mut s = state();
+        let anchor = register_startup_paths(&mut s, &[file.clone(), sub.clone()]);
+        assert_eq!(s.docs, [canon(&file)]);
+        assert_eq!(anchor, Some(canon(&sub)));
+
+        let mut s = state();
+        let anchor = register_startup_paths(&mut s, std::slice::from_ref(&file));
+        assert_eq!(anchor, Some(canon(dir.path())));
+
+        // A missing relative document has an empty parent: no anchor, not "".
+        let mut s = state();
+        let anchor = register_startup_paths(&mut s, &[PathBuf::from("no-such-doc-xyz.md")]);
+        assert_eq!(anchor, None);
+    }
+
+    #[test]
+    fn register_adds_once_without_switching() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.md"), dir.path().join("b.md"));
+        let mut s = state();
+        let got: Vec<usize> = [&a, &b, &a].iter().map(|p| s.register(p)).collect();
+        assert_eq!(got, [0, 1, 0]);
+        assert_eq!((s.docs.len(), s.active), (2, 0));
+    }
+
+    #[test]
+    fn only_web_links_leave_for_the_browser() {
         assert!(is_web_url("https://x") && is_web_url("HTTP://x"));
         for url in [
             "file:///C:/x",
@@ -384,86 +1567,59 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_navigation_does_not_use_up_the_page_load() {
-        let loaded = std::cell::Cell::new(false);
-        assert!(!allow_navigation(&loaded, "https://x"));
-        assert!(allow_navigation(&loaded, "data:text/html;base64,PGI+"));
-        assert!(!allow_navigation(&loaded, "data:text/html;base64,PGI+"));
-    }
-
-    #[test]
-    fn zoom_from_the_command_line_is_finite_positive_and_clamped() {
-        assert_eq!(initial_zoom(None), 1.0);
-        for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0, -2.0] {
-            assert_eq!(initial_zoom(Some(bad)), 1.0, "{bad}");
-        }
-        assert_eq!(initial_zoom(Some(1.3)), 1.3);
-        assert_eq!(initial_zoom(Some(0.01)), 0.25);
-        assert_eq!(initial_zoom(Some(99.0)), 5.0);
-    }
-
-    #[test]
-    fn a_directory_argument_anchors_the_explorer_instead_of_opening() {
-        let dir = tempfile::tempdir().unwrap();
-        let (file, sub) = (dir.path().join("a.md"), dir.path().join("sub"));
-        std::fs::write(&file, "# A").unwrap();
-        std::fs::create_dir(&sub).unwrap();
-        let canon = |p: &Path| dunce::canonicalize(p).unwrap();
-
-        let mut s = empty_state().into_inner().unwrap();
-        let anchor = register_startup_paths(&mut s, &[file.clone(), sub.clone()]);
-        assert_eq!(s.docs, [canon(&file)]);
-        assert_eq!(anchor, Some(canon(&sub)));
-
-        let mut s = empty_state().into_inner().unwrap();
-        let anchor = register_startup_paths(&mut s, std::slice::from_ref(&file));
-        assert_eq!(anchor, Some(canon(dir.path())));
-
-        // A missing relative document has an empty parent: no anchor, not "".
-        let mut s = empty_state().into_inner().unwrap();
-        let anchor = register_startup_paths(&mut s, &[PathBuf::from("no-such-doc-xyz.md")]);
-        assert_eq!(anchor, None);
-    }
-
-    fn empty_state() -> Mutex<State> {
-        Mutex::new(State {
-            docs: Vec::new(),
-            active: 0,
-            zoom: 1.0,
-            csv_aligned: false,
+    fn protocol_queue_is_bounded_and_hands_back_what_it_cannot_take() {
+        let (started, on_start) = std::sync::mpsc::channel::<u32>();
+        let (release, on_release) = std::sync::mpsc::channel::<()>();
+        let on_release = Arc::new(Mutex::new(on_release));
+        let queue = spawn_workers("test", 1, 1, move |n: u32| {
+            started.send(n).unwrap();
+            on_release.lock().unwrap().recv().unwrap();
         })
+        .unwrap();
+        queue.try_send(1).unwrap();
+        assert_eq!(on_start.recv().unwrap(), 1, "the worker is busy with 1");
+        queue.try_send(2).unwrap();
+        // Full: the job comes back, so its request can still be answered.
+        assert!(matches!(queue.try_send(3), Err(TrySendError::Full(3))));
+        release.send(()).unwrap();
+        assert_eq!(on_start.recv().unwrap(), 2);
+        release.send(()).unwrap();
     }
 
     #[test]
-    fn refresh_with_no_documents_does_nothing() {
-        let st = empty_state();
-        assert_eq!(
-            handle_call(&st, "refresh", &json!([])).unwrap(),
-            (Value::Null, String::new())
+    fn rejected_settings_change_nothing() {
+        let mut s = state();
+        let before = (s.sidebar_visible, s.sidebar_width, s.docs_height);
+        assert!(call(&mut s, "set_sidebar", json!([false, 300, [], 400])).is_err());
+        assert_eq!((s.sidebar_visible, s.sidebar_width, s.docs_height), before);
+        let before = (s.zoom, s.style.clone(), s.fit);
+        let saved = call(
+            &mut s,
+            "save_view_prefs",
+            json!([{"zoom": 2, "style": "dark", "fit": "bad"}]),
         );
+        assert_eq!(saved.unwrap().0, json!(false));
+        assert_eq!((s.zoom, s.style.clone(), s.fit), before);
+        // A valid partial update still applies.
+        call(&mut s, "save_view_prefs", json!([{"zoom": 2}])).unwrap();
+        assert_eq!((s.zoom, s.style.clone(), s.fit), (2.0, before.1, before.2));
     }
 
     #[test]
-    fn list_dir_rejects_an_unreadable_folder() {
-        let dir = tempfile::tempdir().unwrap();
-        let st = empty_state();
-        assert!(handle_call(&st, "list_dir", &json!([dir.path().join("missing")])).is_err());
-        let (listing, _) = handle_call(&st, "list_dir", &json!([dir.path()])).unwrap();
-        assert_eq!(listing, json!([]));
+    fn picking_several_files_paints_once() {
+        let mut s = state();
+        // Missing files: each would still be read and rendered by a paint of its own.
+        s.pick = |_| ["a.md", "b.md", "c.md"].map(PathBuf::from).to_vec();
+        let before = s.page_no;
+        let (first, event) = call(&mut s, "pick_file", json!([])).unwrap();
+        assert!(first.is_string() && event.is_some());
+        assert_eq!(s.page_no, before + 1, "one page for three files");
+        assert_eq!((s.docs.len(), s.active), (3, 2));
     }
 
     #[test]
-    fn register_adds_once_without_switching() {
-        let dir = tempfile::tempdir().unwrap();
-        let (a, b) = (dir.path().join("a.md"), dir.path().join("b.md"));
-        let mut s = State {
-            docs: Vec::new(),
-            active: 0,
-            zoom: 1.0,
-            csv_aligned: false,
-        };
-        let got: Vec<usize> = [&a, &b, &a].iter().map(|p| s.register(p)).collect();
-        assert_eq!(got, [0, 1, 0]);
-        assert_eq!((s.docs.len(), s.active), (2, 0));
+    fn background_follows_the_style() {
+        assert_eq!(hex_rgba(style_bg("dark")), (0x0d, 0x11, 0x17, 255));
+        assert_eq!(hex_rgba(style_bg("github")), (255, 255, 255, 255));
     }
 }

@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 /// Longer hrefs give `None` without touching the file system: no real link is this long, and
 /// the cap bounds the work a hostile document can cause with one click.
-const MAX_HREF_LEN: usize = 32 * 1024;
+pub(crate) const MAX_HREF_LEN: usize = 32 * 1024;
 
 /// The local path a link points at, or `None` when it names none (empty, fragment only,
 /// an embedded NUL, too long). `file:` URLs are decoded; anything else is a path relative to
@@ -71,7 +71,7 @@ fn native(path: String) -> PathBuf {
 /// `..` applies to what a symlink points at. Links are followed here one hop at a time rather
 /// than by the OS, so a link to a network share comes back unresolved, before anything
 /// touches the share, and the caller asks first.
-fn resolve(path: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve(path: &Path) -> Option<PathBuf> {
     let mut links_left = MAX_LINKS;
     resolve_following(path, &mut links_left)
 }
@@ -125,7 +125,9 @@ fn resolve_following(path: &Path, links_left: &mut usize) -> Option<PathBuf> {
 
 /// Python's `urllib.parse.unquote`: `%XX` with two hex digits becomes that byte, anything
 /// else stays, and bytes that are not UTF-8 become U+FFFD.
-fn percent_decode(s: &str) -> String {
+/// Percent-decodes `s` into raw bytes: every `%XX` becomes one byte, everything else passes
+/// through as itself. The result is not assumed to be valid UTF-8 — file names are not either.
+pub(crate) fn percent_decode_bytes(s: &str) -> Vec<u8> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -145,7 +147,11 @@ fn percent_decode(s: &str) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
+}
+
+pub(crate) fn percent_decode(s: &str) -> String {
+    String::from_utf8_lossy(&percent_decode_bytes(s)).into_owned()
 }
 
 fn hex(digit: u8) -> Option<u8> {

@@ -1,374 +1,720 @@
-//! Page HTML assembly (port of page.py and styles.py).
+//! HTML assembly (port of page.py): the page shell with its CSP and nonce, toolbar, tabs,
+//! sidebar, find bar, and the page per document. The stylesheet and the viewer script are
+//! py-md-view's, embedded unchanged (`assets/viewer.css` = `styles.BASE_CSS`,
+//! `assets/viewer.js` = `viewer_js.VIEWER_JS`); like page.py, nothing is substituted into them.
+//! The page is rebuilt on every navigation, as py-md-view's `_paint` does.
 
-use crate::config::{style_bg, style_label};
-use crate::sidebar::TreeNode;
+use std::path::Path;
 
-/// JSON that is safe inside an inline `<script>`: every `<` becomes the escape `\u003c`, so neither
-/// `</script>` nor `<!--` (which can make the parser skip the real `</script>`) reaches the HTML parser.
-/// Valid because `<` only ever appears inside JSON string literals here.
-fn script_safe(json: &str) -> String {
-    json.replace('<', "\\u003c")
+use serde::Serialize;
+use serde_json::{json, Map, Value};
+
+use crate::config::{font_label, style_label, APP_NAME, FONTS, STYLES, ZOOM_STEPS};
+use crate::html::escape;
+use crate::security::{csp, file_url};
+use crate::sidebar::{DocNode, FsNode};
+use crate::viewer::DocParts;
+
+/// styles.py's BASE_CSS.
+pub const VIEWER_CSS: &str = include_str!("../assets/viewer.css");
+/// viewer_js.py's VIEWER_JS.
+pub const VIEWER_JS: &str = include_str!("../assets/viewer.js");
+
+const ICON_BACK: &str = r#"<svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>"#;
+const ICON_MINUS: &str = r#"<svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg>"#;
+const ICON_PLUS: &str = r#"<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>"#;
+const ICON_FIT: &str = concat!(
+    r#"<svg viewBox="0 0 24 24"><path d="M4 9V5a1 1 0 011-1h4M20 9V5a1 1 0 00-1-1h-4"#,
+    r#"M4 15v4a1 1 0 001 1h4M20 15v4a1 1 0 01-1 1h-4"/></svg>"#
+);
+const ICON_STYLE: &str = concat!(
+    r#"<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/>"#,
+    r#"<path d="M12 3a9 9 0 000 18z" fill="currentColor" stroke="none"/></svg>"#
+);
+const ICON_RELOAD: &str =
+    r#"<svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 11-2.6-6.4M21 3v5h-5"/></svg>"#;
+const ICON_OPEN: &str = r#"<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 012-2h4l2 2h7a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg>"#;
+const ICON_PANEL: &str = concat!(
+    r#"<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/>"#,
+    r#"<path d="M9 4v16"/></svg>"#
+);
+const ICON_FONT: &str =
+    r#"<svg viewBox="0 0 24 24"><path d="M4 19l6-14 6 14M6.5 14h7M16 19h4"/></svg>"#;
+const ICON_FIND: &str = concat!(
+    r#"<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/>"#,
+    r#"<path d="M20.5 20.5L16.5 16.5"/></svg>"#
+);
+const ICON_UP: &str = r#"<svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg>"#;
+const ICON_DOWN: &str = r#"<svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>"#;
+const ICON_ALIGN: &str = concat!(
+    r#"<svg viewBox="0 0 24 24"><path d="M4 6h6M4 12h6M4 18h6"#,
+    r#"M14 6h6M14 12h6M14 18h6"/></svg>"#
+);
+
+/// A radio-style popup menu; `options` are (value, label).
+fn choice_menu_html(
+    menu_id: &str,
+    kind: &str,
+    heading: &str,
+    options: &[(&str, &str)],
+    active: &str,
+    swatches: bool,
+    keys: bool,
+) -> String {
+    let rows: Vec<String> = options
+        .iter()
+        .enumerate()
+        .map(|(i, (value, label))| {
+            let checked = if *value == active { "true" } else { "false" };
+            let swatch = if swatches {
+                format!(r#"<span class="swatch s-{value}"></span>"#)
+            } else {
+                "<span></span>".to_string()
+            };
+            let hint = if keys {
+                format!(r#"<span class="key">{}</span>"#, i + 1)
+            } else {
+                "<span></span>".to_string()
+            };
+            format!(
+                r#"    <button type="button" role="menuitemradio" data-value="{value}" aria-checked="{checked}">{swatch}<span>{}</span>{hint}<span class="tick"></span></button>"#,
+                escape(label)
+            )
+        })
+        .collect();
+    let heading = escape(heading);
+    format!(
+        "<div class=\"menu\" id=\"{menu_id}\" data-kind=\"{kind}\" role=\"menu\" aria-label=\"{heading}\" hidden>\n    <div class=\"group\">{heading}</div>\n{}\n  </div>",
+        rows.join("\n")
+    )
 }
 
-/// 16 random bytes, hex: the nonce that lets only the page's own script run.
-fn random_nonce() -> Result<String, getrandom::Error> {
-    let mut bytes = [0u8; 16];
-    getrandom::getrandom(&mut bytes)?;
-    Ok(hex::encode(bytes))
+/// The shell. Both trees are painted by the viewer script from `__MDV__`.
+const SIDEBAR_HTML: &str = r#"<div id="sidebar">
+  <section class="pane docs" id="paneDocs">
+    <header data-pane="docs"><span class="caret">&#9662;</span>
+      <span>Open documents</span><span class="count" id="docsCount"></span></header>
+    <div class="tree" id="docsTree"></div>
+  </section>
+  <div id="paneGrip" title="Drag to resize the panels"></div>
+  <section class="pane files" id="paneFiles">
+    <header data-pane="files"><span class="caret">&#9662;</span>
+      <span>Computer</span>
+      <button class="reveal" id="revealBtn" type="button"
+              title="Reveal the open document">&#9678;</button></header>
+    <div class="tree" id="filesTree"></div>
+  </section>
+</div>
+<div id="sideResize" title="Drag to resize"></div>"#;
+
+/// Search UI for the open document. Hidden until asked for.
+fn find_bar_html() -> String {
+    format!(
+        r#"<div id="findbar" role="search" hidden>
+  <input id="findInput" type="text" placeholder="Find in document"
+         spellcheck="false" autocomplete="off" aria-label="Find in document">
+  <span id="findCount" aria-live="polite"></span>
+  <button id="findPrev" type="button" title="Previous match (Shift+Enter)"
+          disabled>{ICON_UP}</button>
+  <button id="findNext" type="button" title="Next match (Enter)"
+          disabled>{ICON_DOWN}</button>
+  <div class="sep"></div>
+  <button id="findClose" type="button" title="Close (Esc)">&times;</button>
+</div>"#
+    )
 }
 
-/// Assembles the full HTML page shell matching py-md-view's page.py.
-/// `roots` start the explorer. The active document is not embedded: once the page is ready its
-/// script asks the host to `refresh`, which keeps the page small (wry's `with_html` caps it on Windows).
-pub fn build_page(
+/// One cell of the tab strip, as page.py's tab dicts.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct TabInfo {
+    pub title: String,
+    pub path: String,
+    pub stale: bool,
+}
+
+/// The tab strip.
+fn tabs_html(tabs: &[TabInfo], active: usize) -> String {
+    let cells: Vec<String> = tabs
+        .iter()
+        .enumerate()
+        .map(|(i, tab)| {
+            let selected = if i == active { "true" } else { "false" };
+            let title = if tab.title.is_empty() {
+                "Untitled"
+            } else {
+                &tab.title
+            };
+            let hover = if tab.path.is_empty() {
+                title
+            } else {
+                &tab.path
+            };
+            format!(
+                r#"  <div class="tab" role="tab" data-index="{i}" aria-selected="{selected}" data-stale="{}" title="{}"><span class="dot"></span><span class="label">{}</span><button class="x" type="button" data-close="{i}" title="Close tab (Ctrl+W)">&times;</button></div>"#,
+                u8::from(tab.stale),
+                escape(hover),
+                escape(title)
+            )
+        })
+        .collect();
+    format!(
+        "<div id=\"tabs\" role=\"tablist\" aria-label=\"Open documents\">\n{}\n  <button id=\"newTab\" type=\"button\" title=\"Open a file in a new tab (Ctrl+T)\">+</button>\n</div>",
+        cells.join("\n")
+    )
+}
+
+fn toolbar_html(
+    title: &str,
+    subtitle: &str,
+    can_go_back: bool,
+    mode: &str,
     style: &str,
     font: &str,
-    zoom: f64,
-    csv_aligned: bool,
-    roots: &[TreeNode],
+    csv_align: bool,
 ) -> String {
-    // A fixed fallback still blocks documents: the CSP has no 'unsafe-inline', so onerror= and the
-    // like never run, and <script> elements inserted with innerHTML never execute.
-    let nonce = random_nonce().unwrap_or_else(|_| "md-view-nonce".to_string());
-    let bg = style_bg(style);
-    let fg = match style {
-        "dark" => "#c9d1d9",
-        "github" => "#24292e",
-        "github-ext" => "#24292e",
-        _ => "#1f2328",
+    let back_disabled = if can_go_back { "" } else { " disabled" };
+    let fit_btn = if mode == "image" || mode == "mermaid" {
+        format!(r#"<button class="tb" id="fitBtn" title="Fit to window (F)">{ICON_FIT}</button>"#)
+    } else {
+        String::new()
     };
-    let border = match style {
-        "dark" => "#30363d",
-        "github" => "#e1e4e8",
-        "github-ext" => "#e1e4e8",
-        _ => "#d0d7de",
+    let align_btn = format!(
+        r#"<button class="tb" id="alignBtn" aria-pressed="{csv_align}" title="Align columns">{ICON_ALIGN}</button>"#
+    );
+    let dims = if mode == "image" {
+        r#"<span id="dims" class="dims"></span>"#
+    } else {
+        ""
     };
-    let sidebar_bg = match style {
-        "dark" => "#161b22",
-        "github" => "#f6f8fa",
-        "github-ext" => "#f6f8fa",
-        _ => "#f6f8fa",
+    let label = escape(title);
+    let sub = if subtitle.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#" <span style="color:var(--fg-faint)">{}</span>"#,
+            escape(subtitle)
+        )
     };
-    let label = style_label(style);
-    let zoom_str = format!("{:.2}", zoom);
-
-    let tree_json = script_safe(&serde_json::to_string(roots).unwrap_or_else(|_| "[]".into()));
-
+    let fonts: Vec<(&str, &str)> = FONTS.iter().map(|f| (*f, font_label(f))).collect();
+    let styles: Vec<(&str, &str)> = STYLES.iter().map(|s| (*s, style_label(s))).collect();
+    let font_menu = choice_menu_html("fontMenu", "font", "Font", &fonts, font, false, false);
+    let style_menu = choice_menu_html("styleMenu", "style", "Style", &styles, style, true, true);
     format!(
-        r#"<!DOCTYPE html>
-<html>
+        r#"<div id="bar">
+  <button class="tb" id="sidebarBtn" title="Toggle sidebar (Ctrl+B)">{ICON_PANEL}</button>
+  <button class="tb" id="backBtn" title="Back ([)"{back_disabled}>{ICON_BACK}</button>
+  <button class="tb" id="openBtn" title="Open file (Ctrl+O)">{ICON_OPEN}</button>
+  <button class="tb" id="reloadBtn" title="Rebuild this tab from disk (F5)">{ICON_RELOAD}</button>
+  <button class="tb" id="findBtn" title="Find in document (Ctrl+F)">{ICON_FIND}</button>
+  <div class="sep"></div>
+  <div class="title" dir="ltr"><b>{label}</b>{sub} {dims}</div>
+  <div class="sep"></div>
+  <button class="tb" id="zoomOut" title="Zoom out (Ctrl+-)">{ICON_MINUS}</button>
+  <div id="zoomLabel">100%</div>
+  <button class="tb" id="zoomIn" title="Zoom in (Ctrl++)">{ICON_PLUS}</button>
+  {fit_btn}
+  {align_btn}
+  <div class="sep"></div>
+  <div class="menu-wrap">
+    <button class="tb" data-menu="fontMenu" id="fontBtn" title="Font"
+            aria-haspopup="menu" aria-expanded="false">{ICON_FONT}</button>
+    {font_menu}
+  </div>
+  <div class="menu-wrap">
+    <button class="tb" data-menu="styleMenu" id="styleBtn" title="Style (Ctrl+D cycles)"
+            aria-haspopup="menu" aria-expanded="false">{ICON_STYLE}</button>
+    {style_menu}
+  </div>
+</div>"#
+    )
+}
+
+/// Everything the two trees need, as app.py's `_sidebar` dict.
+#[derive(Debug, Clone)]
+pub struct Sidebar {
+    pub visible: bool,
+    pub width: i64,
+    pub docs_height: i64,
+    pub panes: Map<String, Value>,
+    pub docs: Vec<DocNode>,
+    pub files: Vec<FsNode>,
+}
+
+/// page.py's defaults for a missing sidebar dict: shown, default sizes, empty trees.
+impl Default for Sidebar {
+    fn default() -> Self {
+        Sidebar {
+            visible: true,
+            width: 264,
+            docs_height: 220,
+            panes: Map::new(),
+            docs: Vec::new(),
+            files: Vec::new(),
+        }
+    }
+}
+
+/// The view state a page starts from: page.py's `build_page` keyword arguments that are not
+/// the document's own.
+#[derive(Debug, Clone)]
+pub struct View<'a> {
+    pub style: &'a str,
+    pub font: &'a str,
+    pub zoom: f64,
+    pub fit: bool,
+    pub scroll: f64,
+    pub can_go_back: bool,
+    pub tabs: &'a [TabInfo],
+    pub active_tab: usize,
+    pub sidebar: &'a Sidebar,
+    pub csv_align: bool,
+    pub find_query: &'a str,
+}
+
+/// JSON that is safe inside an inline `<script>`: a path or search text holding `</script>` or
+/// `<!--` would otherwise end it early. JSON-escaped, the script still reads `<`, `>` and `&`.
+/// Valid because these characters only ever appear inside JSON string literals.
+pub fn script_safe(json: &str) -> String {
+    json.replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+}
+
+/// A fresh random token of `bytes` bytes, base64url without padding, as Python's
+/// `secrets.token_urlsafe`; `None` when the OS has no randomness to give.
+pub fn token(bytes: usize) -> Option<String> {
+    use base64::Engine as _;
+    let mut buf = vec![0u8; bytes];
+    getrandom::getrandom(&mut buf).ok()?;
+    Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf))
+}
+
+/// Assembles a complete page for the webview (page.py's `build_page`).
+pub fn build_page(parts: &DocParts, title: &str, view: &View) -> String {
+    let style = if STYLES.contains(&view.style) {
+        view.style
+    } else {
+        STYLES.first().copied().unwrap_or("light")
+    };
+    let font = if FONTS.contains(&view.font) {
+        view.font
+    } else {
+        FONTS.first().copied().unwrap_or("system")
+    };
+    let mode = parts.mode;
+    let sidebar = view.sidebar;
+    let single = view.tabs.len() <= 1;
+    let width = if sidebar.width > 0 {
+        sidebar.width
+    } else {
+        264
+    };
+    let docs_h = if sidebar.docs_height > 0 {
+        sidebar.docs_height
+    } else {
+        220
+    };
+    let cfg = json!({
+        "mode": mode, "zoom": view.zoom, "fit": view.fit, "scroll": view.scroll,
+        "steps": ZOOM_STEPS, "vector": parts.vector,
+        "viewBox": parts.view_box.map(|(w, h)| [w, h]),
+        "styles": STYLES, "fonts": FONTS,
+        "csv": parts.csv, "csvAlign": view.csv_align, "findQuery": view.find_query,
+        "tabCount": view.tabs.len(), "activeTab": view.active_tab,
+        "docsTree": sidebar.docs,
+        "filesTree": sidebar.files,
+        "panes": sidebar.panes,
+        "sidebarWidth": width, "docsHeight": docs_h,
+    });
+    let cfg_json = script_safe(&cfg.to_string());
+    let base_tag = parts.base.as_deref().map_or_else(String::new, |base| {
+        let href = format!("{}/", file_url(base).trim_end_matches('/'));
+        format!(r#"<base href="{}">"#, escape(&href))
+    });
+    // No randomness, no scripts: the page still shows the document, with inert controls.
+    let nonce = token(16);
+    let csp = csp(nonce.as_deref());
+    let nonce = nonce.unwrap_or_default();
+    let body_class = format!(
+        "mode-{mode}{}{}{}",
+        if single { " single-tab" } else { "" },
+        if sidebar.visible { "" } else { " no-sidebar" },
+        if parts.csv { " is-csv" } else { "" }
+    );
+    let toolbar = toolbar_html(
+        title,
+        &parts.subtitle,
+        view.can_go_back,
+        mode,
+        style,
+        font,
+        view.csv_align,
+    );
+    let tabs = tabs_html(view.tabs, view.active_tab);
+    let find_bar = find_bar_html();
+    let body = &parts.body;
+    let page_title = escape(title);
+    // shortcut: no Pygments rules; the Rust highlighter writes inline colours until T2.3.
+    let pygments_css = "";
+    format!(
+        r#"<!doctype html>
+<html lang="en" data-style="{style}" data-font="{font}">
 <head>
-<meta http-equiv="Content-Security-Policy" content="default-src 'self' file: data: blob: https:; script-src 'nonce-{nonce}'; style-src 'unsafe-inline' file:; img-src file: data: blob: https:; object-src 'none'; frame-src 'none'; form-action 'none';">
 <meta charset="utf-8">
-<style>
-:root {{
-    --bg: {bg};
-    --fg: {fg};
-    --border: {border};
-    --sidebar-bg: {sidebar_bg};
-}}
-body {{
-    background-color: var(--bg);
-    color: var(--fg);
-    font-family: {font}, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    margin: 0;
-    padding: 0;
-    display: flex;
-    height: 100vh;
-    overflow: hidden;
-}}
-#sidebar {{
-    width: 260px;
-    background-color: var(--sidebar-bg);
-    border-right: 1px solid var(--border);
-    display: flex;
-    flex-direction: column;
-    user-select: none;
-}}
-#sidebar-header {{
-    padding: 12px;
-    font-weight: bold;
-    border-bottom: 1px solid var(--border);
-    font-size: 14px;
-}}
-.pane-title {{
-    padding: 8px 12px 4px;
-    font-size: 11px;
-    font-weight: bold;
-    text-transform: uppercase;
-    opacity: .7;
-}}
-#docs-list {{
-    max-height: 35%;
-    overflow-y: auto;
-    padding: 0 8px 8px;
-    font-size: 13px;
-    border-bottom: 1px solid var(--border);
-}}
-#sidebar-content {{
-    flex: 1;
-    overflow-y: auto;
-    padding: 0 8px 8px;
-    font-size: 13px;
-}}
-.tree-item.active {{
-    background-color: var(--border);
-    font-weight: bold;
-}}
-.tree-empty {{
-    padding: 3px 6px;
-    opacity: .6;
-    font-style: italic;
-}}
-.tree-item {{
-    padding: 3px 6px;
-    cursor: pointer;
-    border-radius: 3px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-}}
-.tree-item:hover {{
-    background-color: var(--border);
-}}
-#main-area {{
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-}}
-#toolbar {{
-    height: 40px;
-    background-color: var(--sidebar-bg);
-    border-bottom: 1px solid var(--border);
-    display: flex;
-    align-items: center;
-    padding: 0 12px;
-    gap: 8px;
-}}
-.toolbar-btn {{
-    background: none;
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    padding: 4px 8px;
-    cursor: pointer;
-    color: var(--fg);
-    font-size: 13px;
-}}
-.toolbar-btn:hover {{
-    background-color: var(--border);
-}}
-#content {{
-    flex: 1;
-    overflow: auto;
-    padding: 40px;
-}}
-#doc pre, #doc code {{ font-family: ui-monospace, Consolas, monospace; }}
-#doc pre {{ overflow: auto; padding: 12px; border: 1px solid var(--border); border-radius: 6px; }}
-#doc table {{ border-collapse: collapse; }}
-#doc th, #doc td {{ border: 1px solid var(--border); padding: 4px 10px; }}
-#doc img, #doc svg {{ max-width: 100%; }}
-.error {{ color: #f85149; }}
-.csv-info {{ opacity: .7; font-size: 13px; }}
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="{csp}">
+<title>{page_title} - {APP_NAME}</title>
+{base_tag}
+<style>{VIEWER_CSS}
+{pygments_css}
 </style>
 </head>
-<body>
-<div id="sidebar">
-    <div class="pane-title">Open documents</div>
-    <div id="docs-list"><div class="tree-empty">None</div></div>
-    <div class="pane-title">Explorer</div>
-    <div id="sidebar-content"></div>
-</div>
-<div id="main-area">
-    <div id="toolbar">
-        <button class="toolbar-btn" id="btn-sidebar">📁 Sidebar</button>
-        <button class="toolbar-btn" id="btn-open">📂 Open</button>
-        <button class="toolbar-btn" id="btn-refresh">🔄 Refresh</button>
-        <span style="flex: 1;"></span>
-        <button class="toolbar-btn" id="btn-zoom-out">➖</button>
-        <span style="font-size: 12px;">Zoom: <span id="zoom-label">{zoom_str}</span></span>
-        <button class="toolbar-btn" id="btn-zoom-in">➕</button>
-    </div>
-    <div id="content"><div id="doc">
-        <h1>md-view</h1>
-        <p>Style: {style} ({label}), Font: {font}, CSV Aligned: {csv_aligned}</p>
-        <p>Ready. Use the top toolbar or sidebar to open documents.</p>
-    </div></div>
-</div>
-<script nonce="{nonce}">
-const initialTree = {tree_json};
-const api = () => window.pywebview.api;
-// The CSP blocks inline event-handler attributes, so the toolbar is wired up here.
-[['btn-sidebar', 'toggle_sidebar'], ['btn-open', 'open_file'], ['btn-refresh', 'refresh'],
- ['btn-zoom-out', 'zoom_out'], ['btn-zoom-in', 'zoom_in']].forEach(([id, method]) =>
-    document.getElementById(id).addEventListener('click', () => api()[method]()));
-function treeRow(node, indent) {{
-    const div = document.createElement('div');
-    div.className = 'tree-item';
-    div.style.paddingLeft = (indent * 12 + 6) + 'px';
-    div.title = node.path;
-    return div;
-}}
-// A grey row in place of a folder's children: "empty", or why they could not be listed.
-function noteRow(text, indent) {{
-    const div = document.createElement('div');
-    div.className = 'tree-empty';
-    div.style.paddingLeft = (indent * 12 + 6) + 'px';
-    div.textContent = text;
-    return div;
-}}
-// Folders load their children from the host the first time they open.
-function renderTree(nodes, container, indent = 0) {{
-    container.innerHTML = '';
-    if (!nodes.length) container.appendChild(noteRow('empty', indent));
-    nodes.forEach(node => {{
-        const div = treeRow(node, indent);
-        container.appendChild(div);
-        if (!node.is_dir) {{
-            div.textContent = '📄 ' + node.name;
-            div.onclick = () => api().open_path(node.path);
-            return;
-        }}
-        const kids = document.createElement('div');
-        container.appendChild(kids);
-        let open = false, loaded = false;
-        const draw = () => {{
-            div.textContent = (open ? '▾ 📂 ' : '▸ 📁 ') + node.name;
-            kids.style.display = open ? '' : 'none';
-        }};
-        div.onclick = async () => {{
-            // A folder whose listing failed stays open and retries.
-            open = !open || !loaded;
-            draw();
-            if (open && !loaded) {{
-                loaded = true;
-                try {{
-                    renderTree(await api().list_dir(node.path), kids, indent + 1);
-                }} catch (e) {{
-                    loaded = false;
-                    kids.replaceChildren(noteRow('error: ' + (e && e.message || e), indent + 1));
-                }}
-            }}
-        }};
-        draw();
-        if (node.expanded) div.onclick();
-    }});
-}}
-window.setDocs = (docs, active) => {{
-    const list = document.getElementById('docs-list');
-    list.innerHTML = '';
-    docs.forEach((d, i) => {{
-        const div = treeRow(d, 0);
-        div.textContent = '📄 ' + d.name;
-        if (i === active) div.classList.add('active');
-        div.onclick = () => api().activate_doc(i);
-        list.appendChild(div);
-    }});
-}};
-window.showDocument = (html, title) => {{
-    document.getElementById('doc').innerHTML = html;
-    document.getElementById('content').scrollTop = 0;
-    document.title = title ? title + ' - md-view' : 'md-view';
-}};
-window.setZoom = z => {{
-    document.getElementById('doc').style.zoom = z;
-    document.getElementById('zoom-label').textContent = z.toFixed(2);
-}};
-window.toggleSidebar = () => {{
-    const s = document.getElementById('sidebar');
-    s.style.display = s.style.display === 'none' ? '' : 'none';
-}};
-window.setZoom({zoom_str});
-renderTree(initialTree, document.getElementById('sidebar-content'));
-// The host paints the documents named on the command line.
-api().refresh();
-</script>
+<body class="{body_class}"
+      style="--sidebar-w: {width}px; --docs-h: {docs_h}px">
+{toolbar}
+{SIDEBAR_HTML}
+{tabs}
+{find_bar}
+<div id="scroller"><div id="content">{body}</div></div>
+<div id="toast"></div>
+<script nonce="{nonce}">window.__MDV__ = {cfg_json};</script>
+<script nonce="{nonce}">{VIEWER_JS}</script>
+
 </body>
-</html>"#,
-        bg = bg,
-        fg = fg,
-        border = border,
-        sidebar_bg = sidebar_bg,
-        style = style,
-        label = label,
-        font = font,
-        zoom_str = zoom_str,
-        csv_aligned = csv_aligned,
-        tree_json = tree_json,
-        nonce = nonce
+</html>
+"#
     )
+}
+
+/// The page for a document (page.py's `render_document`): fit only applies to images, and
+/// an image always starts at the top.
+pub fn render_document(path: &Path, parts: &DocParts, view: &View) -> String {
+    let image = parts.mode == "image";
+    let view = View {
+        fit: view.fit && image,
+        scroll: if image { 0.0 } else { view.scroll },
+        ..view.clone()
+    };
+    let title = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    build_page(parts, &title, &view)
+}
+
+fn blank(body: String) -> DocParts {
+    DocParts {
+        body,
+        mode: "blank",
+        subtitle: String::new(),
+        base: None,
+        vector: false,
+        view_box: None,
+        csv: false,
+    }
+}
+
+/// The Start page (page.py's `render_welcome`).
+pub fn render_welcome(view: &View) -> String {
+    let body = r#"
+<div class="mdv-center"><div class="inner">
+  <div class="glyph">&#128196;</div>
+  <h1>Nothing open</h1>
+  <p>Open a Markdown document, a Mermaid sketch, an SVG or an image.</p>
+  <button id="pickFile">Open file&hellip;</button>
+  <div class="shortcuts">
+    <kbd class="hint">Ctrl</kbd>+<kbd class="hint">O</kbd> open &nbsp;&middot;&nbsp;
+    <kbd class="hint">Ctrl</kbd>+<kbd class="hint">+</kbd> /
+    <kbd class="hint">Ctrl</kbd>+<kbd class="hint">-</kbd> zoom &nbsp;&middot;&nbsp;
+    <kbd class="hint">Ctrl</kbd>+<kbd class="hint">0</kbd> reset &nbsp;&middot;&nbsp;
+    <kbd class="hint">F</kbd> fit &nbsp;&middot;&nbsp;
+    <kbd class="hint">Ctrl</kbd>+<kbd class="hint">T</kbd> new tab &nbsp;&middot;&nbsp;
+    <kbd class="hint">1</kbd> light <kbd class="hint">2</kbd> dark
+    <kbd class="hint">3</kbd> github <kbd class="hint">4</kbd> github-ext
+  </div>
+</div></div>"#;
+    let view = View {
+        zoom: 1.0,
+        fit: false,
+        scroll: 0.0,
+        can_go_back: false,
+        csv_align: false,
+        find_query: "",
+        ..view.clone()
+    };
+    build_page(&blank(body.to_string()), APP_NAME, &view)
+}
+
+/// A page that says what went wrong (page.py's `render_error`).
+pub fn render_error(title: &str, message: &str, view: &View) -> String {
+    let body = format!(
+        r#"<div class="mdv-center"><div class="inner"><div class="glyph">&#9888;</div><h1>{}</h1><p>{}</p><button id="pickFile">Open another file&hellip;</button></div></div>"#,
+        escape(title),
+        escape(message)
+    );
+    let view = View {
+        zoom: 1.0,
+        fit: false,
+        scroll: 0.0,
+        csv_align: false,
+        find_query: "",
+        ..view.clone()
+    };
+    build_page(&blank(body), title, &view)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sidebar::build_doc_tree;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
 
-    fn node(name: &str) -> TreeNode {
-        TreeNode {
-            id: name.into(),
-            name: name.into(),
-            path: name.into(),
-            is_dir: false,
-            expanded: false,
-            children: None,
+    fn doc(body: &str) -> DocParts {
+        DocParts {
+            body: body.to_string(),
+            mode: "doc",
+            subtitle: String::new(),
+            base: None,
+            vector: false,
+            view_box: None,
+            csv: false,
+        }
+    }
+
+    fn page_with(body: &str, style: &str, sidebar: &Sidebar, find_query: &str) -> String {
+        let view = View {
+            style,
+            font: "system",
+            zoom: 1.0,
+            fit: false,
+            scroll: 0.0,
+            can_go_back: false,
+            tabs: &[],
+            active_tab: 0,
+            sidebar,
+            csv_align: false,
+            find_query,
+        };
+        build_page(&doc(body), "t", &view)
+    }
+
+    fn page(style: &str) -> String {
+        page_with("<p>x</p>", style, &Sidebar::default(), "")
+    }
+
+    #[test]
+    fn page_has_the_ids_the_bridge_shim_keeps_the_explorer_position_with() {
+        let html = page("github");
+        for id in [r#"id="filesTree""#, r#"id="docsTree""#, r#"id="revealBtn""#] {
+            assert!(html.contains(id), "{id} missing from the page");
+        }
+    }
+
+    fn config(page: &str) -> Value {
+        let start = page.find("window.__MDV__ = ").unwrap() + "window.__MDV__ = ".len();
+        let end = start + page[start..].find("</script").unwrap();
+        serde_json::from_str(page[start..end].trim_end_matches(';')).unwrap()
+    }
+
+    /// styles.py's `:root` palette blocks, copied by hand: a change to viewer.css that drops
+    /// or alters one fails here.
+    const ROOT_BLOCKS: [(&str, &str); 3] = [
+        (
+            r#":root, :root[data-style="light"] {"#,
+            "--bg: #fcfcfd; --fg: #1c1e21; --fg-muted: #5c6370; --fg-faint: #8b919c;",
+        ),
+        (
+            r#":root[data-style="dark"] {"#,
+            "--bg: #0d1117; --fg: #e6edf3; --fg-muted: #9198a1; --fg-faint: #6e7681;",
+        ),
+        (
+            r#":root[data-style="github"], :root[data-style="github-ext"] {"#,
+            "--bg: #ffffff; --fg: #1f2328; --fg-muted: #59636e; --fg-faint: #818b98;",
+        ),
+    ];
+
+    #[test]
+    fn every_style_gets_the_full_stylesheet_and_its_attribute() {
+        for style in STYLES {
+            let html = page(style);
+            assert!(html.contains(&format!(
+                r#"<html lang="en" data-style="{style}" data-font="system">"#
+            )));
+            for (selector, values) in ROOT_BLOCKS {
+                let at = html.find(selector).unwrap_or_else(|| panic!("{selector}"));
+                assert!(
+                    html[at..].starts_with(&format!("{selector}\n  {values}")),
+                    "{style} {selector}"
+                );
+            }
+            assert!(html.contains(&format!(r#"<button type="button" role="menuitemradio" data-value="{style}" aria-checked="true">"#)));
+            assert!(!html.contains("{{") && !html.contains("}}") && !html.contains("%%"));
+            assert!(html.contains(&format!("<style>{VIEWER_CSS}\n")));
+        }
+        // An unknown style falls back to the first, as page.py does.
+        assert!(page("neon").contains(r#"data-style="light""#));
+    }
+
+    #[test]
+    fn only_md_view_scripts_carry_the_nonce() {
+        let body = r#"<p>hi</p><script>evil()</script><img src=x onerror="evil()">"#;
+        let html = page_with(body, "github", &Sidebar::default(), "");
+        let start = html.find("script-src 'nonce-").unwrap() + "script-src 'nonce-".len();
+        let nonce = html[start..].split('\'').next().unwrap();
+        assert_eq!(nonce.len(), 22);
+        assert_eq!(html.matches(&format!(r#"nonce="{nonce}""#)).count(), 2);
+        assert!(html.contains(&format!(r#"<script nonce="{nonce}">{VIEWER_JS}</script>"#)));
+        assert!(html.contains("<script>evil()</script>"));
+        assert!(html.contains(&format!(r#"content="{}""#, csp(Some(nonce)))));
+        assert!(html.contains("form-action 'none'"));
+        assert!(
+            !page("github").contains(nonce),
+            "every page gets a fresh nonce"
+        );
+    }
+
+    #[test]
+    fn find_query_and_paths_cannot_close_the_config_script() {
+        let hostile = "/home/me/</script><meta http-equiv=refresh content=0;url=x>&/notes.md";
+        let sidebar = Sidebar {
+            docs: build_doc_tree(&[PathBuf::from(hostile)], 0, &HashSet::new()),
+            ..Sidebar::default()
+        };
+        for query in ["</script><b>x</b>", "<!--<script></script>"] {
+            let html = page_with("<p>x</p>", "github", &sidebar, query);
+            assert!(!html.contains("</script><meta"));
+            let cfg = config(&html);
+            assert_eq!(cfg["findQuery"], json!(query));
+            assert!(cfg["docsTree"].to_string().contains("notes.md"));
+            let start = html.find("window.__MDV__ = ").unwrap();
+            let end = start + html[start..].find("</script>").unwrap();
+            assert!(!html[start..end].contains("<!--") && !html[start..end].contains("<script"));
+            assert!(html[start..end].contains("\\u003c/script\\u003e"));
         }
     }
 
     #[test]
-    fn test_build_page() {
-        let html = build_page("github-ext", "system", 1.0, false, &[node("</script>")]);
-        assert!(html.contains("sidebar"));
-        assert!(html.contains("toolbar"));
-        assert!(html.contains("renderTree"));
-        // A value holding </script> must not end the page's script early.
-        assert_eq!(html.matches("</script>").count(), 1);
-    }
-
-    #[test]
-    fn comment_open_in_a_value_cannot_swallow_the_closing_tag() {
-        let html = build_page(
-            "github",
-            "system",
-            1.0,
-            false,
-            &[node("<!-- <script></script>")],
+    fn config_carries_the_view_state_page_py_sends() {
+        let sidebar = Sidebar {
+            visible: false,
+            width: 300,
+            docs_height: 0,
+            ..Sidebar::default()
+        };
+        let html = page_with("<p>x</p>", "dark", &sidebar, "q");
+        let cfg = config(&html);
+        let keys: Vec<&str> = cfg
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut want = vec![
+            "mode",
+            "zoom",
+            "fit",
+            "scroll",
+            "steps",
+            "vector",
+            "viewBox",
+            "styles",
+            "fonts",
+            "csv",
+            "csvAlign",
+            "findQuery",
+            "tabCount",
+            "activeTab",
+            "docsTree",
+            "filesTree",
+            "panes",
+            "sidebarWidth",
+            "docsHeight",
+        ];
+        let mut got = keys.clone();
+        got.sort_unstable();
+        want.sort_unstable();
+        assert_eq!(got, want);
+        assert_eq!(
+            (cfg["sidebarWidth"].clone(), cfg["docsHeight"].clone()),
+            (json!(300), json!(220))
         );
-        assert!(!html.contains("<!--"));
-        assert_eq!(html.matches("<script").count(), 1);
-        assert_eq!(html.matches("</script>").count(), 1);
+        assert!(html.contains(r#"<body class="mode-doc single-tab no-sidebar""#));
+        assert!(html.contains("--sidebar-w: 300px; --docs-h: 220px"));
     }
 
     #[test]
-    fn page_asks_the_host_to_paint_instead_of_embedding_the_document() {
-        let html = build_page("github", "system", 1.0, false, &[]);
-        assert!(html.contains("api().refresh();\n</script>"));
-        // No document goes in, so the page stays a few KiB whatever is opened.
-        assert!(html.len() < 64 * 1024);
+    fn base_points_at_the_documents_folder_through_the_protocol() {
+        let dir = tempfile::tempdir().unwrap();
+        let parts = DocParts {
+            base: Some(dir.path().to_path_buf()),
+            ..doc("<p>x</p>")
+        };
+        let sidebar = Sidebar::default();
+        let view = View {
+            style: "github",
+            font: "system",
+            zoom: 1.0,
+            fit: true,
+            scroll: 0.5,
+            can_go_back: false,
+            tabs: &[],
+            active_tab: 0,
+            sidebar: &sidebar,
+            csv_align: false,
+            find_query: "",
+        };
+        let html = render_document(&dir.path().join("a.md"), &parts, &view);
+        let href = format!("{}/", file_url(dir.path()));
+        assert!(html.contains(&format!(r#"<base href="{}">"#, escape(&href))));
+        let cfg = config(&html);
+        // Fit only applies to images.
+        assert_eq!(
+            (cfg["fit"].clone(), cfg["scroll"].clone()),
+            (json!(false), json!(0.5))
+        );
+        assert!(html.contains("<title>a.md - md-view</title>"));
     }
 
     #[test]
-    fn a_folder_that_cannot_be_listed_shows_why() {
-        let html = build_page("github", "system", 1.0, false, &[]);
-        assert!(html.contains("kids.replaceChildren(noteRow('error: '"));
-    }
-
-    fn nonce_of(html: &str) -> Option<&str> {
-        let start = html.find("script-src 'nonce-")? + "script-src 'nonce-".len();
-        html.get(start..)?.split('\'').next()
+    fn welcome_and_error_pages_have_no_inline_handlers() {
+        let sidebar = Sidebar::default();
+        let tabs = [TabInfo {
+            title: "Start".into(),
+            path: String::new(),
+            stale: false,
+        }];
+        let view = View {
+            style: "github",
+            font: "system",
+            zoom: 2.0,
+            fit: false,
+            scroll: 0.0,
+            can_go_back: false,
+            tabs: &tabs,
+            active_tab: 0,
+            sidebar: &sidebar,
+            csv_align: false,
+            find_query: "",
+        };
+        for html in [render_welcome(&view), render_error("x", "<y>", &view)] {
+            assert!(!html.contains("onclick="));
+            assert!(html.contains(r#"id="pickFile""#));
+            assert!(html.contains(r#"<body class="mode-blank single-tab""#));
+            assert!(html.contains(
+                r#"title="Start"><span class="dot"></span><span class="label">Start</span>"#
+            ));
+        }
+        assert!(render_error("x", "<y>", &view).contains("<p>&lt;y&gt;</p>"));
     }
 
     #[test]
-    fn page_has_a_csp_whose_nonce_is_on_the_script() {
-        let html = build_page("github", "system", 1.0, false, &[]);
-        assert!(html.contains(
-            r#"<head>
-<meta http-equiv="Content-Security-Policy""#
-        ));
-        let nonce = nonce_of(&html).unwrap();
-        assert!(!nonce.is_empty());
-        assert!(html.contains(&format!(r#"<script nonce="{nonce}">"#)));
-        assert!(!html.contains("onclick="));
-        let again = build_page("github", "system", 1.0, false, &[]);
-        assert_ne!(nonce_of(&again), Some(nonce));
+    fn tokens_are_url_safe_and_the_bridge_key_matches_the_viewer_pattern() {
+        let key = token(32).unwrap();
+        assert_eq!(key.len(), 43);
+        assert!(key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+        assert_ne!(token(32), Some(key));
     }
 }

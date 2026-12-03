@@ -1,35 +1,242 @@
-//! Read-only security policy enforcement for documents and custom protocol validation (T1.4).
+//! Read-only security policy: the page's CSP and the `mdview` custom protocol (T1.4).
+//!
+//! The protocol serves two things: the page itself (`/page/<n>`) and files under the folder of
+//! any open document (`/file/<path>`); the page's `<base href>` points at the active one's, so
+//! that relative images in a document load. py-md-view used `file://` URLs for both.
 
-use crate::links::is_network_path;
-use std::path::{Path, PathBuf};
+use crate::links::{is_network_path, path_from_href, percent_decode_bytes, resolve, MAX_HREF_LEN};
+use std::fs::File;
+use std::io::Read as _;
+use std::path::{Component, Path, PathBuf};
+
+/// The custom protocol's name, as registered with wry.
+pub const SCHEME: &str = "mdview";
+
+/// Where the page lives. WebView2 has no custom schemes: wry serves them as `http://<scheme>.<host>`.
+pub const ORIGIN: &str = if cfg!(windows) {
+    "http://mdview.localhost"
+} else {
+    "mdview://localhost"
+};
+
+const PAGE_PREFIX: &str = "/page/";
+const FILE_PREFIX: &str = "/file/";
+
+/// Largest file served: an image document is read whole into one response.
+pub const MAX_SERVED_BYTES: u64 = 64 << 20;
+
+/// The page's Content-Security-Policy, as page.py sets it, plus our protocol's origin where
+/// page.py allows `file:` (the page's images and styles now come from there). Only scripts
+/// carrying this page's nonce run: a document's own `<script>` or `onerror=` would otherwise
+/// reach the host API. Without a nonce no script runs at all: a fixed one would be a nonce a
+/// document could copy.
+pub fn csp(nonce: Option<&str>) -> String {
+    let scripts = nonce.map_or_else(|| "'none'".to_string(), |n| format!("'nonce-{n}'"));
+    format!(
+        "default-src 'self' file: data: blob: https:; script-src {scripts}; \
+         style-src 'unsafe-inline' file: {ORIGIN}; img-src file: data: blob: https: {ORIGIN}; \
+         object-src 'none'; frame-src 'none'; form-action 'none';"
+    )
+}
+
+/// The URL of page number `n`, with the bridge key in the fragment (see `bridge.rs`).
+pub fn page_url(n: u64, key: &str) -> String {
+    format!("{ORIGIN}{PAGE_PREFIX}{n}#{key}")
+}
+
+/// The page number a request path asks for (`/page/<n>`).
+pub fn page_number(request_path: &str) -> Option<u64> {
+    request_path.strip_prefix(PAGE_PREFIX)?.parse().ok()
+}
+
+/// Whether the webview may navigate to `url`: one of our pages, nothing else. Links never
+/// navigate (the viewer script cancels them), so anything else is a document trying to leave.
+pub fn is_our_page(url: &str) -> bool {
+    url.strip_prefix(ORIGIN)
+        .and_then(|rest| rest.strip_prefix(PAGE_PREFIX))
+        .is_some_and(|rest| {
+            let n = rest.split(['#', '?']).next().unwrap_or_default();
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+/// The protocol URL that serves `path` (absolute). Bytes outside `[A-Za-z0-9-._~/:]` are
+/// percent-encoded, so `#`, `?` and `%` in a file name stay part of the path. Raw OS bytes are
+/// used, so non-UTF-8 file names round-trip through the protocol unchanged.
+pub fn file_url(path: &Path) -> String {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let text = if cfg!(windows) {
+        bytes
+            .iter()
+            .copied()
+            .map(|b| if b == b'\\' { b'/' } else { b })
+            .collect::<Vec<u8>>()
+    } else {
+        bytes.to_vec()
+    };
+    let mut out = format!("{ORIGIN}{FILE_PREFIX}");
+    for &b in text.iter() {
+        if b.is_ascii_alphanumeric() || b"-._~/:".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The local path a `/file/…` request path names, decoded; `None` for any other path. Raw bytes
+/// are preserved, so non-UTF-8 file names round-trip unchanged.
+pub fn path_from_request(request_path: &str) -> Option<PathBuf> {
+    let bytes = percent_decode_bytes(request_path.strip_prefix(FILE_PREFIX)?);
+    if bytes.contains(&0) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    Some(PathBuf::from(if cfg!(windows) {
+        text.replace('/', "\\")
+    } else {
+        format!("/{text}")
+    }))
+}
+
+/// A link target from the page as a local path. The viewer script hands over `a.href`, which
+/// `<base href>` resolved to one of our `/file/` URLs; anything else goes to `path_from_href`.
+pub fn local_path_from_href(href: &str, base: &Path) -> Option<PathBuf> {
+    let trimmed = href.trim();
+    let Some(rest) = trimmed.strip_prefix(ORIGIN) else {
+        return path_from_href(trimmed, base);
+    };
+    if rest.len() > MAX_HREF_LEN {
+        return None;
+    }
+    let path = path_from_request(rest.split(['#', '?']).next().unwrap_or_default())?;
+    // Left as written, so the caller can ask before this PC signs in to another host.
+    if is_network_path(&path) {
+        return Some(path);
+    }
+    resolve(&path)
+}
+
+/// Why a file is not served, as an HTTP status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// Outside the served folder, on the network, or not a regular file.
+    Forbidden,
+    NotFound,
+    TooLarge,
+}
+
+impl Refusal {
+    pub fn status(self) -> u16 {
+        match self {
+            Refusal::Forbidden => 403,
+            Refusal::NotFound => 404,
+            Refusal::TooLarge => 413,
+        }
+    }
+}
+
+/// The real path of `requested`, opened, when it may be served: not a network path (checked
+/// before anything touches the file system, so no sign-in is sent), under the real `root` as
+/// written and with no `..`, still under it once its links are followed (so a symlink out of
+/// it is refused), and a regular file. Links are followed by `resolve`, one hop at a time, so
+/// a link to a share is refused before anything touches the share. The file type is checked
+/// again on the handle, so a file swapped in after the path checks is not what gets read.
+// shortcut: a folder swapped for a link between `resolve` and the open is still followed;
+// closing that needs a root-confined open (openat with O_NOFOLLOW per component), not in std.
+pub fn served_file(requested: &Path, root: &Path) -> Result<(PathBuf, File), Refusal> {
+    if is_network_path(requested) || is_network_path(root) {
+        return Err(Refusal::Forbidden);
+    }
+    let root = resolve(root)
+        .filter(|r| !is_network_path(r))
+        .ok_or(Refusal::Forbidden)?;
+    // Checked as written first, so a request cannot even learn whether a file outside exists.
+    // Case-insensitive on Windows, as its volumes are; `real` below is checked exactly.
+    if !crate::sidebar::is_under(requested, &root)
+        || requested
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(Refusal::Forbidden);
+    }
+    let real = resolve(requested).ok_or(Refusal::NotFound)?;
+    if is_network_path(&real) || !real.starts_with(&root) {
+        return Err(Refusal::Forbidden);
+    }
+    let regular = |meta: std::io::Result<std::fs::Metadata>| match meta {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(Refusal::Forbidden),
+        Err(_) => Err(Refusal::NotFound),
+    };
+    // Before the open too: opening a FIFO waits for a writer.
+    regular(std::fs::symlink_metadata(&real))?;
+    let file = File::open(&real).map_err(|_| Refusal::NotFound)?;
+    // real could have been swapped for a link between resolve and open: refuse it now so a link
+    // out of root is never read. After this, only a swap after this check slips through; closing
+    // that needs a root-confined open (openat with O_NOFOLLOW per component), not in std.
+    // shortcut: a folder swapped for a link between the final stat and read_capped is still followed;
+    // closing that needs a root-confined open too.
+    regular(std::fs::symlink_metadata(&real))?;
+    let meta = file.metadata().map_err(|_| Refusal::NotFound)?;
+    if !meta.is_file() {
+        return Err(Refusal::Forbidden);
+    }
+    Ok((real, file))
+}
+
+/// `served_file` under the first of `roots` that serves `requested`. When none does, a refusal
+/// from a root the path is under (missing, not a regular file) beats a plain `Forbidden`.
+pub fn served_file_in(requested: &Path, roots: &[PathBuf]) -> Result<(PathBuf, File), Refusal> {
+    let mut refusal = Refusal::Forbidden;
+    for root in roots {
+        match served_file(requested, root) {
+            Ok(found) => return Ok(found),
+            Err(Refusal::Forbidden) => {}
+            Err(r) => refusal = r,
+        }
+    }
+    Err(refusal)
+}
+
+/// The bytes of a served file, at most `cap`: a larger one is refused before anything is
+/// read, and the read itself stops at the cap, so a file that grows after the check cannot
+/// make the response unbounded.
+pub fn read_capped(file: File, cap: u64) -> Result<Vec<u8>, Refusal> {
+    if file.metadata().map_err(|_| Refusal::NotFound)?.len() > cap {
+        return Err(Refusal::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| Refusal::NotFound)?;
+    if bytes.len() as u64 > cap {
+        return Err(Refusal::TooLarge);
+    }
+    Ok(bytes)
+}
+
+/// The Content-Type for a served file, by extension; unknown types are opaque bytes.
+pub fn content_type(path: &Path) -> &'static str {
+    match crate::documents::suffix(path).as_str() {
+        ".png" | ".apng" => "image/png",
+        ".jpg" | ".jpeg" => "image/jpeg",
+        ".gif" => "image/gif",
+        ".webp" => "image/webp",
+        ".bmp" => "image/bmp",
+        ".ico" => "image/x-icon",
+        ".avif" => "image/avif",
+        ".svg" => "image/svg+xml",
+        ".css" => "text/css; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
 
 /// Validates that document content contains no disallowed script execution or dangerous navigation vectors.
 pub fn validate_readonly_content(html_content: &str) -> bool {
     let lower = html_content.to_lowercase();
     !lower.contains("<script") && !lower.contains("javascript:")
-}
-
-/// Returns the Content Security Policy (CSP) header value matching py-md-view's page.py.
-pub fn csp_header() -> &'static str {
-    "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: file:; connect-src 'self' https://cdn.jsdelivr.net;"
-}
-
-/// Validates a requested file path for the custom protocol handler, ensuring it is a regular file
-/// under the allowed document root, not a network/UNC path, and within size limits.
-pub fn validate_protocol_path(path: &Path, doc_root: &Path) -> Option<PathBuf> {
-    if is_network_path(path) {
-        return None;
-    }
-    let canonical_doc = std::fs::canonicalize(doc_root).ok()?;
-    let canonical_target = std::fs::canonicalize(path).ok()?;
-
-    if !canonical_target.starts_with(&canonical_doc) {
-        return None;
-    }
-    if !canonical_target.is_file() {
-        return None;
-    }
-    Some(canonical_target)
 }
 
 #[cfg(test)]
@@ -46,23 +253,205 @@ mod tests {
     }
 
     #[test]
-    fn test_csp_header() {
-        assert!(csp_header().contains("default-src"));
-        assert!(csp_header().contains("script-src"));
+    fn csp_is_page_py_plus_our_origin() {
+        assert_eq!(
+            csp(Some("N")),
+            format!(
+                "default-src 'self' file: data: blob: https:; script-src 'nonce-N'; \
+                 style-src 'unsafe-inline' file: {ORIGIN}; img-src file: data: blob: https: {ORIGIN}; \
+                 object-src 'none'; frame-src 'none'; form-action 'none';"
+            )
+        );
+        assert!(!csp(Some("N")).contains("unsafe-eval"));
     }
 
     #[test]
-    fn test_validate_protocol_path() {
-        let tmp = tempfile::tempdir().unwrap();
-        let file_path = tmp.path().join("sub.md");
-        std::fs::write(&file_path, b"hello").unwrap();
+    fn without_a_nonce_no_script_runs() {
+        let policy = csp(None);
+        assert!(policy.contains("script-src 'none';"), "{policy}");
+        assert!(!policy.contains("nonce-"));
+    }
 
-        let valid = validate_protocol_path(&file_path, tmp.path());
-        assert!(valid.is_some());
+    #[test]
+    fn only_our_pages_are_navigable() {
+        assert!(is_our_page(&page_url(3, "k")));
+        assert!(is_our_page(&format!("{ORIGIN}/page/12")));
+        for url in [
+            format!("{ORIGIN}/file/C:/x.md"),
+            format!("{ORIGIN}/page/"),
+            format!("{ORIGIN}/page/1x"),
+            format!("{ORIGIN}.evil.com/page/1"),
+            "https://example.com/page/1".to_string(),
+            "about:blank".to_string(),
+            "data:text/html,x".to_string(),
+        ] {
+            assert!(!is_our_page(&url), "{url}");
+        }
+        assert_eq!(page_number("/page/7"), Some(7));
+        assert_eq!(page_number("/page/x"), None);
+        assert_eq!(page_number("/file/7"), None);
+    }
 
-        let outside = tempfile::tempdir().unwrap();
-        let outside_file = outside.path().join("out.md");
-        std::fs::write(&outside_file, b"outside").unwrap();
-        assert!(validate_protocol_path(&outside_file, tmp.path()).is_none());
+    #[test]
+    fn file_urls_round_trip_with_odd_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a b#?%é.png");
+        let url = file_url(&path);
+        assert!(url.starts_with(&format!("{ORIGIN}/file/")));
+        assert!(
+            !url[ORIGIN.len()..].contains(['#', '?', ' ', '\\']),
+            "{url}"
+        );
+        let request = &url[ORIGIN.len()..];
+        assert_eq!(path_from_request(request), Some(path));
+        assert_eq!(path_from_request("/page/1"), None);
+        assert_eq!(path_from_request("/file/a%00b"), None);
+    }
+
+    #[test]
+    fn links_resolved_against_our_base_come_back_as_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dunce::canonicalize(dir.path()).unwrap();
+        std::fs::write(real.join("b.md"), "x").unwrap();
+        let href = format!("{}#part", file_url(&real.join("b.md")));
+        assert_eq!(
+            local_path_from_href(&href, Path::new("/elsewhere")),
+            Some(real.join("b.md"))
+        );
+        assert_eq!(local_path_from_href("b.md", &real), Some(real.join("b.md")));
+        // Decoded once: a name holding "%41" is not read as "A".
+        std::fs::write(real.join("a%41.md"), "x").unwrap();
+        let href = file_url(&real.join("a%41.md"));
+        assert_eq!(
+            local_path_from_href(&href, &real),
+            Some(real.join("a%41.md"))
+        );
+    }
+
+    fn setup() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap().join("docs");
+        std::fs::create_dir_all(root.join("img")).unwrap();
+        std::fs::write(root.join("img").join("x.png"), b"PNG").unwrap();
+        std::fs::write(dir.path().join("secret.txt"), b"s").unwrap();
+        (dir, root)
+    }
+
+    #[test]
+    fn serves_a_file_under_the_root() {
+        let (_dir, root) = setup();
+        let file = root.join("img").join("x.png");
+        let (real, handle) = served_file(&file, &root).unwrap();
+        assert_eq!(real, file);
+        assert_eq!(read_capped(handle, 3), Ok(b"PNG".to_vec()));
+        assert_eq!(content_type(&file), "image/png");
+        assert_eq!(content_type(Path::new("a.SVG")), "image/svg+xml");
+        assert_eq!(content_type(Path::new("a.exe")), "application/octet-stream");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn serves_a_file_whose_path_differs_from_the_root_only_in_case() {
+        let (_dir, root) = setup();
+        let parent = root.parent().unwrap();
+        let file = parent.join("DOCS").join("IMG").join("x.png");
+        let (real, _) = served_file(&file, &root).unwrap();
+        assert_eq!(real, root.join("img").join("x.png"));
+        let outside = parent.join("DOCS").join("..").join("secret.txt");
+        assert!(served_file(&outside, &root).is_err());
+    }
+
+    #[test]
+    fn refuses_traversal_missing_too_large_and_non_regular() {
+        let (_dir, root) = setup();
+        let served_file = |p: &Path, root: &Path| served_file(p, root).map(|(real, _)| real);
+        let escape = root.join("..").join("secret.txt");
+        assert_eq!(served_file(&escape, &root), Err(Refusal::Forbidden));
+        let outside = root.parent().unwrap().join("secret.txt");
+        assert_eq!(served_file(&outside, &root), Err(Refusal::Forbidden));
+        assert_eq!(
+            served_file(&root.join("none.png"), &root),
+            Err(Refusal::NotFound)
+        );
+        assert_eq!(
+            served_file(&root.join("img"), &root),
+            Err(Refusal::Forbidden)
+        );
+        assert_eq!(
+            served_file(Path::new("img/x.png"), &root),
+            Err(Refusal::Forbidden)
+        );
+        let file = root.join("img").join("x.png");
+        let open = || File::open(&file).unwrap();
+        assert_eq!(read_capped(open(), 2), Err(Refusal::TooLarge));
+        // Refused on the size the handle reports, before any byte is read.
+        std::fs::write(&file, vec![0u8; 4096]).unwrap();
+        assert_eq!(read_capped(open(), 4095), Err(Refusal::TooLarge));
+        assert_eq!(Refusal::TooLarge.status(), 413);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn refuses_network_paths_before_touching_them() {
+        let (_dir, root) = setup();
+        let served_file = |p: &Path, root: &Path| served_file(p, root).map(|(real, _)| real);
+        for p in [
+            r"\\zeus\share\x.png",
+            r"\\?\UNC\zeus\share\x.png",
+            "//zeus/share/x.png",
+        ] {
+            assert_eq!(
+                served_file(Path::new(p), &root),
+                Err(Refusal::Forbidden),
+                "{p}"
+            );
+        }
+        assert_eq!(
+            served_file(&root.join("img").join("x.png"), Path::new(r"\\zeus\share")),
+            Err(Refusal::Forbidden)
+        );
+        assert_eq!(
+            path_from_request("/file///zeus/share/x.png").map(|p| is_network_path(&p)),
+            Some(true)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_symlink_out_of_the_root() {
+        let (_dir, root) = setup();
+        let served_file = |p: &Path, root: &Path| served_file(p, root).map(|(real, _)| real);
+        let link = root.join("out.txt");
+        std::os::unix::fs::symlink(root.parent().unwrap().join("secret.txt"), &link).unwrap();
+        assert_eq!(served_file(&link, &root), Err(Refusal::Forbidden));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn refuses_a_symlink_out_of_the_root() {
+        let (_dir, root) = setup();
+        let served_file = |p: &Path, root: &Path| served_file(p, root).map(|(real, _)| real);
+        let link = root.join("out.txt");
+        let target = root.parent().unwrap().join("secret.txt");
+        // Creating a symlink needs developer mode or admin on Windows; skip when refused.
+        if std::os::windows::fs::symlink_file(&target, &link).is_err() {
+            eprintln!("symlink not permitted here; skipped");
+            return;
+        }
+        assert_eq!(served_file(&link, &root), Err(Refusal::Forbidden));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn refuses_a_link_to_a_share_without_following_it() {
+        let (_dir, root) = setup();
+        let served_file = |p: &Path, root: &Path| served_file(p, root).map(|(real, _)| real);
+        let link = root.join("net.png");
+        // Followed by the OS (canonicalize), this would sign in to zeus, then fail as NotFound.
+        if std::os::windows::fs::symlink_file(r"\\zeus\share\x.png", &link).is_err() {
+            eprintln!("symlink not permitted here; skipped");
+            return;
+        }
+        assert_eq!(served_file(&link, &root), Err(Refusal::Forbidden));
     }
 }
