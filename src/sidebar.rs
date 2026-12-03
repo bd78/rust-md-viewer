@@ -1,6 +1,8 @@
-//! Sidebar file tree and open-documents tree generation (port of trees.py - T4.5).
+//! The two sidebar trees (port of trees.py): directory listings, filesystem roots and the
+//! open-documents tree. The nodes serialize to the JSON shapes trees.py builds, because the
+//! viewer script (`assets/viewer.js`, unchanged from py-md-view) reads those keys.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -8,104 +10,99 @@ use std::path::{Component, Path, PathBuf};
 use crate::config::is_viewable_ext;
 use crate::documents::suffix;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TreeNode {
-    pub id: String,
+/// A directory listing this long is already unreadable.
+pub const TREE_CHILD_LIMIT: usize = 500;
+/// Deepest expanded folder rendered into the page; deeper ones load on demand.
+pub const TREE_MAX_DEPTH: usize = 24;
+/// Unit separator: cannot appear in a path or a root id.
+pub const KEY_SEP: char = '\u{1f}';
+
+/// A row of the computer tree, as trees.py's dicts.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct FsNode {
     pub name: String,
     pub path: String,
-    pub is_dir: bool,
-    pub expanded: bool,
-    pub children: Option<Vec<TreeNode>>,
+    pub dir: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub children: Option<Vec<FsNode>>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub more: usize,
 }
 
-/// Lists directory entries for the sidebar tree, filtering for viewable extensions and non-hidden items.
-/// Fails when `dir` cannot be read, or reading it stops part-way (as py-md-view's `list(scandir)`);
-/// an unreadable expanded sub-folder lists as empty.
-pub fn list_directory_json(
-    dir: &Path,
-    expanded_paths: &HashSet<PathBuf>,
-    max_depth: usize,
-    current_depth: usize,
-) -> std::io::Result<Vec<TreeNode>> {
-    if current_depth >= max_depth {
-        return Ok(Vec::new());
-    }
-    let mut entries = Vec::new();
-    let read_dir = fs::read_dir(dir)?;
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
 
-    for item in read_dir {
-        // A failed entry means the listing is incomplete: fail rather than show part of it.
-        let path = item?.path();
-        let name = path
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-
-        if name.starts_with('.') {
-            continue;
-        }
-
-        #[cfg(windows)]
-        {
-            if let Ok(meta) = fs::metadata(&path) {
-                use std::os::windows::fs::MetadataExt;
-                let attrs = meta.file_attributes();
-                // Skip hidden or system files/directories
-                if (attrs & 0x2) != 0 || (attrs & 0x4) != 0 {
-                    continue;
-                }
-            }
-        }
-
-        let is_dir = path.is_dir();
-        if !is_dir && !is_viewable_ext(&suffix(&path)) {
-            continue;
-        }
-
-        let expanded = expanded_paths.contains(&path);
-        let children = if is_dir && expanded {
-            Some(
-                list_directory_json(&path, expanded_paths, max_depth, current_depth + 1)
-                    .unwrap_or_default(),
-            )
-        } else {
-            None
-        };
-
-        let id = path.to_string_lossy().into_owned();
-        entries.push(TreeNode {
-            id,
+impl FsNode {
+    fn entry(name: String, path: &Path, dir: bool) -> Self {
+        FsNode {
             name,
             path: path.to_string_lossy().into_owned(),
-            is_dir,
-            expanded,
-            children,
-        });
+            dir,
+            root: None,
+            key: None,
+            open: None,
+            children: None,
+            more: 0,
+        }
     }
-
-    entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-        _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-    });
-
-    if entries.len() > 500 {
-        entries.truncate(500);
-    }
-
-    Ok(entries)
 }
 
-fn root_node(name: String, path: &Path, expanded: bool) -> TreeNode {
-    let p = path.to_string_lossy().into_owned();
-    TreeNode {
-        id: p.clone(),
-        name,
-        path: p,
-        is_dir: true,
-        expanded,
-        children: None,
+/// Identity of a row: the root it hangs from plus its path. One folder reachable from two
+/// roots is two rows, each with its own open/closed state.
+pub fn node_key(root_id: &str, path: &str) -> String {
+    format!("{root_id}{KEY_SEP}{path}")
+}
+
+/// Dot-files and, on Windows, hidden or system entries.
+fn is_hidden(entry: &fs::DirEntry, name: &str) -> bool {
+    if name.starts_with('.') {
+        return true;
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
+        if let Ok(meta) = entry.metadata() {
+            return meta.file_attributes() & HIDDEN_OR_SYSTEM != 0;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = entry;
+    false
+}
+
+/// Sub-folders and viewable files of `dir` (folders first, each sorted by name ignoring case),
+/// at most TREE_CHILD_LIMIT, plus how many more there were. Fails when `dir` cannot be read
+/// or the listing stops part-way. Symlinks are not followed, as trees.py does.
+pub fn dir_entries(dir: &Path) -> std::io::Result<(Vec<FsNode>, usize)> {
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    for item in fs::read_dir(dir)? {
+        let entry = item?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_hidden(&entry, &name) {
+            continue;
+        }
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            dirs.push(FsNode::entry(name, &path, true));
+        } else if is_viewable_ext(&suffix(&path)) {
+            files.push(FsNode::entry(name, &path, false));
+        }
+    }
+    dirs.sort_by_cached_key(|n| n.name.to_lowercase());
+    files.sort_by_cached_key(|n| n.name.to_lowercase());
+    dirs.append(&mut files);
+    let more = dirs.len().saturating_sub(TREE_CHILD_LIMIT);
+    dirs.truncate(TREE_CHILD_LIMIT);
+    Ok((dirs, more))
 }
 
 /// What makes two explorer roots the same folder: case only matters off Windows.
@@ -118,22 +115,26 @@ fn root_key(path: &Path) -> String {
     }
 }
 
-/// Starting points for the explorer, as py-md-view's `filesystem_roots`: the folder of the
-/// documents opened at launch (expanded), Home and its usual folders, then every drive.
-/// Built from fixed places, not the working directory, so the tree is never empty.
-pub fn filesystem_roots(anchor: Option<&Path>) -> Vec<TreeNode> {
-    let mut roots: Vec<TreeNode> = Vec::new();
+/// Starting points for the computer tree, as trees.py's `filesystem_roots`: the folder of the
+/// documents opened at launch, Home and its usual folders, then every drive. Built from fixed
+/// places, not the working directory, so the tree is never empty. The caller builds it once
+/// per session: the anchor must not follow the documents around.
+pub fn filesystem_roots(anchor: Option<&Path>) -> Vec<FsNode> {
+    let mut roots: Vec<FsNode> = Vec::new();
     let mut seen = HashSet::new();
     // `resolve` folds a symlinked or oddly spelled folder into the one it points at. Off for the
     // probed drive roots: canonicalizing an offline network drive can stall.
-    let mut add = |name: String, path: PathBuf, expanded: bool, resolve: bool| {
+    let mut add = |id: &str, name: String, path: PathBuf, resolve: bool| {
         let key = if resolve {
             root_key(&dunce::canonicalize(&path).unwrap_or_else(|_| path.clone()))
         } else {
             root_key(&path)
         };
         if seen.insert(key) {
-            roots.push(root_node(name, &path, expanded));
+            let mut node = FsNode::entry(name, &path, true);
+            node.key = Some(node_key(id, &node.path));
+            node.root = Some(id.to_string());
+            roots.push(node);
         }
     };
     if let Some(a) = anchor {
@@ -141,15 +142,20 @@ pub fn filesystem_roots(anchor: Option<&Path>) -> Vec<TreeNode> {
             || a.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
-        add(format!("{label} (documents)"), a.to_path_buf(), true, true);
+        add(
+            "anchor",
+            format!("{label} (documents)"),
+            a.to_path_buf(),
+            true,
+        );
     }
     let home = crate::config::home();
     if !home.as_os_str().is_empty() {
-        add("Home".to_string(), home.clone(), false, true);
+        add("home", "Home".to_string(), home.clone(), true);
         for folder in ["Desktop", "Documents", "Downloads"] {
             let p = home.join(folder);
             if p.is_dir() {
-                add(folder.to_string(), p, false, true);
+                add(&folder.to_lowercase(), folder.to_string(), p, true);
             }
         }
     }
@@ -159,13 +165,74 @@ pub fn filesystem_roots(anchor: Option<&Path>) -> Vec<TreeNode> {
         for letter in 'A'..='Z' {
             let p = PathBuf::from(format!("{letter}:\\"));
             if p.is_dir() {
-                add(format!("{letter}:\\"), p, false, false);
+                let id = format!("drive-{}", letter.to_ascii_lowercase());
+                add(&id, format!("{letter}:\\"), p, false);
             }
         }
     } else {
-        add("/".to_string(), PathBuf::from("/"), false, false);
+        add("root", "/".to_string(), PathBuf::from("/"), false);
     }
     roots
+}
+
+/// The roots plus the children of every expanded folder (`expanded` holds node keys), as
+/// trees.py's `build_fs_tree`: the open branches are complete the moment the page appears.
+pub fn build_fs_tree(roots: &[FsNode], expanded: &HashSet<String>) -> Vec<FsNode> {
+    roots
+        .iter()
+        .map(|root| {
+            let id = root.root.clone().unwrap_or_default();
+            fs_node(root.clone(), &id, 0, expanded)
+        })
+        .collect()
+}
+
+fn fs_node(mut node: FsNode, root_id: &str, depth: usize, expanded: &HashSet<String>) -> FsNode {
+    let key = node
+        .key
+        .take()
+        .unwrap_or_else(|| node_key(root_id, &node.path));
+    node.root = Some(root_id.to_string());
+    if node.dir {
+        let open = expanded.contains(&key);
+        node.open = Some(open);
+        if open && depth < TREE_MAX_DEPTH {
+            // An unreadable folder shows as empty, as trees.py does.
+            let (children, more) = dir_entries(Path::new(&node.path)).unwrap_or_default();
+            node.children = Some(
+                children
+                    .into_iter()
+                    .map(|c| fs_node(c, root_id, depth + 1, expanded))
+                    .collect(),
+            );
+            node.more = more;
+        }
+    }
+    node.key = Some(key);
+    node
+}
+
+/// Windows paths compare ignoring case and trailing separators; POSIX ones only the latter.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        let s = p.to_string_lossy();
+        let s = if cfg!(windows) {
+            s.trim_end_matches(['\\', '/'])
+        } else {
+            s.trim_end_matches('/')
+        };
+        if cfg!(windows) {
+            s.to_lowercase()
+        } else {
+            s.to_string()
+        }
+    };
+    norm(a) == norm(b)
+}
+
+/// Whether `child` is `parent` or sits inside it.
+pub fn is_under(child: &Path, parent: &Path) -> bool {
+    child.ancestors().any(|p| same_path(p, parent))
 }
 
 /// A row of the open-documents tree: a folder, or an open document (`tab` = its index).
@@ -173,9 +240,14 @@ pub fn filesystem_roots(anchor: Option<&Path>) -> Vec<TreeNode> {
 pub struct DocNode {
     pub name: String,
     pub path: String,
+    #[serde(rename = "dir")]
     pub is_dir: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tab: Option<usize>,
     pub active: bool,
+    pub open: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_root: bool,
     pub children: Vec<DocNode>,
 }
 
@@ -187,6 +259,8 @@ impl DocNode {
             is_dir: true,
             tab: None,
             active: false,
+            open: true,
+            is_root: false,
             children: Vec::new(),
         }
     }
@@ -195,10 +269,15 @@ impl DocNode {
 /// Most folder levels shown in the open-documents tree.
 const MAX_DOC_TREE_DEPTH: usize = 64;
 
-/// The open documents arranged by their folders, as py-md-view's `build_doc_tree`: one root per
+/// The open documents arranged by their folders, as trees.py's `build_doc_tree`: one root per
 /// drive (the deepest folder holding all its documents), only folders that hold a document, and
-/// chains of single sub-folders folded into one row.
-pub fn build_doc_tree(docs: &[PathBuf], active: usize) -> Vec<DocNode> {
+/// chains of single sub-folders folded into one row. Folders in `collapsed` start closed: the
+/// page is rebuilt on every navigation, so that state is applied here.
+pub fn build_doc_tree(
+    docs: &[PathBuf],
+    active: usize,
+    collapsed: &HashSet<PathBuf>,
+) -> Vec<DocNode> {
     // Grouped by drive (or "/"): documents on different drives share no folder.
     let mut groups: Vec<(std::ffi::OsString, Vec<(usize, &Path)>)> = Vec::new();
     for (i, path) in docs.iter().enumerate() {
@@ -227,6 +306,7 @@ pub fn build_doc_tree(docs: &[PathBuf], active: usize) -> Vec<DocNode> {
             }
         }
         let mut root = DocNode::dir(base.display().to_string(), base);
+        root.is_root = true;
         for (index, path) in items {
             let rel: Vec<_> = path
                 .strip_prefix(base)
@@ -242,6 +322,8 @@ pub fn build_doc_tree(docs: &[PathBuf], active: usize) -> Vec<DocNode> {
                 is_dir: false,
                 tab: Some(index),
                 active: index == active,
+                open: false,
+                is_root: false,
                 children: Vec::new(),
             };
             // Capped, so the recursive insert, sort and fold stay shallow; deeper documents sit
@@ -254,6 +336,8 @@ pub fn build_doc_tree(docs: &[PathBuf], active: usize) -> Vec<DocNode> {
         for child in &mut root.children {
             compact_doc_tree(child);
         }
+        // After compaction, so the flag keys on the row's final path.
+        apply_collapsed(&mut root, collapsed);
         roots.push(root);
     }
     roots
@@ -304,23 +388,79 @@ fn compact_doc_tree(node: &mut DocNode) {
     }
 }
 
+fn apply_collapsed(node: &mut DocNode, collapsed: &HashSet<PathBuf>) {
+    if node.is_dir {
+        node.open = !collapsed.contains(Path::new(&node.path));
+    }
+    for child in &mut node.children {
+        apply_collapsed(child, collapsed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn test_list_directory_json() {
+    fn dir_entries_lists_folders_first_and_only_viewable_files() {
         let tmp = tempfile::tempdir().unwrap();
-        let md = tmp.path().join("test.md");
-        let txt = tmp.path().join("test.txt");
-        let exe = tmp.path().join("test.exe");
-        std::fs::write(&md, b"# hello").unwrap();
-        std::fs::write(&txt, b"text").unwrap();
-        std::fs::write(&exe, b"binary").unwrap();
+        for f in ["b.md", "A.txt", "test.exe", ".hidden.md"] {
+            std::fs::write(tmp.path().join(f), b"x").unwrap();
+        }
+        std::fs::create_dir(tmp.path().join("zdir")).unwrap();
+        let (nodes, more) = dir_entries(tmp.path()).unwrap();
+        let names: Vec<_> = nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["zdir", "A.txt", "b.md"]);
+        assert_eq!(more, 0);
+        // The shape the viewer script reads: {name, path, dir}.
+        let json = serde_json::to_value(&nodes[0]).unwrap();
+        assert_eq!(
+            json,
+            json!({"name": "zdir", "path": tmp.path().join("zdir").to_string_lossy(), "dir": true})
+        );
+        assert!(dir_entries(&tmp.path().join("missing")).is_err());
+    }
 
-        let nodes = list_directory_json(tmp.path(), &HashSet::new(), 10, 0).unwrap();
-        // .md and .txt should be included, .exe should be filtered out
-        assert_eq!(nodes.len(), 2);
+    #[test]
+    fn dir_entries_caps_long_listings() {
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..TREE_CHILD_LIMIT + 3 {
+            std::fs::write(tmp.path().join(format!("{i:04}.md")), b"").unwrap();
+        }
+        let (nodes, more) = dir_entries(tmp.path()).unwrap();
+        assert_eq!((nodes.len(), more), (TREE_CHILD_LIMIT, 3));
+    }
+
+    #[test]
+    fn fs_tree_expands_only_keyed_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("a.md"), b"x").unwrap();
+        let roots = filesystem_roots(Some(tmp.path()));
+        let anchor = &roots[0];
+        assert_eq!(anchor.root.as_deref(), Some("anchor"));
+        let mut expanded = HashSet::new();
+        expanded.insert(anchor.key.clone().unwrap());
+        let sub_text = sub.to_string_lossy().into_owned();
+        expanded.insert(node_key("anchor", &sub_text));
+        // The same folder under another root is a different row: not expanded by this key.
+        expanded.insert(node_key("home", "unrelated"));
+        let tree = build_fs_tree(&roots[..1], &expanded);
+        let top = &tree[0];
+        assert_eq!(top.open, Some(true));
+        let kids = top.children.as_ref().unwrap();
+        assert_eq!(
+            kids[0].key.as_deref(),
+            Some(node_key("anchor", &sub_text).as_str())
+        );
+        assert_eq!(kids[0].children.as_ref().unwrap()[0].name, "a.md");
+        let closed = build_fs_tree(&roots[..1], &HashSet::new());
+        assert_eq!(
+            (closed[0].open, closed[0].children.is_none()),
+            (Some(false), true)
+        );
     }
 
     #[test]
@@ -332,9 +472,10 @@ mod tests {
             base.join("a").join("b").join("c").join("two.md"),
             base.join("d").join("three.md"),
         ];
-        let tree = build_doc_tree(&docs, 2);
+        let tree = build_doc_tree(&docs, 2, &HashSet::new());
         assert_eq!(tree.len(), 1);
         let root = &tree[0];
+        assert!(root.is_root && root.open);
         assert_eq!(root.path, base.to_string_lossy());
         let names: Vec<_> = root.children.iter().map(|c| c.name.as_str()).collect();
         let sep = std::path::MAIN_SEPARATOR;
@@ -343,29 +484,46 @@ mod tests {
         assert_eq!(abc.children.len(), 2);
         assert!(abc.children[1].active && abc.children[1].tab == Some(2));
         assert_eq!(root.children[2].tab, Some(0));
-        assert!(build_doc_tree(&[], 0).is_empty());
+        assert!(build_doc_tree(&[], 0, &HashSet::new()).is_empty());
     }
 
     #[test]
-    fn list_fails_only_for_an_unreadable_top_folder() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("a.md"), b"# a").unwrap();
-        assert!(list_directory_json(&tmp.path().join("missing"), &HashSet::new(), 1, 0).is_err());
-        // Below the depth limit the file is listed; at the limit nothing is read.
-        let below = list_directory_json(tmp.path(), &HashSet::new(), 1, 0).unwrap();
+    fn doc_tree_serializes_as_trees_py_and_keeps_collapsed_folders() {
+        let docs = vec![PathBuf::from("/w/d/x.md"), PathBuf::from("/w/y.md")];
+        let d = PathBuf::from("/w").join("d");
+        let collapsed: HashSet<PathBuf> = [d.clone()].into();
+        let tree = build_doc_tree(&docs, 1, &collapsed);
+        let json = serde_json::to_value(&tree).unwrap();
+        let root = &json[0];
         assert_eq!(
-            below.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
-            ["a.md"]
+            [&root["dir"], &root["is_root"], &root["open"]],
+            [&json!(true); 3]
         );
-        assert!(list_directory_json(tmp.path(), &HashSet::new(), 1, 1)
-            .unwrap()
-            .is_empty());
+        let folder = &root["children"][0];
+        assert_eq!(folder["path"], json!(d.to_string_lossy()));
+        assert_eq!(folder["open"], json!(false));
+        assert!(folder.get("is_root").is_none() && folder.get("tab").is_none());
+        let leaf = &root["children"][1];
+        assert_eq!(
+            (
+                leaf["tab"].clone(),
+                leaf["active"].clone(),
+                leaf["dir"].clone()
+            ),
+            (json!(1), json!(true), json!(false))
+        );
     }
 
     #[test]
     fn root_keys_fold_case_only_on_windows() {
         let same = root_key(Path::new("/h/documents")) == root_key(Path::new("/h/Documents"));
         assert_eq!(same, cfg!(windows));
+        assert_eq!(
+            same_path(Path::new("/h/Docs/"), Path::new("/h/docs")),
+            cfg!(windows)
+        );
+        assert!(is_under(Path::new("/h/a/b.md"), Path::new("/h/a")));
+        assert!(!is_under(Path::new("/h/ab/b.md"), Path::new("/h/a")));
     }
 
     #[test]
@@ -375,7 +533,7 @@ mod tests {
             deep.push("d");
         }
         deep.push("leaf.md");
-        let tree = build_doc_tree(&[PathBuf::from("/w/top.md"), deep], 1);
+        let tree = build_doc_tree(&[PathBuf::from("/w/top.md"), deep], 1, &HashSet::new());
         let mut node = &tree[0];
         let mut levels = 0;
         while let Some(dir) = node.children.iter().find(|c| c.is_dir) {
@@ -391,11 +549,13 @@ mod tests {
     }
 
     #[test]
-    fn roots_start_with_the_expanded_anchor_and_never_repeat() {
+    fn roots_start_with_the_anchor_and_never_repeat() {
         let tmp = tempfile::tempdir().unwrap();
         let roots = filesystem_roots(Some(tmp.path()));
         assert!(roots[0].name.ends_with("(documents)"));
-        assert!(roots[0].expanded);
+        assert_eq!(roots[0].root.as_deref(), Some("anchor"));
+        let key = roots[0].key.as_deref().unwrap();
+        assert_eq!(key, node_key("anchor", &roots[0].path));
         assert!(roots.len() > 1, "home or drives are always listed");
         let again = filesystem_roots(Some(&crate::config::home()));
         let homes = again.iter().filter(|r| r.path == again[0].path).count();
@@ -403,7 +563,7 @@ mod tests {
         // Another spelling of Home (a symlink, say) is still one root; skipped when there is no Home.
         if let Ok(home) = dunce::canonicalize(crate::config::home()) {
             let spelled = filesystem_roots(Some(&home.join(".")));
-            let same = |r: &TreeNode| dunce::canonicalize(&r.path).ok().as_ref() == Some(&home);
+            let same = |r: &FsNode| dunce::canonicalize(&r.path).ok().as_ref() == Some(&home);
             assert_eq!(spelled.iter().filter(|r| same(r)).count(), 1);
         }
     }

@@ -11,3 +11,4 @@
 - **Sha2**: MIT / Apache-2.0 Licenses (SHA-256 cryptographic hashing)
 - **Regex**: MIT / Apache-2.0 Licenses (Regular expressions)
 - **Serde & Serde JSON**: MIT / Apache-2.0 Licenses (Serialization / deserialization)
+- **assets/viewer.css, assets/viewer.js**: the page stylesheet (`styles.BASE_CSS`) and viewer script (`viewer_js.VIEWER_JS`) of py-md-view, by the same author, copied unchanged (AGENTS.md: the Python app may be ported freely)
