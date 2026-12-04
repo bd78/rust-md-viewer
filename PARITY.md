@@ -7,7 +7,7 @@
 - Multi-tab navigation with bounded history, back/forward stack, and scroll state: done (PR #36, #38)
 - Sidebar file explorer & open documents tree with lazy expansion & Reveal: done (PR #36)
 - File modification watcher with stability debounce & stale tab marking (T4.3): done (PR #40)
-- Link classification & network/UNC path confirmation prompts (T4.4): done (PR #40)
+- Link classification & network/UNC path confirmation prompts (T4.4): done (PR #41)
 - Local content CSP and custom protocol security: done (PR #36)
 - Windows file association registration (--register / --unregister): done (PR #1)
 - Single instance lock and inter-process hand-off: done (PR #1)
