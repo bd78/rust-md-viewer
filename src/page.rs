@@ -543,8 +543,11 @@ mod tests {
             )));
             for (selector, values) in ROOT_BLOCKS {
                 let at = html.find(selector).unwrap_or_else(|| panic!("{selector}"));
+                let after = &html[at..];
+                let expected = format!("{selector}\n  {values}");
+                let expected_crlf = format!("{selector}\r\n  {values}");
                 assert!(
-                    html[at..].starts_with(&format!("{selector}\n  {values}")),
+                    after.starts_with(&expected) || after.starts_with(&expected_crlf),
                     "{style} {selector}"
                 );
             }
