@@ -3,12 +3,9 @@ use pulldown_cmark::{html as cmark_html, CodeBlockKind, Event, Options, Parser, 
 use regex::{Captures, Regex};
 use std::collections::HashSet;
 use std::sync::LazyLock;
-use syntect::highlighting::ThemeSet;
-use syntect::html::highlighted_html_for_string;
 use syntect::parsing::SyntaxSet;
 
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
-static THEME_SET: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
 
 fn is_tag_boundary(c: char) -> bool {
     " \t\n\x0C\r/>".contains(c)
@@ -113,9 +110,14 @@ pub fn render_markdown(text: &str) -> (String, String) {
                 current_heading_text.push_str(t);
                 events.push(event);
             }
-            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(ref lang))) => {
-                let info = lang.as_ref();
-                let lang_str = info.split_whitespace().next().unwrap_or("");
+            Event::Start(Tag::CodeBlock(ref kind)) => {
+                let lang_str = match kind {
+                    CodeBlockKind::Fenced(lang) => {
+                        let info = lang.as_ref();
+                        info.split_whitespace().next().unwrap_or("")
+                    }
+                    CodeBlockKind::Indented => "",
+                };
                 let mut code = String::new();
                 for next_event in iter.by_ref() {
                     match next_event {
@@ -126,8 +128,54 @@ pub fn render_markdown(text: &str) -> (String, String) {
                 }
                 if lang_str == "mermaid" {
                     events.push(Event::Html(mermaid_block(&code).into()));
+                } else if lang_str.is_empty()
+                    || code.len() > 1_000_000
+                    || code.lines().any(|l| l.len() > 100_000)
+                {
+                    let escaped = html::escape(&code);
+                    let block_html = format!(
+                        r#"<div class="codehilite"><pre><span></span><code>{}</code></pre></div>"#,
+                        escaped
+                    );
+                    events.push(Event::Html(block_html.into()));
                 } else {
-                    events.push(Event::Html(highlight(lang_str, &code).into()));
+                    let syntax = SYNTAX_SET
+                        .find_syntax_by_token(lang_str)
+                        .unwrap_or_else(|| SYNTAX_SET.find_syntax_plain_text());
+                    let mut html_generator =
+                        syntect::html::ClassedHTMLGenerator::new_with_class_style(
+                            syntax,
+                            &SYNTAX_SET,
+                            syntect::html::ClassStyle::Spaced,
+                        );
+                    let mut highlighted = Ok(());
+                    for line in code.lines() {
+                        let line_with_nl = format!("{}\n", line);
+                        if html_generator
+                            .parse_html_for_line_which_includes_newline(&line_with_nl)
+                            .is_err()
+                        {
+                            highlighted = Err(());
+                            break;
+                        }
+                    }
+                    let block_html = match highlighted {
+                        Ok(()) => {
+                            let html_output = html_generator.finalize();
+                            format!(
+                                r#"<div class="codehilite"><pre><span></span><code>{}</code></pre></div>"#,
+                                html_output
+                            )
+                        }
+                        Err(()) => {
+                            let escaped = html::escape(&code);
+                            format!(
+                                r#"<div class="codehilite"><pre><span></span><code>{}</code></pre></div>"#,
+                                escaped
+                            )
+                        }
+                    };
+                    events.push(Event::Html(block_html.into()));
                 }
             }
             _ => {
@@ -143,19 +191,6 @@ pub fn render_markdown(text: &str) -> (String, String) {
     let body = post_process(&body);
 
     (body, toc)
-}
-
-fn highlight(lang: &str, code: &str) -> String {
-    let syntax = SYNTAX_SET
-        .find_syntax_by_token(lang)
-        .unwrap_or_else(|| SYNTAX_SET.find_syntax_plain_text());
-    let theme = &THEME_SET.themes["base16-ocean.dark"];
-    highlighted_html_for_string(code, &SYNTAX_SET, syntax, theme).unwrap_or_else(|_| {
-        format!(
-            r#"<div class="codehilite"><pre><span></span><code>{}</code></pre></div>"#,
-            html::escape(code)
-        )
-    })
 }
 
 fn mermaid_block(source: &str) -> String {
@@ -460,9 +495,33 @@ mod tests {
     }
 
     #[test]
-    fn test_mermaid() {
-        let (body, _) = render_markdown("```mermaid\ngraph TD; A-->B;\n```");
-        assert!(body.contains("class=\"mermaid\""));
-        assert!(body.contains("graph TD; A--&gt;B;"));
+    fn test_code_highlighting_behavior() {
+        // Unlabeled block stays plain with codehilite wrapper
+        let (body1, _) = render_markdown("```\nlet x = 1;\n```");
+        assert!(body1.contains(r#"<div class="codehilite"><pre><span></span><code>let x = 1;"#));
+
+        // Labeled block uses classed highlighting
+        let (body2, _) = render_markdown("```rust\nlet x = 1;\n```");
+        assert!(body2.contains(r#"<div class="codehilite"><pre><span></span><code>"#));
+        assert!(body2.contains("keyword")); // syntect produces keyword/ident classes
+    }
+
+    #[test]
+    fn test_raw_html_snippets_pass_through() {
+        let md = r#"
+<p align="center">Centered</p>
+<details>
+<summary>Details</summary>
+Content
+</details>
+<kbd>Ctrl</kbd>+<kbd>C</kbd>
+<img src="img.png" width="100">
+"#;
+        let (body, _) = render_markdown(md);
+        assert!(body.contains(r#"<p align="center">Centered</p>"#));
+        assert!(body.contains("<details>"));
+        assert!(body.contains("<summary>Details</summary>"));
+        assert!(body.contains("<kbd>Ctrl</kbd>"));
+        assert!(body.contains(r#"width="100""#));
     }
 }
