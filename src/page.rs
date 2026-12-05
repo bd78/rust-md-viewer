@@ -5,13 +5,17 @@
 //! The page is rebuilt on every navigation, as py-md-view's `_paint` does.
 
 use std::path::Path;
+use std::sync::LazyLock;
 
 use serde::Serialize;
 use serde_json::{json, Map, Value};
+use syntect::highlighting::ThemeSet;
+use syntect::html::css_for_theme_with_class_style;
 
 use crate::config::MERMAID_CDN;
 use crate::config::{font_label, style_label, APP_NAME, FONTS, STYLES, ZOOM_STEPS};
 use crate::html::escape;
+use crate::markdown_render::CLASS_STYLE;
 use crate::security::{csp, file_url, MERMAID_PATH, ORIGIN};
 use crate::sidebar::{DocNode, FsNode};
 use crate::viewer::DocParts;
@@ -309,6 +313,53 @@ fn mermaid_tag(nonce: &str, local: bool) -> String {
     )
 }
 
+/// Bundled syntect theme per viewer style, standing in for config.py's `STYLE_PYGMENTS`
+/// (friendly, github-dark, github-light), which syntect does not ship.
+const STYLE_THEMES: [(&str, &str); 4] = [
+    ("light", "base16-ocean.light"),
+    ("dark", "base16-ocean.dark"),
+    ("github", "InspiredGitHub"),
+    ("github-ext", "InspiredGitHub"),
+];
+
+/// Code colours for every style, each scoped by data-style (styles.py's `pygments_css`): all
+/// sets ship in the page so switching style needs no re-render. Built once per process.
+fn pygments_css() -> &'static str {
+    static CSS: LazyLock<String> = LazyLock::new(|| {
+        let themes = ThemeSet::load_defaults().themes;
+        let mut out = String::new();
+        for (style, name) in STYLE_THEMES {
+            let Some(theme) = themes.get(name) else {
+                continue;
+            };
+            let Ok(css) = css_for_theme_with_class_style(theme, CLASS_STYLE) else {
+                continue;
+            };
+            let mut scopes = vec![format!(r#":root[data-style="{style}"] .codehilite"#)];
+            if style == "light" {
+                // also the default when no attribute is set yet
+                scopes.push(":root:not([data-style]) .codehilite".to_string());
+            }
+            for line in css.lines() {
+                // syntect writes each selector list on one line ending in " {".
+                if let Some(selectors) = line.strip_suffix(" {") {
+                    let scoped: Vec<String> = selectors
+                        .split(", ")
+                        .flat_map(|sel| scopes.iter().map(move |s| format!("{s} {sel}")))
+                        .collect();
+                    out.push_str(&scoped.join(", "));
+                    out.push_str(" {");
+                } else {
+                    out.push_str(line);
+                }
+                out.push('\n');
+            }
+        }
+        out
+    });
+    &CSS
+}
+
 /// Assembles a complete page for the webview (page.py's `build_page`).
 pub fn build_page(parts: &DocParts, title: &str, view: &View) -> String {
     let style = if STYLES.contains(&view.style) {
@@ -379,8 +430,7 @@ pub fn build_page(parts: &DocParts, title: &str, view: &View) -> String {
     let find_bar = find_bar_html();
     let body = &parts.body;
     let page_title = escape(title);
-    // shortcut: no Pygments rules; the Rust highlighter writes inline colours until T2.3.
-    let pygments_css = "";
+    let pygments_css = pygments_css();
     format!(
         r#"<!doctype html>
 <html lang="en" data-style="{style}" data-font="{font}">
@@ -528,6 +578,44 @@ mod tests {
 
     fn page(style: &str) -> String {
         page_with("<p>x</p>", style, &Sidebar::default(), "")
+    }
+
+    /// The body of the first rule whose selector list names `selector`.
+    fn rule_body<'a>(css: &'a str, selector: &str) -> &'a str {
+        let at = css.find(selector).unwrap_or_else(|| panic!("{selector}"));
+        let open = at + css[at..].find('{').unwrap();
+        let close = open + css[open..].find('}').unwrap();
+        &css[open..close]
+    }
+
+    #[test]
+    fn highlighted_code_gets_colour_rules_in_every_style() {
+        let (body, _) = crate::markdown_render::render_markdown(
+            "```rust\n// note\nfn main() { let s = \"x\"; }\n```\n",
+        );
+        assert!(body.contains(r#"<span class="string quoted double rust">"#));
+        assert!(body.contains(r#"<span class="comment line double-slash rust">"#));
+        for style in STYLES {
+            let html = page_with(&body, style, &Sidebar::default(), "");
+            let scope = format!(r#":root[data-style="{style}"] .codehilite"#);
+            for class in [".string", ".comment"] {
+                assert!(
+                    rule_body(&html, &format!("{scope} {class}")).contains("color: #"),
+                    "{style} {class}"
+                );
+            }
+        }
+        let css = pygments_css();
+        let comment = |style: &str| {
+            rule_body(
+                css,
+                &format!(r#":root[data-style="{style}"] .codehilite .comment"#),
+            )
+        };
+        assert_ne!(comment("dark"), comment("light"));
+        // Like styles.py: the light rules also apply before the attribute is set.
+        assert!(css.contains(":root:not([data-style]) .codehilite .comment"));
+        assert!(!css.contains("</"));
     }
 
     #[test]
