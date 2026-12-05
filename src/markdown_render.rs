@@ -1,6 +1,7 @@
 use crate::html;
 use pulldown_cmark::{
-    html as cmark_html, CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd,
+    html as cmark_html, BrokenLink, CodeBlockKind, CowStr, Event, Options, Parser, RefDefs, Tag,
+    TagEnd,
 };
 use regex::{Captures, Regex};
 use std::collections::{HashMap, HashSet};
@@ -54,9 +55,13 @@ pub fn render_markdown(text: &str) -> String {
     // apply document-wide (also in admonition titles), so a first pass collects them.
     let (text, abbreviations) = if text.contains("!!!") || text.contains("*[") {
         let mut defs = Vec::new();
-        preprocess(text, 0, None, &mut defs);
+        let (collected, _) = preprocess(text, 0, None, &mut defs);
         let abbreviations = Abbreviations::new(&defs);
-        let (text, _) = preprocess(text, 0, Some(&abbreviations), &mut Vec::new());
+        // Titles are parsed alone; their reference links use the document's definitions,
+        // as Python-Markdown's do. The block pass alone collects them: nothing is iterated.
+        let refs = Parser::new_ext(&collected, options);
+        let titles = (&abbreviations, refs.reference_definitions());
+        let (text, _) = preprocess(text, 0, Some(titles), &mut Vec::new());
         (std::borrow::Cow::Owned(text), abbreviations)
     } else {
         (std::borrow::Cow::Borrowed(text), Abbreviations::default())
@@ -235,8 +240,9 @@ pub fn mermaid_block(source: &str) -> String {
 
 /// Rewrites Python-Markdown's `!!! type "Title"` admonitions (4-space body) into the HTML
 /// admonition.py builds, with the body left as Markdown between raw `<div>` lines, and blanks
-/// out `*[ABBR]: title` definitions, pushing them to `defs`. Lines in fenced code are kept.
-/// `abbreviations` is `None` in the pass that only collects definitions.
+/// out `*[ABBR]: title` definitions, pushing them to `defs`. Lines in fenced code and in raw
+/// HTML blocks are kept. `titles` (abbreviations and the document's link definitions) is
+/// `None` in the pass that only collects definitions.
 /// Returns the text and the fence (character, length) still open at its end.
 ///
 /// shortcut: only blocks starting in column 0 (top level or inside another admonition) are
@@ -244,12 +250,13 @@ pub fn mermaid_block(source: &str) -> String {
 fn preprocess(
     text: &str,
     depth: usize,
-    abbreviations: Option<&Abbreviations>,
+    titles: Option<(&Abbreviations, &RefDefs)>,
     defs: &mut Vec<(String, String)>,
 ) -> (String, Option<(char, usize)>) {
     let lines: Vec<&str> = text.lines().collect();
     let mut out = String::with_capacity(text.len());
     let mut fence: Option<(char, usize)> = None;
+    let mut html: Option<&[&str]> = None;
     let mut i = 0;
     while let Some(&line) = lines.get(i) {
         i += 1;
@@ -257,15 +264,24 @@ fn preprocess(
             if closes_fence(line, ch, len) {
                 fence = None;
             }
+        } else if let Some(ends) = html {
+            if ends_html_block(line, ends) {
+                html = None;
+            }
         } else if let Some(open) = opens_fence(line) {
             fence = Some(open);
+        } else if let Some(ends) = opens_html_block(line) {
+            if !ends_html_block(line, ends) {
+                html = Some(ends);
+            }
         } else if let Some(caps) = ABBR_DEF.as_ref().and_then(|re| re.captures(line)) {
             let group = |n| caps.get(n).map_or("", |m| m.as_str());
             let abbr = group(1).trim();
             let mut title = group(2).trim();
             let mut used = 1;
             if title.is_empty() {
-                if let Some(next) = lines.get(i) {
+                // fenced_code.py takes a fence out of the block first: never a title.
+                if let Some(next) = lines.get(i).filter(|l| opens_fence(l).is_none()) {
                     title = next.trim();
                     used = 2;
                 }
@@ -309,7 +325,7 @@ fn preprocess(
                 .map(|l| format!("{}\n", dedent(l).unwrap_or("")))
                 .collect();
             i = end;
-            let (inner, open) = preprocess(&body, depth + 1, abbreviations, defs);
+            let (inner, open) = preprocess(&body, depth + 1, titles, defs);
 
             out.push_str(&format!(
                 "<div class=\"admonition {}\">\n",
@@ -329,9 +345,9 @@ fn preprocess(
                 Some("") => None,
                 Some(t) => Some(t.to_string()),
             };
-            if let (Some(title), Some(abbreviations)) = (title, abbreviations) {
+            if let (Some(title), Some((abbreviations, refs))) = (title, titles) {
                 out.push_str("<p class=\"admonition-title\">");
-                out.push_str(&render_title(&title, abbreviations));
+                out.push_str(&render_title(&title, abbreviations, refs));
                 out.push_str("</p>\n");
             }
             out.push('\n');
@@ -352,8 +368,14 @@ fn preprocess(
 
 /// A title is inline Markdown, as admonition.py's `p.text`. One that pulldown-cmark reads as
 /// another block (`# x`, `- x`, raw HTML) stays plain text.
-fn render_title(title: &str, abbreviations: &Abbreviations) -> String {
-    let events: Vec<Event> = Parser::new_ext(title, options()).collect();
+fn render_title(title: &str, abbreviations: &Abbreviations, refs: &RefDefs) -> String {
+    let known = |link: BrokenLink| {
+        let def = refs.get(&link.reference)?;
+        let title = def.title.as_deref().unwrap_or_default();
+        Some((def.dest.to_string().into(), title.to_string().into()))
+    };
+    let events: Vec<Event> =
+        Parser::new_with_broken_link_callback(title, options(), Some(known)).collect();
     match events.as_slice() {
         [Event::Start(Tag::Paragraph), inner @ .., Event::End(TagEnd::Paragraph)] => {
             let mut out = String::new();
@@ -394,7 +416,47 @@ fn closes_fence(line: &str, ch: char, len: usize) -> bool {
     let rest = line.trim_start_matches(' ');
     line.len() - rest.len() <= 3
         && rest.chars().take_while(|&c| c == ch).count() >= len
-        && rest.trim_start_matches(ch).trim().is_empty()
+        // Only spaces and tabs may follow (CommonMark), not other Unicode spaces.
+        && rest.trim_start_matches(ch).trim_matches([' ', '\t']).is_empty()
+}
+
+/// The end markers of the CommonMark raw HTML block (types 1 to 5) that `line` starts, if
+/// any. Its lines are raw HTML, as Python-Markdown's stash keeps them: nothing is rewritten.
+fn opens_html_block(line: &str) -> Option<&'static [&'static str]> {
+    let rest = line.trim_start_matches(' ');
+    if line.len() - rest.len() > 3 {
+        return None;
+    }
+    let head: Vec<u8> = rest
+        .bytes()
+        .take(10)
+        .map(|b| b.to_ascii_lowercase())
+        .collect();
+    let after_tag = |tag: &str| {
+        let after = head.strip_prefix(b"<")?.strip_prefix(tag.as_bytes())?;
+        matches!(after.first(), None | Some(b' ' | b'\t' | b'>')).then_some(())
+    };
+    if ["pre", "script", "style", "textarea"]
+        .iter()
+        .any(|t| after_tag(t).is_some())
+    {
+        Some(&["</pre>", "</script>", "</style>", "</textarea>"])
+    } else if head.starts_with(b"<!--") {
+        Some(&["-->"])
+    } else if head.starts_with(b"<?") {
+        Some(&["?>"])
+    } else if head.starts_with(b"<![cdata[") {
+        Some(&["]]>"])
+    } else if head.get(..2) == Some(b"<!") && head.get(2).is_some_and(u8::is_ascii_alphabetic) {
+        Some(&[">"])
+    } else {
+        None
+    }
+}
+
+fn ends_html_block(line: &str, ends: &[&str]) -> bool {
+    let line = line.to_ascii_lowercase();
+    ends.iter().any(|end| line.contains(end))
 }
 
 /// abbr.py: defined abbreviations, wrapped in `<abbr title>` wherever they stand as whole
@@ -1042,6 +1104,39 @@ mod tests {
             "!!! note\n    ```\n    code\nafter\n",
             "<div class=\"admonition note\">\n<p class=\"admonition-title\">Note</p>\n\
              <div class=\"codehilite\"><pre><span></span><code>code\n</code></pre></div></div>\n<p>after</p>",
+        );
+    }
+
+    #[test]
+    fn markers_in_raw_html_blocks_and_unclosed_fences_stay_as_written() {
+        // Inside a raw HTML block (Python-Markdown stashes it whole) nothing is rewritten.
+        for md in [
+            "<pre>\n!!! note\n    x\n*[A]: y\n</pre>\n\nA\n",
+            "<!--\n!!! note\n    x\n*[A]: y\n-->\n\nA\n",
+            "<SCRIPT type=\"x\">\n!!! note\n</script>\n\nA\n",
+        ] {
+            let body = render_markdown(md);
+            assert!(!body.contains("admonition"), "{md:?}: {body}");
+            assert!(body.trim_end().ends_with("\n<p>A</p>"), "{md:?}: {body}");
+        }
+        // After the block ends, markers work again; a one-line block opens nothing.
+        let body = render_markdown("<!-- c -->\n<pre>x</pre>\n\n!!! note\n    x\n");
+        assert!(body.contains("<div class=\"admonition note\">"), "{body}");
+        // A non-breaking space after the delimiters does not close a fence (CommonMark).
+        let body = render_markdown("```\ncode\n```\u{a0}\n!!! note\n    x\n");
+        assert!(!body.contains("admonition"), "{body}");
+        // An abbreviation with no title does not take the fence after it as its title.
+        assert_renders(
+            "*[A]:\n```\nA\n```\n",
+            "<p>*[A]:</p>\n<div class=\"codehilite\"><pre><span></span><code>A\n</code></pre></div>",
+        );
+    }
+
+    #[test]
+    fn reference_links_in_admonition_titles_use_the_documents_definitions() {
+        assert_renders(
+            "!!! note \"See [x] and [y][]\"\n    [y]: /b \"T\"\n\n[x]: /a\n",
+            "<div class=\"admonition note\">\n<p class=\"admonition-title\">See <a href=\"/a\">x</a> and <a href=\"/b\" title=\"T\">y</a></p>\n</div>",
         );
     }
 
