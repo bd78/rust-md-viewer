@@ -15,7 +15,7 @@ cargo run -- <file_or_folder>
 ```
 
 `--register`, `--unregister` and `--fetch-assets` are not implemented yet: they print a message and exit with an
-error. `--no-watch`, `--no-mermaid` and `--new-window` are accepted with a warning and have no effect yet.
+error. `--no-mermaid` and `--new-window` are accepted with a warning and have no effect yet.
 
 ## Running Tests & Checks
 

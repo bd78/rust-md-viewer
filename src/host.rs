@@ -6,9 +6,9 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{json, Map, Value};
@@ -40,7 +40,7 @@ use crate::sidebar::{
 };
 use crate::tabs::History;
 use crate::viewer::{document_parts, DocParts};
-use crate::watcher::FileState;
+use crate::watcher::{poll, FileState, POLL, SETTLE};
 
 #[derive(Debug, PartialEq)]
 pub enum UiEvent {
@@ -57,6 +57,8 @@ pub enum UiEvent {
         old_shown: Option<u64>,
     },
     ToggleFullscreen,
+    /// The watcher saw this open file change and hold still (`State::file_changed`).
+    FileChanged(PathBuf, FileState),
     Quit,
 }
 
@@ -107,6 +109,10 @@ struct State {
     /// Rendered documents by path, modification time, length and CSV alignment
     /// (documents.py's `_DOC_CACHE`): a tab switch or a sidebar change does not read again.
     docs_cache: Lru<(PathBuf, FileState, bool), Arc<DocParts>>,
+    /// Each watched document as it was when last shown (app.py's `_mtimes`).
+    shown_state: HashMap<PathBuf, FileState>,
+    /// Documents changed on disk since they were shown, in a background tab (app.py's `_stale`).
+    stale: HashSet<PathBuf>,
 }
 
 /// Rendered documents kept, as documents.py's `_DOC_CACHE_LIMIT`.
@@ -197,6 +203,8 @@ impl State {
             ask: |_| false,
             pick: |_| Vec::new(),
             docs_cache: Lru::new(DOC_CACHE_LIMIT),
+            shown_state: HashMap::new(),
+            stale: HashSet::new(),
         }
     }
 
@@ -302,7 +310,7 @@ impl State {
             .map(|d| TabInfo {
                 title: file_name(d),
                 path: d.to_string_lossy().into_owned(),
-                stale: false,
+                stale: self.stale.contains(d),
             })
             .collect()
     }
@@ -313,7 +321,7 @@ impl State {
             width: self.sidebar_width,
             docs_height: self.docs_height,
             panes: self.panes.clone(),
-            docs: build_doc_tree(&self.docs, self.active, &self.doc_collapsed),
+            docs: build_doc_tree(&self.docs, self.active, &self.stale, &self.doc_collapsed),
             files: build_fs_tree(&self.roots, &self.expanded),
         }
     }
@@ -390,6 +398,14 @@ impl State {
     /// Rebuilds the page for the active tab under a new number and bridge key, so the page
     /// on screen loses access (app.py's `_paint` and `_stage`).
     fn paint(&mut self) -> UiEvent {
+        // What the watcher compares against: the file as shown now (app.py's `_paint`).
+        if let Some(path) = self.current().cloned() {
+            let now = FileState::inspect(&path);
+            if now.modified.is_some() {
+                self.shown_state.insert(path.clone(), now);
+            }
+            self.stale.remove(&path);
+        }
         self.page = self.page_for();
         self.page_no += 1;
         let old_key = self.key.clone();
@@ -533,9 +549,13 @@ impl State {
         if i >= self.docs.len() {
             return None;
         }
-        self.docs.remove(i);
+        let gone = self.docs.remove(i);
         if i < self.history.len() {
             self.history.remove(i);
+        }
+        if !self.docs.contains(&gone) {
+            self.shown_state.remove(&gone);
+            self.stale.remove(&gone);
         }
         if self.active > i || self.active >= self.docs.len() {
             self.active = self.active.saturating_sub(1);
@@ -575,6 +595,38 @@ impl State {
             self.show(&first)
         };
         (json!(first.to_string_lossy()), Some(event))
+    }
+
+    /// The open documents to watch, each once, with their state when last shown. A tab never
+    /// shown is not watched: it reads the file when it is selected.
+    fn watched(&self) -> Vec<(PathBuf, FileState)> {
+        let mut seen = HashSet::new();
+        self.docs
+            .iter()
+            .filter(|d| seen.insert(*d))
+            .filter_map(|d| Some((d.clone(), *self.shown_state.get(d)?)))
+            .collect()
+    }
+
+    /// `path` changed on disk to `now` (app.py's `_watch_loop`). The active tab reloads with
+    /// its scroll position kept: the page is asked to call `refresh`, so the bridge reports the
+    /// position first. A background tab is marked stale and the page repainted to show its
+    /// dot; it reads the file again when selected. If the page never calls back (it was being
+    /// replaced), the state is unchanged and the next poll asks again.
+    fn file_changed(&mut self, path: &Path, now: FileState) -> Option<UiEvent> {
+        if self.shown_state.get(path) == Some(&now) || !self.docs.iter().any(|d| d == path) {
+            return None;
+        }
+        self.docs_cache.retain(|(p, _, _)| p != path);
+        if self.current().map(PathBuf::as_path) == Some(path) {
+            let key = serde_json::to_string(&self.key).unwrap_or_default();
+            return Some(UiEvent::Eval(format!(
+                "window.pywebview.api.dispatch({key}, \"refresh\", []).catch(function () {{}});"
+            )));
+        }
+        self.shown_state.insert(path.to_path_buf(), now);
+        self.stale.insert(path.to_path_buf());
+        Some(self.paint())
     }
 
     fn list_dir(path: &str) -> Value {
@@ -996,6 +1048,34 @@ fn spawn_workers<J: Send + 'static>(
     Ok(queue)
 }
 
+/// Starts the thread that polls the open files every POLL and reports each change that held
+/// still to the event loop (app.py's `_watch_loop`). It stops when the returned sender sends
+/// or is dropped, or when the event loop is gone.
+fn spawn_watcher(
+    state: Arc<Mutex<State>>,
+    proxy: EventLoopProxy<UiEvent>,
+) -> std::io::Result<Sender<()>> {
+    let (stop, stopped) = channel::<()>();
+    std::thread::Builder::new()
+        .name("mdview-watch".into())
+        .spawn(move || {
+            while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(POLL) {
+                // The lock is held only to copy the list: the file checks run without it.
+                let watched = match state.lock() {
+                    Ok(s) => s.watched(),
+                    Err(_) => return,
+                };
+                for (path, now) in poll(&watched, FileState::inspect, || std::thread::sleep(SETTLE))
+                {
+                    if proxy.send_event(UiEvent::FileChanged(path, now)).is_err() {
+                        return;
+                    }
+                }
+            }
+        })?;
+    Ok(stop)
+}
+
 /// Whether a refused link goes to the system browser: web pages only, never file: or script URLs.
 fn is_web_url(url: &str) -> bool {
     url.split_once(':').is_some_and(|(scheme, _)| {
@@ -1135,6 +1215,11 @@ pub fn run_host(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         })
         .with_url(&url)
         .build(&window)?;
+    let watcher = if args.no_watch {
+        None
+    } else {
+        Some(spawn_watcher(Arc::clone(&state), proxy.clone())?)
+    };
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -1145,6 +1230,9 @@ pub fn run_host(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             }
             | Event::UserEvent(UiEvent::Quit) => {
                 if close_requested(&state) {
+                    if let Some(stop) = &watcher {
+                        let _ = stop.send(());
+                    }
                     *control_flow = ControlFlow::Exit;
                 }
             }
@@ -1178,6 +1266,13 @@ pub fn run_host(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(mut s) = lock_unless_modal(&state) {
                         s.load_failed(old_key, old_shown);
                     }
+                }
+            }
+            Event::UserEvent(UiEvent::FileChanged(path, now)) => {
+                // Not while a dialog holds the state: the next poll reports it again.
+                let event = lock_unless_modal(&state).and_then(|mut s| s.file_changed(&path, now));
+                if let Some(event) = event {
+                    let _ = proxy.send_event(event);
                 }
             }
             Event::UserEvent(UiEvent::ToggleFullscreen) => {
@@ -1383,6 +1478,61 @@ mod tests {
             s.open_tab(path);
         }
         assert_eq!(s.docs_cache.len(), DOC_CACHE_LIMIT);
+    }
+
+    #[test]
+    fn changes_on_disk_reload_the_active_tab_and_mark_the_others_like_app_py() {
+        let (_dir, p) = files(&["a.md", "b.md", "c.md"]);
+        let t0 = std::fs::metadata(&p[0]).unwrap().modified().unwrap();
+        let later = t0 + std::time::Duration::from_secs(5);
+        let mut s = state();
+        s.open_tab(&p[0]);
+        s.open_tab(&p[1]);
+        s.register(&p[2]);
+        // Shown tabs are watched once each; one never shown is not.
+        let watched: Vec<PathBuf> = s.watched().into_iter().map(|(p, _)| p).collect();
+        assert_eq!(watched, [p[0].clone(), p[1].clone()]);
+        assert!(poll(&s.watched(), FileState::inspect, || {}).is_empty());
+
+        // The active tab: the page is asked to refresh through its own bridge, so its scroll
+        // position is reported first; nothing is marked.
+        write_at(&p[1], "# b2", later);
+        let changed = poll(&s.watched(), FileState::inspect, || {});
+        assert_eq!(changed.len(), 1);
+        let (path, now) = changed[0].clone();
+        let Some(UiEvent::Eval(script)) = s.file_changed(&path, now) else {
+            panic!("the active tab reloads")
+        };
+        assert!(script.contains(&format!("dispatch(\"{}\", \"refresh\"", s.key)));
+        assert!(s.stale.is_empty());
+        call(&mut s, "refresh", json!([])).unwrap();
+        assert!(s.page.contains("b2"));
+        assert!(poll(&s.watched(), FileState::inspect, || {}).is_empty());
+
+        // A background tab: marked stale and repainted with its dot, once.
+        write_at(&p[0], "# a2", later);
+        let (path, now) = poll(&s.watched(), FileState::inspect, || {})[0].clone();
+        assert!(matches!(
+            s.file_changed(&path, now),
+            Some(UiEvent::Load { .. })
+        ));
+        assert!(s.page.contains(r#"data-stale="1" title"#));
+        assert!(s.tab_infos()[0].stale && !s.tab_infos()[1].stale);
+        let docs = serde_json::to_string(&s.sidebar().docs).unwrap();
+        assert_eq!(docs.matches(r#""stale":true"#).count(), 1);
+        assert_eq!(s.file_changed(&path, now), None);
+        assert!(poll(&s.watched(), FileState::inspect, || {}).is_empty());
+        // Selected, it shows the new text and loses its dot.
+        call(&mut s, "select_tab", json!([0])).unwrap();
+        assert!(s.page.contains("a2"));
+        assert!(!s.page.contains(r#"data-stale="1" title"#));
+
+        // A deleted file is no change; a closed tab is no longer watched.
+        std::fs::remove_file(&p[1]).unwrap();
+        assert!(poll(&s.watched(), FileState::inspect, || {}).is_empty());
+        call(&mut s, "close_tab", json!([1])).unwrap();
+        assert!(!s.shown_state.contains_key(&p[1]));
+        assert_eq!(s.file_changed(&p[1], FileState::inspect(&p[0])), None);
     }
 
     #[test]
@@ -1829,7 +1979,7 @@ mod tests {
         call(&mut s, "set_doc_collapsed", json!([[sub, ""]])).unwrap();
         assert_eq!(s.doc_collapsed, [sub.clone()].into());
         s.paint();
-        let tree = build_doc_tree(&s.docs, s.active, &s.doc_collapsed);
+        let tree = build_doc_tree(&s.docs, s.active, &s.stale, &s.doc_collapsed);
         let folder = tree[0].children.iter().find(|c| c.is_dir).unwrap();
         assert!(!folder.open);
     }

@@ -151,16 +151,15 @@ where
 /// Options that parse but have no effect yet, each with whether it stops the program.
 ///
 /// `--register`, `--unregister` and `--fetch-assets` are whole commands that would otherwise
-/// open a window instead, so they stop. `--no-watch`, `--no-mermaid` and `--new-window` ask for
-/// what is harmless to ignore or already happens (nothing is watched, diagrams still render,
-/// every launch is its own window), so they only warn. `--force` only means something with
+/// open a window instead, so they stop. `--no-mermaid` and `--new-window` ask for what is
+/// harmless to ignore or already happens (diagrams still render, every launch is its own
+/// window), so they only warn. `--force` only means something with
 /// `--fetch-assets`, as in Python.
 pub fn not_implemented(args: &Args) -> Vec<(&'static str, bool)> {
     [
         (args.register, "--register", true),
         (args.unregister, "--unregister", true),
         (args.fetch_assets, "--fetch-assets", true),
-        (args.no_watch, "--no-watch", false),
         (args.no_mermaid, "--no-mermaid", false),
         (args.new_window, "--new-window", false),
     ]
@@ -251,17 +250,18 @@ mod tests {
             ("--register", true),
             ("--unregister", true),
             ("--fetch-assets", true),
-            ("--no-watch", false),
             ("--no-mermaid", false),
             ("--new-window", false),
         ] {
             let args = parse_args([flag]).unwrap();
             assert_eq!(not_implemented(&args), vec![(flag, stops)], "{flag}");
         }
-        let both = parse_args(["--no-watch", "--register"]).unwrap();
+        let both = parse_args(["--no-mermaid", "--register"]).unwrap();
         assert_eq!(
             not_implemented(&both),
-            vec![("--register", true), ("--no-watch", false)]
+            vec![("--register", true), ("--no-mermaid", false)]
         );
+        // Implemented: no warning.
+        assert!(not_implemented(&parse_args(["--no-watch"]).unwrap()).is_empty());
     }
 }

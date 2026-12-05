@@ -276,6 +276,9 @@ pub struct DocNode {
     pub open: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub is_root: bool,
+    /// Changed on disk since its tab was last shown: the row shows a dot.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
     pub children: Vec<DocNode>,
 }
 
@@ -289,6 +292,7 @@ impl DocNode {
             active: false,
             open: true,
             is_root: false,
+            stale: false,
             children: Vec::new(),
         }
     }
@@ -299,11 +303,13 @@ const MAX_DOC_TREE_DEPTH: usize = 64;
 
 /// The open documents arranged by their folders, as trees.py's `build_doc_tree`: one root per
 /// drive (the deepest folder holding all its documents), only folders that hold a document, and
-/// chains of single sub-folders folded into one row. Folders in `collapsed` start closed: the
-/// page is rebuilt on every navigation, so that state is applied here.
+/// chains of single sub-folders folded into one row. Documents in `stale` changed on disk since
+/// they were shown. Folders in `collapsed` start closed: the page is rebuilt on every
+/// navigation, so that state is applied here.
 pub fn build_doc_tree(
     docs: &[PathBuf],
     active: usize,
+    stale: &HashSet<PathBuf>,
     collapsed: &HashSet<PathBuf>,
 ) -> Vec<DocNode> {
     // Grouped by drive (or "/"): documents on different drives share no folder.
@@ -352,6 +358,7 @@ pub fn build_doc_tree(
                 active: index == active,
                 open: false,
                 is_root: false,
+                stale: stale.contains(path),
                 children: Vec::new(),
             };
             // Capped, so the recursive insert, sort and fold stay shallow; deeper documents sit
@@ -538,7 +545,7 @@ mod tests {
             base.join("a").join("b").join("c").join("two.md"),
             base.join("d").join("three.md"),
         ];
-        let tree = build_doc_tree(&docs, 2, &HashSet::new());
+        let tree = build_doc_tree(&docs, 2, &HashSet::new(), &HashSet::new());
         assert_eq!(tree.len(), 1);
         let root = &tree[0];
         assert!(root.is_root && root.open);
@@ -550,7 +557,7 @@ mod tests {
         assert_eq!(abc.children.len(), 2);
         assert!(abc.children[1].active && abc.children[1].tab == Some(2));
         assert_eq!(root.children[2].tab, Some(0));
-        assert!(build_doc_tree(&[], 0, &HashSet::new()).is_empty());
+        assert!(build_doc_tree(&[], 0, &HashSet::new(), &HashSet::new()).is_empty());
     }
 
     #[test]
@@ -558,7 +565,7 @@ mod tests {
         let docs = vec![PathBuf::from("/w/d/x.md"), PathBuf::from("/w/y.md")];
         let d = PathBuf::from("/w").join("d");
         let collapsed: HashSet<PathBuf> = [d.clone()].into();
-        let tree = build_doc_tree(&docs, 1, &collapsed);
+        let tree = build_doc_tree(&docs, 1, &HashSet::new(), &collapsed);
         let json = serde_json::to_value(&tree).unwrap();
         let root = &json[0];
         assert_eq!(
@@ -599,7 +606,12 @@ mod tests {
             deep.push("d");
         }
         deep.push("leaf.md");
-        let tree = build_doc_tree(&[PathBuf::from("/w/top.md"), deep], 1, &HashSet::new());
+        let tree = build_doc_tree(
+            &[PathBuf::from("/w/top.md"), deep],
+            1,
+            &HashSet::new(),
+            &HashSet::new(),
+        );
         let mut node = &tree[0];
         let mut levels = 0;
         while let Some(dir) = node.children.iter().find(|c| c.is_dir) {
