@@ -104,11 +104,19 @@ pub fn launch(
     }
     let mut owner = instance_lock(dir);
     // A message the owner would refuse can never be handed off: waiting for it would not end.
-    if paths.is_empty() || message(&"x".repeat(64), paths).len() > MAX_MESSAGE {
+    // A name that is not UTF-8 (Unix) cannot travel in the JSON message unchanged.
+    if paths.is_empty()
+        || paths.iter().any(|p| p.to_str().is_none())
+        || message(&"x".repeat(64), paths).len() > MAX_MESSAGE
+    {
         return Launch::Window(owner);
     }
     loop {
         if hand_off(dir, paths, HAND_OFF_TIMEOUT) {
+            // The owner drops a path that vanished before it looked: say so here.
+            for p in paths.iter().filter(|p| !p.exists()) {
+                gone(p);
+            }
             return Launch::HandedOff;
         }
         if owner.is_some() {
@@ -130,8 +138,7 @@ pub fn launch(
 }
 
 fn message(token: &str, paths: &[PathBuf]) -> Vec<u8> {
-    // shortcut: a non-UTF-8 path (Unix only) is sent lossily and so not found by the owner,
-    // which answers `empty`; this launch then reports it gone. Upgrade if such names matter.
+    // `launch` hands off only UTF-8 paths, so nothing is lost here.
     let paths: Vec<String> = paths
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
@@ -221,14 +228,16 @@ fn parse_request(bytes: &[u8], token: &str) -> Request {
 }
 
 /// Reads one message: up to the sender's end of stream, `MAX_MESSAGE` bytes and `deadline`.
-fn read_message(reader: &mut impl Read, deadline: Instant) -> Option<Vec<u8>> {
+fn read_message(stream: &mut TcpStream, deadline: Instant) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
-        if Instant::now() > deadline {
-            return None;
-        }
-        match reader.read(&mut chunk) {
+        // Each read waits only for what is left, so a trickling sender cannot outlast it.
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())?;
+        stream.set_read_timeout(Some(left)).ok()?;
+        match stream.read(&mut chunk) {
             Ok(0) => return Some(buf),
             Ok(n) => {
                 if buf.len() + n > MAX_MESSAGE {
@@ -245,7 +254,6 @@ fn read_message(reader: &mut impl Read, deadline: Instant) -> Option<Vec<u8>> {
 type OpenPaths = dyn Fn(Vec<PathBuf>) + Send;
 
 fn serve_one(mut stream: TcpStream, token: &str, open: &OpenPaths) -> io::Result<()> {
-    stream.set_read_timeout(Some(SERVE_TIMEOUT))?;
     stream.set_write_timeout(Some(SERVE_TIMEOUT))?;
     let Some(bytes) = read_message(&mut stream, Instant::now() + SERVE_TIMEOUT) else {
         return Ok(());
@@ -269,13 +277,17 @@ fn serve_one(mut stream: TcpStream, token: &str, open: &OpenPaths) -> io::Result
 /// The owner's loopback listener (single_instance.py's `InstanceServer`).
 pub struct InstanceServer {
     port: u16,
-    record: PathBuf,
+    token: String,
+    dir: PathBuf,
     closed: Arc<AtomicBool>,
 }
 
 impl InstanceServer {
     /// Listens on a random loopback port, records it in `dir`, and calls `open` with the paths
     /// each accepted message brings, on the listener's thread.
+    ///
+    /// Fails when the record cannot be written: later launches would wait for this window
+    /// without finding it, so the caller must release the lock.
     pub fn start(dir: &Path, open: impl Fn(Vec<PathBuf>) + Send + 'static) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
@@ -284,10 +296,10 @@ impl InstanceServer {
         let token = hex::encode(bytes);
         let record = instance_file(dir);
         let payload = json!({ "port": port, "token": token, "pid": std::process::id() });
-        // Without the record later launches open their own windows, as before.
-        let _ = fs::write(&record, payload.to_string());
+        fs::write(&record, payload.to_string())?;
         let closed = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&closed);
+        let served = token.clone();
         thread::Builder::new()
             .name("mdview-instance".into())
             .spawn(move || {
@@ -298,7 +310,7 @@ impl InstanceServer {
                     match conn {
                         // One bad connection must not end the listener.
                         Ok(stream) => {
-                            let _ = serve_one(stream, &token, &open);
+                            let _ = serve_one(stream, &served, &open);
                         }
                         // A failing accept is retried, not spun on.
                         Err(_) => thread::sleep(Duration::from_millis(50)),
@@ -307,24 +319,22 @@ impl InstanceServer {
             })?;
         Ok(Self {
             port,
-            record,
+            token,
+            dir: dir.to_path_buf(),
             closed,
         })
     }
 
-    /// Stops listening and removes the record, unless a later window has replaced it.
+    /// Stops listening and removes the record, unless a later server has replaced it (by
+    /// token, not pid: a later one may run in this same process).
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         // Wakes the accept loop so it sees `closed`.
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
         let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
-        let ours = fs::read_to_string(&self.record)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .and_then(|record| record.get("pid")?.as_u64())
-            == Some(u64::from(std::process::id()));
+        let ours = read_record(&self.dir).is_some_and(|(_, token)| token == self.token);
         if ours {
-            let _ = fs::remove_file(&self.record);
+            let _ = fs::remove_file(instance_file(&self.dir));
         }
     }
 }
@@ -533,11 +543,97 @@ mod tests {
         let (first, _rx) = server(dir.path());
         first.close();
         assert!(!instance_file(dir.path()).exists());
-        // A later window replaced the record: closing the earlier one leaves it.
+        // A later server, here in this same process, replaced the record: closing the earlier
+        // one leaves it.
         let (second, _rx2) = server(dir.path());
-        let other = json!({ "port": 1, "token": "t", "pid": u64::from(std::process::id()) + 1 });
-        fs::write(instance_file(dir.path()), other.to_string()).unwrap();
+        let (third, _rx3) = server(dir.path());
         second.close();
-        assert!(instance_file(dir.path()).exists());
+        assert_eq!(read_record(dir.path()).unwrap().1, third.token);
+        third.close();
+        assert!(!instance_file(dir.path()).exists());
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_written_fails_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-folder");
+        assert!(InstanceServer::start(&missing, |_| {}).is_err());
+    }
+
+    #[test]
+    fn a_slow_sender_gets_no_more_than_the_deadline() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Connected but silent.
+        let _sender = TcpStream::connect(addr).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let start = Instant::now();
+        assert_eq!(
+            read_message(&mut stream, start + Duration::from_millis(200)),
+            None
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    /// An owner stand-in that answers `ok` to anything, as a real one does when at least one
+    /// path still exists.
+    fn ok_owner(dir: &Path) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let record = json!({ "port": port, "token": "t", "pid": 1 }).to_string();
+        fs::write(instance_file(dir), record).unwrap();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = read_message(&mut stream, Instant::now() + SERVE_TIMEOUT);
+                let _ = stream.write_all(b"ok");
+            }
+        });
+    }
+
+    #[test]
+    fn a_path_gone_by_the_hand_off_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = doc(dir.path(), "a.md");
+        let _owner = instance_lock(dir.path()).unwrap();
+        ok_owner(dir.path());
+        let mut paths = vec![kept, dir.path().join("deleted.md")];
+        let mut reported = Vec::new();
+        let launched = launch(dir.path(), &mut paths, false, &mut |p| {
+            reported.push(p.to_path_buf())
+        });
+        assert!(matches!(launched, Launch::HandedOff));
+        assert_eq!(reported, vec![dir.path().join("deleted.md")]);
+    }
+
+    #[test]
+    fn a_path_that_is_not_utf8_opens_its_own_window() {
+        #[cfg(unix)]
+        let odd = {
+            use std::os::unix::ffi::OsStrExt;
+            PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/a\xff.md"))
+        };
+        #[cfg(windows)]
+        let odd = {
+            use std::os::windows::ffi::OsStringExt;
+            let mut wide: Vec<u16> = r"C:\a".encode_utf16().collect();
+            wide.push(0xD800);
+            PathBuf::from(std::ffi::OsString::from_wide(&wide))
+        };
+        assert!(odd.to_str().is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let _owner = instance_lock(dir.path()).unwrap();
+        let (server, rx) = server(dir.path());
+        let mut paths = vec![doc(dir.path(), "a.md"), odd];
+        let launched = launch(dir.path(), &mut paths, false, &mut |_| {});
+        assert!(matches!(launched, Launch::Window(None)));
+        assert!(rx.try_recv().is_err());
+        server.close();
     }
 }
