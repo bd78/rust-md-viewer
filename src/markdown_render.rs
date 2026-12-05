@@ -47,7 +47,7 @@ fn options() -> Options {
         .union(Options::ENABLE_HEADING_ATTRIBUTES)
 }
 
-pub fn render_markdown(text: &str) -> (String, String) {
+pub fn render_markdown(text: &str) -> String {
     let options = options();
 
     // Admonitions and abbreviation definitions are rewritten in the source. Abbreviations
@@ -74,7 +74,6 @@ pub fn render_markdown(text: &str) -> (String, String) {
     let parser = Parser::new_ext(text, options);
 
     let mut events = Vec::new();
-    let mut toc_entries = Vec::new();
     let mut used_ids = reserved_ids;
     let mut id_counters = HashMap::new();
     let mut heading: Option<OpenHeading> = None;
@@ -98,10 +97,6 @@ pub fn render_markdown(text: &str) -> (String, String) {
                         Some(explicit) => explicit.to_string(),
                         None => unique_id(slugify(&name), &mut used_ids, &mut id_counters),
                     };
-                    let lvl = level as u32;
-                    if (2..=4).contains(&lvl) {
-                        toc_entries.push((lvl, id.clone(), name));
-                    }
                     // `permalink: ""` in markdown_render.py: an empty link the CSS draws.
                     let permalink = format!(
                         r##"<a class="headerlink" href="#{}" title="Permanent link"></a>"##,
@@ -226,10 +221,7 @@ pub fn render_markdown(text: &str) -> (String, String) {
     let mut body = String::new();
     cmark_html::push_html(&mut body, abbreviations.apply(events).into_iter());
 
-    let toc = build_toc(&toc_entries);
-    let body = post_process(&body);
-
-    (body, toc)
+    post_process(&body)
 }
 
 /// Wraps mermaid source in the element mermaid.js looks for (markdown_render.py).
@@ -576,37 +568,6 @@ fn unique_id(id: String, ids: &mut HashSet<String>, counters: &mut HashMap<Strin
     id
 }
 
-fn build_toc(entries: &[(u32, String, String)]) -> String {
-    if entries.is_empty() {
-        return String::new();
-    }
-    let mut out = String::from("<div class=\"toc\">\n<ul>\n");
-    let mut current_level = 2;
-
-    for (level, id, text) in entries {
-        let level = *level;
-        while current_level < level {
-            out.push_str("<ul>\n");
-            current_level += 1;
-        }
-        while current_level > level {
-            out.push_str("</ul>\n");
-            current_level -= 1;
-        }
-        out.push_str(&format!(
-            "<li><a href=\"#{}\">{}</a></li>\n",
-            html::escape(id),
-            html::escape(text)
-        ));
-    }
-    while current_level > 2 {
-        out.push_str("</ul>\n");
-        current_level -= 1;
-    }
-    out.push_str("</ul>\n</div>");
-    out
-}
-
 fn post_process(html: &str) -> String {
     let html = _task_lists(html);
     let html = SCRIPT_TAG
@@ -819,7 +780,7 @@ mod tests {
     #[test]
     fn test_heading_ids_no_collision() {
         // Python: <h2 id="second">First… then <h2 id="second_1">Second…
-        let (body, _toc) = render_markdown("## First {#second}\n\n## Second\n");
+        let body = render_markdown("## First {#second}\n\n## Second\n");
         assert_eq!(heading_ids(&body), ["second", "second_1"]);
     }
 
@@ -872,7 +833,7 @@ mod tests {
             ("ﬀ", "ff"),
         ];
         for (text, want) in cases {
-            let (body, _) = render_markdown(&format!("## {text}\n\n[^1]: n\n"));
+            let body = render_markdown(&format!("## {text}\n\n[^1]: n\n"));
             assert_eq!(heading_ids(&body), [want], "heading {text:?}");
         }
     }
@@ -880,18 +841,16 @@ mod tests {
     #[test]
     fn duplicate_heading_ids_count_on_like_python_markdown() {
         let md = "## A\n\n## A\n\n## A_1\n\n## A\n\n## x {#a_3}\n\n## A\n\n## !\n\n## ?\n\n# Top\n\n##### Deep\n";
-        let (body, toc) = render_markdown(md);
+        let body = render_markdown(md);
         let want = [
             "a", "a_1", "a_2", "a_4", "a_3", "a_5", "_1", "_2", "top", "deep",
         ];
         assert_eq!(heading_ids(&body), want);
-        // The TOC (levels 2-4) links the same ids.
-        assert!(toc.contains(r##"<a href="#a_4">A</a>"##) && !toc.contains("#top"));
     }
 
     #[test]
     fn many_equal_headings_get_distinct_ids() {
-        let (body, _) = render_markdown(&"## Same\n\n".repeat(2000));
+        let body = render_markdown(&"## Same\n\n".repeat(2000));
         let ids = heading_ids(&body);
         assert_eq!(ids.len(), 2000);
         assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 2000);
@@ -900,7 +859,7 @@ mod tests {
 
     #[test]
     fn fragment_link_targets_the_heading_and_its_permalink() {
-        let (body, _) = render_markdown("## My Title\n\n[go](#my-title)\n");
+        let body = render_markdown("## My Title\n\n[go](#my-title)\n");
         assert!(body.contains(
             r##"<h2 id="my-title">My Title<a class="headerlink" href="#my-title" title="Permanent link"></a></h2>"##
         ));
@@ -920,7 +879,7 @@ mod tests {
             "## x {#a'b\"c<d>}\n",
             "## <span title='\"'>t</span>\" x=\"\n",
         ] {
-            let (body, _) = render_markdown(md);
+            let body = render_markdown(md);
             let line = body.trim_end();
             assert!(
                 only_ours.as_ref().is_ok_and(|re| re.is_match(line)),
@@ -951,7 +910,7 @@ mod tests {
     #[test]
     fn test_explicit_id_outside_toc_levels() {
         let md = "# Title {#my-title}\n\n## Section\n";
-        let (body, _toc) = render_markdown(md);
+        let body = render_markdown(md);
         assert!(
             body.contains("id=\"my-title\""),
             "explicit ID on h1 (outside TOC levels 2-4) must be preserved"
@@ -961,7 +920,7 @@ mod tests {
     #[test]
     fn test_markdown_tables_and_footnotes() {
         let md = "| Header | Title |\n| --- | --- |\n| Cell 1 | Cell 2 |\n\nHere is a footnote[^1].\n\n[^1]: Footnote text.";
-        let (body, _) = render_markdown(md);
+        let body = render_markdown(md);
         assert!(body.contains("<table>") || body.contains("<thead>"));
         assert!(body.contains("Cell 1"));
         assert!(body.contains("Footnote text") || body.contains("footnote"));
@@ -977,7 +936,7 @@ mod tests {
     // Expected HTML in the tests below is py-md-view's render_markdown output
     // (Python-Markdown 3.11.3), unless a comment says otherwise.
     fn assert_renders(md: &str, want: &str) {
-        let (body, _) = render_markdown(md);
+        let body = render_markdown(md);
         assert_eq!(body.trim_end(), want, "markdown {md:?}");
     }
 
@@ -1105,7 +1064,7 @@ mod tests {
         let deep: String = (0..200)
             .map(|d| format!("{}!!! note\n", "    ".repeat(d)))
             .collect();
-        let (body, _) = render_markdown(&deep);
+        let body = render_markdown(&deep);
         assert_eq!(
             body.matches("<div class=\"admonition note\">").count(),
             MAX_ADMONITION_DEPTH
@@ -1150,7 +1109,7 @@ mod tests {
 
     #[test]
     fn test_render_markdown_basic() {
-        let (body, _) = render_markdown("# Hello\n\nworld");
+        let body = render_markdown("# Hello\n\nworld");
         assert!(body.contains("<h1") && body.contains("Hello"));
         assert!(body.contains("<p>world</p>") || body.contains("<p>\nworld\n</p>"));
     }
@@ -1158,11 +1117,11 @@ mod tests {
     #[test]
     fn test_code_highlighting_behavior() {
         // Unlabeled block stays plain with codehilite wrapper
-        let (body1, _) = render_markdown("```\nlet x = 1;\n```");
+        let body1 = render_markdown("```\nlet x = 1;\n```");
         assert!(body1.contains(r#"<div class="codehilite"><pre><span></span><code>let x = 1;"#));
 
         // Labeled block uses classed highlighting
-        let (body2, _) = render_markdown("```rust\nlet x = 1;\n```");
+        let body2 = render_markdown("```rust\nlet x = 1;\n```");
         assert!(body2.contains(r#"<div class="codehilite"><pre><span></span><code>"#));
         assert!(body2.contains("keyword")); // syntect produces keyword/ident classes
     }
@@ -1178,7 +1137,7 @@ Content
 <kbd>Ctrl</kbd>+<kbd>C</kbd>
 <img src="img.png" width="100">
 "#;
-        let (body, _) = render_markdown(md);
+        let body = render_markdown(md);
         assert!(body.contains(r#"<p align="center">Centered</p>"#));
         assert!(body.contains("<details>"));
         assert!(body.contains("<summary>Details</summary>"));

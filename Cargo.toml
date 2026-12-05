@@ -28,7 +28,6 @@ base64 = "0.22"
 wry = "0.49"
 tao = "0.31"
 rfd = "0.15"
-image = "0.25"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 
 [dev-dependencies]

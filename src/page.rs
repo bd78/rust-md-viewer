@@ -590,7 +590,7 @@ mod tests {
 
     #[test]
     fn highlighted_code_gets_colour_rules_in_every_style() {
-        let (body, _) = crate::markdown_render::render_markdown(
+        let body = crate::markdown_render::render_markdown(
             "```rust\n// note\nfn main() { let s = \"x\"; }\n```\n",
         );
         assert!(body.contains(r#"<span class="string quoted double rust">"#));

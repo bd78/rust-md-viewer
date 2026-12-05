@@ -8,7 +8,7 @@ fn test_golden_demo_markdown() {
         return;
     }
     let content = std::fs::read_to_string(demo_path).expect("read demo.md");
-    let (body, _toc) = render_markdown(&content);
+    let body = render_markdown(&content);
 
     // Verify key elements from demo.md render correctly
     assert!(body.contains("class=\"mermaid\"") || body.contains("mermaid"));
@@ -26,7 +26,7 @@ fn test_golden_samples_discovery() {
             if path.extension().and_then(|s| s.to_str()) == Some("md") {
                 count += 1;
                 let text = std::fs::read_to_string(&path).expect("read sample md");
-                let (body, _toc) = render_markdown(&text);
+                let body = render_markdown(&text);
                 assert!(
                     !body.is_empty(),
                     "rendered body should not be empty for {:?}",
@@ -41,7 +41,7 @@ fn test_golden_samples_discovery() {
 #[test]
 fn test_mermaid_fence_cases_ported_from_python() {
     let diagrams = |text: &str| {
-        let (body, _) = render_markdown(text);
+        let body = render_markdown(text);
         body.matches("class=\"mermaid\"").count()
     };
 
@@ -50,7 +50,7 @@ fn test_mermaid_fence_cases_ported_from_python() {
 
     // 2. Fence inside longer backtick block stays code
     let text2 = "````markdown\n```mermaid\ngraph TD; A-->B\n```\n````\n";
-    let (body2, _) = render_markdown(text2);
+    let body2 = render_markdown(text2);
     assert_eq!(diagrams(text2), 0);
     assert!(body2.contains("<code>"));
 
@@ -74,7 +74,7 @@ fn test_raw_html_passthrough_and_sanitizer() {
     ];
 
     for snippet in snippets {
-        let (body, _) = render_markdown(snippet);
+        let body = render_markdown(snippet);
         // Verify the raw HTML constructs pass through in the rendered body
         assert!(
             body.contains(snippet) || body.contains(&snippet.replace('\"', "&quot;")),
