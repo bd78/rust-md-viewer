@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{json, Map, Value};
 use tao::{
@@ -755,6 +755,27 @@ fn modal<T>(show: impl FnOnce() -> T) -> T {
     result
 }
 
+/// Locks the state for the event loop. None while a dialog on this thread holds it: the dialog
+/// pumps the event loop, and locking again on the same thread would deadlock.
+fn lock_unless_modal(state: &Mutex<State>) -> Option<MutexGuard<'_, State>> {
+    if IN_MODAL.with(Cell::get) {
+        return None;
+    }
+    state.lock().ok()
+}
+
+/// Handles a close or quit: saves the view state and says whether to exit. A close while a
+/// dialog is open is ignored, so the dialog's caller finishes with the state first.
+fn close_requested(state: &Mutex<State>) -> bool {
+    if IN_MODAL.with(Cell::get) {
+        return false;
+    }
+    if let Ok(mut s) = state.lock() {
+        s.persist();
+    }
+    true
+}
+
 /// Runs a call from the page and settles its promise, then does what the call asked.
 fn dispatch(state: &Mutex<State>, proxy: &EventLoopProxy<UiEvent>, body: &str) {
     let Some(msg) = parse_message(body) else {
@@ -995,10 +1016,9 @@ pub fn run_host(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 ..
             }
             | Event::UserEvent(UiEvent::Quit) => {
-                if let Ok(mut s) = state.lock() {
-                    s.persist();
+                if close_requested(&state) {
+                    *control_flow = ControlFlow::Exit;
                 }
-                *control_flow = ControlFlow::Exit;
             }
             // wry follows corner drags on its own but not maximize/restore: size it explicitly.
             Event::WindowEvent {
@@ -1025,7 +1045,7 @@ pub fn run_host(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 // key already rotated, so the old page's controls send a key nothing matches.
                 // Restore it: the old page is still visible, and Refresh keeps working.
                 if let Err(_e) = webview.load_url(&url) {
-                    if let Ok(mut s) = state.lock() {
+                    if let Some(mut s) = lock_unless_modal(&state) {
                         s.key = old_key;
                     }
                 }
@@ -1163,6 +1183,29 @@ mod tests {
             assert_eq!(call.join().unwrap(), Ok(json!(true)));
         });
         assert_eq!(st.lock().unwrap().find_query, "waited");
+    }
+
+    #[test]
+    fn closing_while_a_dialog_holds_the_state_is_ignored_not_deadlocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = dir.path().join("prefs.json");
+        let st = Arc::new(Mutex::new(State::new(Prefs::new(), Some(prefs.clone()))));
+        // On its own thread: a regression deadlocks there, and the timeout fails the test.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shared = Arc::clone(&st);
+        std::thread::spawn(move || {
+            // As `answer` does: the guard is held while the dialog pumps the event loop.
+            let _held = shared.lock().unwrap();
+            let closed = modal(|| close_requested(&shared));
+            let restored = modal(|| lock_unless_modal(&shared).is_some());
+            let _ = tx.send((closed, restored));
+        });
+        let outcome = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(outcome, Ok((false, false)));
+        assert!(!prefs.exists());
+        // Without a dialog the close saves the view state and exits.
+        assert!(close_requested(&st));
+        assert!(prefs.exists());
     }
 
     #[test]
