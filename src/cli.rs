@@ -28,6 +28,7 @@ where
 {
     let mut paths = Vec::new();
     let mut style = None;
+    let mut style_count = 0;
     let mut font = None;
     let mut zoom = None;
     let mut no_watch = false;
@@ -56,15 +57,28 @@ where
             "--force" => force = true,
             "--new-window" => new_window = true,
             "--debug" => debug = true,
-            "--light" => style = Some("light".to_string()),
-            "--dark" => style = Some("dark".to_string()),
-            "--github" => style = Some("github".to_string()),
-            "--github-ext" => style = Some("github-ext".to_string()),
+            "--light" => {
+                style = Some("light".to_string());
+                style_count += 1;
+            }
+            "--dark" => {
+                style = Some("dark".to_string());
+                style_count += 1;
+            }
+            "--github" => {
+                style = Some("github".to_string());
+                style_count += 1;
+            }
+            "--github-ext" => {
+                style = Some("github-ext".to_string());
+                style_count += 1;
+            }
             "--style" => {
                 if let Some(val) = args.next() {
                     let val_str = val.into();
                     if STYLES.contains(&val_str.as_str()) {
                         style = Some(val_str);
+                        style_count += 1;
                     } else {
                         return Err(format!(
                             "unknown style: {val_str} (allowed: {})",
@@ -77,7 +91,15 @@ where
             }
             "--font" => {
                 if let Some(val) = args.next() {
-                    font = Some(val.into());
+                    let val_str = val.into();
+                    if crate::config::FONTS.contains(&val_str.as_str()) {
+                        font = Some(val_str);
+                    } else {
+                        return Err(format!(
+                            "unknown font: {val_str} (allowed: {})",
+                            crate::config::FONTS.join(", ")
+                        ));
+                    }
                 } else {
                     return Err("--font requires an argument".to_string());
                 }
@@ -100,6 +122,10 @@ where
                 paths.push(PathBuf::from(other));
             }
         }
+    }
+
+    if style_count > 1 {
+        return Err("mutually exclusive style options specified".to_string());
     }
 
     Ok(Args {
@@ -154,5 +180,21 @@ mod tests {
     #[test]
     fn rejects_invalid_zoom() {
         assert!(parse_args(["--zoom", "abc"]).is_err());
+    }
+
+    #[test]
+    fn rejects_mutually_exclusive_styles() {
+        assert!(parse_args(["--dark", "--light"]).is_err());
+        assert!(parse_args(["--style", "dark", "--github"]).is_err());
+        assert_eq!(
+            parse_args(["--dark"]).unwrap().style.as_deref(),
+            Some("dark")
+        );
+    }
+
+    #[test]
+    fn validates_font() {
+        assert!(parse_args(["--font", "mono"]).is_ok());
+        assert!(parse_args(["--font", "invalid-font"]).is_err());
     }
 }
