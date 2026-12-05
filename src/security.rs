@@ -95,6 +95,10 @@ pub fn path_from_request(request_path: &str) -> Option<PathBuf> {
     let text = String::from_utf8_lossy(&bytes);
     Some(PathBuf::from(if cfg!(windows) {
         text.replace('/', "\\")
+    } else if text.starts_with('/') {
+        // `file_url` keeps an absolute path's own "/": adding another would give "//tmp/…",
+        // which `is_under` (a string compare) never matches against the root.
+        text.into_owned()
     } else {
         format!("/{text}")
     }))
@@ -303,7 +307,11 @@ mod tests {
             "{url}"
         );
         let request = &url[ORIGIN.len()..];
-        assert_eq!(path_from_request(request), Some(path));
+        // Compared as text: `PathBuf` equality would hide a doubled leading "/".
+        assert_eq!(
+            path_from_request(request).map(PathBuf::into_os_string),
+            Some(path.into_os_string())
+        );
         assert_eq!(path_from_request("/page/1"), None);
         assert_eq!(path_from_request("/file/a%00b"), None);
     }
