@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError, Sender, SyncSender, TrySendError};
@@ -48,15 +48,12 @@ use crate::watcher::{poll, FileState, POLL, SETTLE};
 pub enum UiEvent {
     /// Settle a call's promise in the page.
     Eval(String),
-    /// Show a freshly built page. `old_key` and `old_shown` are the previous page's bridge key
-    /// and tab id: if the load fails, they are restored (`State::load_failed`) so the visible
-    /// page's controls keep working on what it shows. `page_no` is the new page's number.
+    /// Show a freshly built page, number `page_no`. Its result goes back to the state
+    /// (`State::load_succeeded`, `State::load_failed`).
     Load {
         url: String,
         title: String,
         background: (u8, u8, u8, u8),
-        old_key: String,
-        old_shown: Option<u64>,
         page_no: u64,
     },
     ToggleFullscreen,
@@ -103,8 +100,6 @@ struct State {
     page: String,
     page_no: u64,
     key: String,
-    /// The tab (`History::id`) of the last page built (`None` for the Start page).
-    shown: Option<u64>,
     /// The last tab id handed out.
     last_tab_id: u64,
     /// Asks the person a yes/no question; a fixed answer in tests.
@@ -118,10 +113,68 @@ struct State {
     shown_state: HashMap<PathBuf, FileState>,
     /// Documents changed on disk since they were shown, in a background tab (app.py's `_stale`).
     stale: HashSet<PathBuf>,
-    /// For each file painted since the last page that loaded, its `shown_state` and stale mark
-    /// from before: put back if the newest page fails to load.
-    unconfirmed: HashMap<PathBuf, (Option<FileState>, bool)>,
+    /// The page on screen, as far as load results tell: what a failed load returns to.
+    checkpoint: Checkpoint,
+    /// Pages built whose load result has not come yet, oldest first.
+    pending: VecDeque<Pending>,
+    /// Watch changes made since the last page was built; the next page carries them.
+    unpainted: Vec<WatchMod>,
 }
+
+/// A change to the watcher's records (`shown_state`, `stale`).
+#[derive(Debug, Clone)]
+enum WatchMod {
+    /// A page shows the file, in this state when it could be read.
+    Shown(PathBuf, Option<FileState>),
+    /// The file changed in a background tab: recorded and marked stale.
+    Changed(PathBuf, FileState),
+    /// Its last tab closed.
+    Closed(PathBuf),
+}
+
+impl WatchMod {
+    fn apply(&self, states: &mut HashMap<PathBuf, FileState>, stale: &mut HashSet<PathBuf>) {
+        match self {
+            WatchMod::Shown(path, now) => {
+                if let Some(now) = now {
+                    states.insert(path.clone(), *now);
+                }
+                stale.remove(path);
+            }
+            WatchMod::Changed(path, now) => {
+                states.insert(path.clone(), *now);
+                stale.insert(path.clone());
+            }
+            WatchMod::Closed(path) => {
+                states.remove(path);
+                stale.remove(path);
+            }
+        }
+    }
+}
+
+/// The page on screen: its bridge key, its tab (`History::id`, `None` for the Start page)
+/// and the watcher's records as that page shows them.
+#[derive(Debug, Default)]
+struct Checkpoint {
+    key: String,
+    shown: Option<u64>,
+    states: HashMap<PathBuf, FileState>,
+    stale: HashSet<PathBuf>,
+}
+
+/// A page built and not yet known to have loaded: its key and tab, and the watch changes it
+/// shows.
+#[derive(Debug)]
+struct Pending {
+    page_no: u64,
+    key: String,
+    shown: Option<u64>,
+    mods: Vec<WatchMod>,
+}
+
+/// Load results that never come (dropped while a dialog holds the state) must not pile up.
+const MAX_PENDING: usize = 64;
 
 /// Rendered documents kept, as documents.py's `_DOC_CACHE_LIMIT`.
 const DOC_CACHE_LIMIT: usize = 32;
@@ -206,14 +259,15 @@ impl State {
             page: String::new(),
             page_no: 0,
             key: String::new(),
-            shown: None,
             last_tab_id: 0,
             ask: |_| false,
             pick: |_| Vec::new(),
             docs_cache: Lru::new(DOC_CACHE_LIMIT),
             shown_state: HashMap::new(),
             stale: HashSet::new(),
-            unconfirmed: HashMap::new(),
+            checkpoint: Checkpoint::default(),
+            pending: VecDeque::new(),
+            unpainted: Vec::new(),
         }
     }
 
@@ -417,65 +471,84 @@ impl State {
     fn paint(&mut self) -> UiEvent {
         // What the watcher compares against: the file as shown now (app.py's `_paint`).
         if let Some(path) = self.current().cloned() {
-            let before = self.shown_state.get(&path).copied();
-            let was_stale = self.stale.remove(&path);
-            // The oldest record since the last page that loaded: that page is on screen.
-            self.unconfirmed
-                .entry(path.clone())
-                .or_insert((before, was_stale));
             let now = FileState::inspect(&path);
-            if now.modified.is_some() {
-                self.shown_state.insert(path, now);
-            }
+            self.record(WatchMod::Shown(path, now.modified.is_some().then_some(now)));
         }
         self.page = self.page_for();
         self.page_no += 1;
-        let old_key = self.key.clone();
-        let shown = self.history.get(self.active).map(|h| h.id);
-        let old_shown = std::mem::replace(&mut self.shown, shown);
         // No randomness leaves the key empty, which no call matches: the page has no bridge.
         self.key = token(32).unwrap_or_default();
+        if self.pending.len() >= MAX_PENDING {
+            // Its result was lost: what it changed is reported again if it matters.
+            self.pending.pop_front();
+        }
+        self.pending.push_back(Pending {
+            page_no: self.page_no,
+            key: self.key.clone(),
+            shown: self.history.get(self.active).map(|h| h.id),
+            mods: std::mem::take(&mut self.unpainted),
+        });
         UiEvent::Load {
             url: page_url(self.page_no, &self.key),
             title: self.title(),
             background: hex_rgba(style_bg(&self.style)),
-            old_key,
-            old_shown,
             page_no: self.page_no,
         }
     }
 
-    /// Page `page_no` loaded: what the watcher recorded for it is what is on screen.
-    fn load_succeeded(&mut self, page_no: u64) {
-        // An older page's load is followed by a newer one still to come.
-        if page_no == self.page_no {
-            self.unconfirmed.clear();
-        }
+    /// Changes the watcher's records now; the next page built carries the change.
+    fn record(&mut self, change: WatchMod) {
+        change.apply(&mut self.shown_state, &mut self.stale);
+        self.unpainted.push(change);
     }
 
-    /// The page `paint` built did not load, so the previous one is still on screen: its key
-    /// and its tab come back, so its calls (scroll reports, tab steps) act on what it shows.
-    /// A tab closed meanwhile cannot come back; the active one stays. When the newest page
-    /// fails, the watcher's records go back to those of the last page that loaded, so a
-    /// change no page showed is reported again.
-    fn load_failed(&mut self, old_key: String, old_shown: Option<u64>, page_no: u64) {
-        if page_no == self.page_no {
-            for (path, (before, was_stale)) in self.unconfirmed.drain() {
-                match before {
-                    Some(state) => self.shown_state.insert(path.clone(), state),
-                    None => self.shown_state.remove(&path),
-                };
-                if was_stale {
-                    self.stale.insert(path);
-                }
-            }
+    /// Page `page_no` loaded: it is on screen now, and any older page still pending never
+    /// will be.
+    fn load_succeeded(&mut self, page_no: u64) {
+        let Some(at) = self.pending.iter().position(|p| p.page_no == page_no) else {
+            return;
+        };
+        // Older pages still pending lost their result: what they changed is not counted as
+        // shown, so a failure later reports it again rather than hiding it.
+        let mut older = self.pending.drain(..=at);
+        let Some(page) = older.next_back() else {
+            return;
+        };
+        let checkpoint = &mut self.checkpoint;
+        for change in &page.mods {
+            change.apply(&mut checkpoint.states, &mut checkpoint.stale);
         }
-        self.key = old_key;
+        checkpoint.key = page.key;
+        checkpoint.shown = page.shown;
+    }
+
+    /// Page `page_no` did not load. Everything goes back to what the page on screen holds
+    /// plus what the pages still to load change: the newest of those, else the checkpoint,
+    /// gives the bridge key and the tab, so the visible page's calls keep working on what it
+    /// shows, and a change no page showed is reported again. A tab closed meanwhile cannot
+    /// come back; the active one stays.
+    fn load_failed(&mut self, page_no: u64) {
+        let Some(at) = self.pending.iter().position(|p| p.page_no == page_no) else {
+            return;
+        };
+        self.pending.remove(at);
+        let mut states = self.checkpoint.states.clone();
+        let mut stale = self.checkpoint.stale.clone();
+        let changes = self.pending.iter().flat_map(|p| &p.mods);
+        for change in changes.chain(&self.unpainted) {
+            change.apply(&mut states, &mut stale);
+        }
+        self.shown_state = states;
+        self.stale = stale;
+        let (key, shown) = match self.pending.back() {
+            Some(p) => (p.key.clone(), p.shown),
+            None => (self.checkpoint.key.clone(), self.checkpoint.shown),
+        };
+        self.key = key;
         // By tab id, not path: two tabs can show the same document.
-        if let Some(i) = old_shown.and_then(|id| self.history.iter().position(|h| h.id == id)) {
+        if let Some(i) = shown.and_then(|id| self.history.iter().position(|h| h.id == id)) {
             self.active = i;
         }
-        self.shown = old_shown;
     }
 
     /// Saves the view state (app.py's `_persist`).
@@ -598,8 +671,7 @@ impl State {
             self.history.remove(i);
         }
         if !self.docs.contains(&gone) {
-            self.shown_state.remove(&gone);
-            self.stale.remove(&gone);
+            self.record(WatchMod::Closed(gone));
         }
         if self.active > i || self.active >= self.docs.len() {
             self.active = self.active.saturating_sub(1);
@@ -668,8 +740,7 @@ impl State {
                 "window.pywebview.api.dispatch({key}, \"refresh\", []).catch(function () {{}});"
             )));
         }
-        self.shown_state.insert(path.to_path_buf(), now);
-        self.stale.insert(path.to_path_buf());
+        self.record(WatchMod::Changed(path.to_path_buf(), now));
         Some(self.paint())
     }
 
@@ -1349,21 +1420,19 @@ pub fn run_host(args: Args, mut owner: Option<Owner>) -> Result<(), Box<dyn std:
                 url,
                 title,
                 background,
-                old_key,
-                old_shown,
                 page_no,
             }) => {
                 window.set_title(&title);
                 let _ = webview.set_background_color(background);
-                // load_url can fail (WebView2 rejects the URL, the webview is closed). The key
-                // and the active tab already moved, so the old page's controls would send a key
-                // nothing matches, or act on another tab. Restore both: the old page is still
-                // visible, and Refresh keeps working.
+                // load_url can fail (WebView2 rejects the URL, the webview is closed). The key,
+                // the active tab and the watcher's records already moved; the state returns to
+                // the page still on screen, so its controls and Refresh keep working. Results
+                // are dropped while a dialog holds the state; the next one settles it.
                 let loaded = webview.load_url(&url);
                 if let Some(mut s) = lock_unless_modal(&state) {
                     match loaded {
                         Ok(()) => s.load_succeeded(page_no),
-                        Err(_) => s.load_failed(old_key, old_shown, page_no),
+                        Err(_) => s.load_failed(page_no),
                     }
                 }
             }
@@ -1679,6 +1748,32 @@ mod tests {
         assert_eq!(page_scroll(&s), json!(0.0));
     }
 
+    /// The number of the page a call built.
+    fn built(event: Option<UiEvent>) -> u64 {
+        match event {
+            Some(UiEvent::Load { page_no, .. }) => page_no,
+            other => panic!("no page built: {other:?}"),
+        }
+    }
+
+    /// The newest page loaded.
+    fn loaded(s: &mut State) {
+        s.load_succeeded(s.page_no);
+    }
+
+    /// A call from the page holding `key`, as the bridge makes it.
+    fn call_as(s: State, key: &str, method: &str) -> (State, Result<Value, String>) {
+        let shared = Mutex::new(s);
+        let msg = IpcMessage {
+            id: 1,
+            key: key.to_string(),
+            method: method.to_string(),
+            args: Vec::new(),
+        };
+        let (result, _) = answer(&shared, &msg);
+        (shared.into_inner().unwrap(), result)
+    }
+
     #[test]
     fn a_failed_load_gives_the_calls_back_to_the_tab_on_screen() {
         let (_dir, p) = files(&["a.md", "b.md"]);
@@ -1686,19 +1781,12 @@ mod tests {
         s.open_tab(&p[0]);
         s.open_tab(&p[1]);
         call(&mut s, "select_tab", json!([0])).unwrap();
+        loaded(&mut s);
         let shown_key = s.key.clone();
         call(&mut s, "save_scroll", json!([0.3])).unwrap();
         // Switching to B fails to load: A stays on screen, with its key and its tab.
-        let Some(UiEvent::Load {
-            old_key,
-            old_shown,
-            page_no,
-            ..
-        }) = call(&mut s, "select_tab", json!([1])).unwrap().1
-        else {
-            panic!("select_tab paints")
-        };
-        s.load_failed(old_key, old_shown, page_no);
+        let page = built(call(&mut s, "select_tab", json!([1])).unwrap().1);
+        s.load_failed(page);
         assert_eq!(
             (s.key.as_str(), s.current()),
             (shown_key.as_str(), Some(&p[0]))
@@ -1707,6 +1795,7 @@ mod tests {
         assert_eq!((s.history[0].scroll, s.history[1].scroll), (0.9, 0.0));
         // The same switch, loaded: B's reports go to B.
         call(&mut s, "select_tab", json!([1])).unwrap();
+        loaded(&mut s);
         call(&mut s, "save_scroll", json!([0.5])).unwrap();
         assert_eq!((s.history[0].scroll, s.history[1].scroll), (0.9, 0.5));
     }
@@ -1720,18 +1809,11 @@ mod tests {
         }
         call(&mut s, "select_tab", json!([1])).unwrap();
         s.show(&p[0]);
+        loaded(&mut s);
         assert_eq!((s.docs[..2].to_vec(), s.active), (vec![p[0].clone(); 2], 1));
         // Closing the inactive C fails to load: the second A is still on screen.
-        let Some(UiEvent::Load {
-            old_key,
-            old_shown,
-            page_no,
-            ..
-        }) = call(&mut s, "close_tab", json!([2])).unwrap().1
-        else {
-            panic!("close_tab paints")
-        };
-        s.load_failed(old_key, old_shown, page_no);
+        let page = built(call(&mut s, "close_tab", json!([2])).unwrap().1);
+        s.load_failed(page);
         assert_eq!(s.active, 1);
         call(&mut s, "save_scroll", json!([0.8])).unwrap();
         assert_eq!((s.history[0].scroll, s.history[1].scroll), (0.0, 0.8));
@@ -1749,26 +1831,13 @@ mod tests {
         write_at(&p[0], "# a2", later);
         let (path, now) = poll(&s.watched(), FileState::inspect, || {})[0].clone();
         s.file_changed(&path, now);
-        s.load_succeeded(s.page_no);
+        loaded(&mut s);
         assert!(s.stale.contains(&p[0]));
         write_at(&p[1], "# b2", later);
         // Refreshing B, then switching to A, both fail to load: the old page is still there.
-        for name in ["refresh", "select_tab"] {
-            let args = if name == "refresh" {
-                json!([])
-            } else {
-                json!([0])
-            };
-            let Some(UiEvent::Load {
-                old_key,
-                old_shown,
-                page_no,
-                ..
-            }) = call(&mut s, name, args).unwrap().1
-            else {
-                panic!("{name} paints")
-            };
-            s.load_failed(old_key, old_shown, page_no);
+        for (name, args) in [("refresh", json!([])), ("select_tab", json!([0]))] {
+            let page = built(call(&mut s, name, args).unwrap().1);
+            s.load_failed(page);
         }
         // B's change is seen again, so the refresh is retried; A keeps its dot.
         let changed: Vec<PathBuf> = poll(&s.watched(), FileState::inspect, || {})
@@ -1780,37 +1849,73 @@ mod tests {
     }
 
     #[test]
-    fn two_queued_pages_that_both_fail_leave_the_shown_record() {
+    fn two_queued_pages_that_both_fail_leave_the_page_on_screen_working() {
         let (_dir, p) = files(&["b.md"]);
         let t0 = std::fs::metadata(&p[0]).unwrap().modified().unwrap();
         let mut s = state();
         s.open_tab(&p[0]);
-        s.load_succeeded(s.page_no);
-        // The file changes, then two refreshes are painted before either page loads: the
-        // second one finds the first one's record.
+        loaded(&mut s);
+        let shown_key = s.key.clone();
+        // The file changes, then two refreshes are built before either page loads: the
+        // second one finds the first one's record and key.
         write_at(&p[0], "# b1", t0 + std::time::Duration::from_secs(5));
-        let loads = [
-            call(&mut s, "refresh", json!([])).unwrap().1,
-            call(&mut s, "refresh", json!([])).unwrap().1,
-        ];
-        for load in loads {
-            let Some(UiEvent::Load {
-                old_key,
-                old_shown,
-                page_no,
-                ..
-            }) = load
-            else {
-                panic!("refresh paints")
-            };
-            s.load_failed(old_key, old_shown, page_no);
-        }
-        // The first page is still on screen: the change is reported, so it is retried.
+        let first = built(call(&mut s, "refresh", json!([])).unwrap().1);
+        let second = built(call(&mut s, "refresh", json!([])).unwrap().1);
+        s.load_failed(first);
+        s.load_failed(second);
+        // The first page is still on screen: the change is reported, so it is retried, and
+        // that page's own calls still work.
         assert_eq!(poll(&s.watched(), FileState::inspect, || {}).len(), 1);
+        let (mut s, result) = call_as(s, &shown_key, "refresh");
+        assert!(result.is_ok(), "{result:?}");
         // A page that loads makes its record the shown one.
-        call(&mut s, "refresh", json!([])).unwrap();
-        s.load_succeeded(s.page_no);
+        loaded(&mut s);
         assert!(poll(&s.watched(), FileState::inspect, || {}).is_empty());
+    }
+
+    #[test]
+    fn a_change_shown_only_by_a_failed_page_survives_a_newer_page_loading() {
+        let (_dir, p) = files(&["a.md", "b.md"]);
+        let t0 = std::fs::metadata(&p[0]).unwrap().modified().unwrap();
+        let mut s = state();
+        s.open_tab(&p[0]);
+        loaded(&mut s);
+        // A changes and its refresh is built; then a hand-off opening B is built too.
+        write_at(&p[0], "# a1", t0 + std::time::Duration::from_secs(5));
+        let refresh = built(call(&mut s, "refresh", json!([])).unwrap().1);
+        let open = built(Some(s.open_tabs(&[p[1].clone()])));
+        // The refresh fails, the hand-off loads: B is on screen, A's change was never shown.
+        s.load_failed(refresh);
+        s.load_succeeded(open);
+        assert_eq!(s.current(), Some(&p[1]));
+        let (path, now) = poll(&s.watched(), FileState::inspect, || {})[0].clone();
+        assert_eq!(path, p[0]);
+        // Reported for the background tab: it gets its dot.
+        built(s.file_changed(&path, now));
+        assert!(s.stale.contains(&p[0]));
+    }
+
+    #[test]
+    fn a_load_that_succeeds_after_a_failure_takes_over() {
+        let (_dir, p) = files(&["a.md", "b.md"]);
+        let mut s = state();
+        s.open_tab(&p[0]);
+        s.open_tab(&p[1]);
+        loaded(&mut s);
+        // Switching to A fails, then switching to A again loads.
+        let failed = built(call(&mut s, "select_tab", json!([0])).unwrap().1);
+        s.load_failed(failed);
+        assert_eq!(s.current(), Some(&p[1]));
+        let page = built(call(&mut s, "select_tab", json!([0])).unwrap().1);
+        s.load_succeeded(page);
+        let key = s.key.clone();
+        // A later failure returns to that page, not to an earlier one.
+        let failed = built(call(&mut s, "select_tab", json!([1])).unwrap().1);
+        s.load_failed(failed);
+        assert_eq!((s.key.as_str(), s.current()), (key.as_str(), Some(&p[0])));
+        // A late result for a page already replaced changes nothing.
+        s.load_failed(page);
+        assert_eq!((s.key.as_str(), s.current()), (key.as_str(), Some(&p[0])));
     }
 
     #[test]
