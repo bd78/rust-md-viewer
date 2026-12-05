@@ -153,10 +153,14 @@ impl Refusal {
 /// that share is already signed in to. Anywhere else it is refused from the text alone,
 /// before anything touches the file system, so no sign-in is sent. Under a local root, links
 /// are followed by `resolve`, one hop at a time, so a link to a share is refused before
-/// anything touches the share. The file type is checked again on the handle, so a file
-/// swapped in after the path checks is not what gets read.
+/// anything touches the share. Under a share root, though, the OS follows links while
+/// canonicalising, so a link there to another computer is contacted before the containment
+/// check refuses it. The file type is checked again on the handle, so a file swapped in
+/// after the path checks is not what gets read.
 // shortcut: a folder swapped for a link between `resolve` and the open is still followed;
 // closing that needs a root-confined open (openat with O_NOFOLLOW per component), not in std.
+// shortcut: links on an opened share are followed by the OS, other hosts included; upgrade to
+// reading them hop by hop, as `resolve` does locally, if shares with such links matter.
 pub fn served_file(requested: &Path, root: &Path) -> Result<(PathBuf, File), Refusal> {
     let on_share = is_network_path(root);
     if is_network_path(requested) != on_share {
@@ -462,9 +466,11 @@ mod tests {
             served_file(&share.join("img"), &share),
             Err(Refusal::Forbidden)
         );
-        // The other checks still hold on a share.
-        let escape = share.join("..").join("secret.txt");
-        assert_eq!(served_file(&escape, &share), Err(Refusal::Forbidden));
+        // The other checks still hold on a share. Written out: `join("..")` on a verbatim path
+        // drops the `..`. It leads back inside, so only the `..` check refuses it.
+        let dotdot = PathBuf::from(format!(r"{}\img\..\img\x.png", share.display()));
+        assert!(dotdot.components().any(|c| c == Component::ParentDir));
+        assert_eq!(served_file(&dotdot, &share), Err(Refusal::Forbidden));
         let outside = share.parent().unwrap().join("secret.txt");
         assert_eq!(served_file(&outside, &share), Err(Refusal::Forbidden));
         // A share path is never served from a local root, nor a local path from a share root.
