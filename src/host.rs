@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -23,10 +24,11 @@ use wry::{RequestAsyncResponder, WebViewBuilder};
 use crate::bridge::{key_matches, parse_message, pywebview_shim_script, reply_script, IpcMessage};
 use crate::cli::Args;
 use crate::config::{
-    is_viewable_ext, load_prefs, prefs_path, resolve_csv_aligned, resolve_font, resolve_style,
-    save_prefs, style_bg, Prefs, APP_NAME, DEFAULT_STYLE, FONTS, STYLES, ZOOM_STEPS,
+    data_dir, is_viewable_ext, load_prefs, prefs_path, resolve_csv_aligned, resolve_font,
+    resolve_style, save_prefs, style_bg, Prefs, APP_NAME, DEFAULT_STYLE, FONTS, STYLES, ZOOM_STEPS,
 };
 use crate::documents::suffix;
+use crate::instance::{InstanceServer, Owner};
 use crate::links::is_network_path;
 use crate::page::{render_document, render_error, render_welcome, token, Sidebar, TabInfo, View};
 use crate::security::{
@@ -55,6 +57,8 @@ pub enum UiEvent {
         old_shown: Option<u64>,
     },
     ToggleFullscreen,
+    /// Bring the window forward for files handed off by another launch.
+    Raise,
     Quit,
 }
 
@@ -222,6 +226,14 @@ impl State {
     /// Opens `path` in a new tab after the active one, or focuses the tab that has it.
     fn open_tab(&mut self, path: &Path) -> UiEvent {
         self.insert_tab(path);
+        self.paint()
+    }
+
+    /// Opens files handed off by another launch, each in a tab, with one paint.
+    fn open_tabs(&mut self, paths: &[PathBuf]) -> UiEvent {
+        for path in paths {
+            self.insert_tab(path);
+        }
         self.paint()
     }
 
@@ -1006,7 +1018,9 @@ fn pick_files(start: Option<&Path>) -> Vec<PathBuf> {
     modal(|| dialog.pick_files()).unwrap_or_default()
 }
 
-pub fn run_host(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+/// Runs the window. `owner` is this launch's hold on the single-instance lock: it lives as
+/// long as the window, since the event loop never returns.
+pub fn run_host(args: Args, mut owner: Option<Owner>) -> Result<(), Box<dyn std::error::Error>> {
     let event_loop: EventLoop<UiEvent> = EventLoopBuilder::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
@@ -1100,9 +1114,50 @@ pub fn run_host(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         .with_url(&url)
         .build(&window)?;
 
+    // Later launches hand their files to this window (cli.py), unless it is a --new-window.
+    let server = if args.new_window {
+        None
+    } else {
+        let open_state = Arc::clone(&state);
+        let open_proxy = proxy.clone();
+        let started = InstanceServer::start(&data_dir(), move |paths| {
+            // Off the UI thread; waits while a dialog holds the state, then paints once.
+            let Ok(load) = open_state.lock().map(|mut s| s.open_tabs(&paths)) else {
+                return;
+            };
+            let _ = open_proxy.send_event(load);
+            let _ = open_proxy.send_event(UiEvent::Raise);
+        });
+        match started {
+            Ok(server) => Some(server),
+            Err(e) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "{APP_NAME}: single-instance listener unavailable ({e})"
+                );
+                // Nobody can reach this window: do not keep later launches waiting for it.
+                drop(owner.take());
+                None
+            }
+        }
+    };
+
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
+            Event::LoopDestroyed => {
+                if let Some(server) = &server {
+                    server.close();
+                }
+            }
+            // Bring the window forward without touching its size, position or maximised state
+            // (app.py's `_raise`); only files from another launch do this.
+            Event::UserEvent(UiEvent::Raise) => {
+                if window.is_minimized() {
+                    window.set_minimized(false);
+                }
+                window.set_focus();
+            }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..

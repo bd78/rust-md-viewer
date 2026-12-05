@@ -2,7 +2,7 @@
 name = "rust-md-viewer"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "Read-only desktop viewer for Markdown, Mermaid, CSV, SVG and images (Rust port of md-view)"
 
 [lib]

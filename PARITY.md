@@ -12,5 +12,5 @@
 - Link classification & network/UNC path confirmation prompts (T4.4): done (PR #41)
 - Local content CSP and custom protocol security: done (PR #36)
 - Windows file association registration (--register / --unregister): not started (the options answer "not implemented yet")
-- Single instance lock and inter-process hand-off: done (PR #1)
+- Single instance lock and inter-process hand-off (`instance.lock`, loopback port + token in `instance.json`, tabs + raise, `--new-window`): done (PR pending)
 - Wry / tao WebView2 desktop host with console window suppression on Windows: done (PR #35, #36, #37)

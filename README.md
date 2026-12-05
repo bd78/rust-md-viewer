@@ -15,7 +15,15 @@ cargo run -- <file_or_folder>
 ```
 
 `--register`, `--unregister` and `--fetch-assets` are not implemented yet: they print a message and exit with an
-error. `--no-watch`, `--no-mermaid` and `--new-window` are accepted with a warning and have no effect yet.
+error. `--no-watch` and `--no-mermaid` are accepted with a warning and have no effect yet.
+
+### Tabs and single instance
+
+Opening a document while md-view is already running adds a **tab** to the existing window and brings it forward,
+instead of starting a second window. Launches that start together (several files opened at once) end up in one
+window: a lock file, `instance.lock`, lets only one of them become the window. The running window is found through a
+loopback port recorded in `instance.json` in the per-user data folder (`%LOCALAPPDATA%\md-view` on Windows), guarded
+by a per-session token so nothing else on the machine can drive it. Pass `--new-window` to get a separate window.
 
 ## Running Tests & Checks
 

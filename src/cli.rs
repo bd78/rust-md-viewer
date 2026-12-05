@@ -151,10 +151,9 @@ where
 /// Options that parse but have no effect yet, each with whether it stops the program.
 ///
 /// `--register`, `--unregister` and `--fetch-assets` are whole commands that would otherwise
-/// open a window instead, so they stop. `--no-watch`, `--no-mermaid` and `--new-window` ask for
-/// what is harmless to ignore or already happens (nothing is watched, diagrams still render,
-/// every launch is its own window), so they only warn. `--force` only means something with
-/// `--fetch-assets`, as in Python.
+/// open a window instead, so they stop. `--no-watch` and `--no-mermaid` ask for what is
+/// harmless to ignore (nothing is watched, diagrams still render), so they only warn. `--force`
+/// only means something with `--fetch-assets`, as in Python.
 pub fn not_implemented(args: &Args) -> Vec<(&'static str, bool)> {
     [
         (args.register, "--register", true),
@@ -162,7 +161,6 @@ pub fn not_implemented(args: &Args) -> Vec<(&'static str, bool)> {
         (args.fetch_assets, "--fetch-assets", true),
         (args.no_watch, "--no-watch", false),
         (args.no_mermaid, "--no-mermaid", false),
-        (args.new_window, "--new-window", false),
     ]
     .into_iter()
     .filter(|(set, _, _)| *set)
@@ -253,7 +251,6 @@ mod tests {
             ("--fetch-assets", true),
             ("--no-watch", false),
             ("--no-mermaid", false),
-            ("--new-window", false),
         ] {
             let args = parse_args([flag]).unwrap();
             assert_eq!(not_implemented(&args), vec![(flag, stops)], "{flag}");
@@ -263,5 +260,7 @@ mod tests {
             not_implemented(&both),
             vec![("--register", true), ("--no-watch", false)]
         );
+        // Implemented now: no warning.
+        assert!(not_implemented(&parse_args(["--new-window"]).unwrap()).is_empty());
     }
 }
