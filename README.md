@@ -14,8 +14,14 @@ A read-only desktop viewer for Markdown, Mermaid, CSV, SVG, and images. This is 
 cargo run -- <file_or_folder>
 ```
 
-`--fetch-assets` is not implemented yet: it prints a message and exits with an error. `--no-mermaid` is accepted
-with a warning and has no effect yet.
+Open files are watched: a change reloads the tab on screen and puts a dot on a background tab. `--no-watch` turns
+this off.
+
+Diagrams use `mermaid.min.js` from a hash-checked copy next to the program or in the user cache
+(`%LOCALAPPDATA%\md-view\assets\` on Windows), else from the pinned CDN URL. `--fetch-assets` is not implemented
+yet: it prints a message and exits with an error. `--no-mermaid` is accepted with a warning and has no effect yet.
+Offline and without a local copy, each diagram is replaced by a notice and its source; the notice suggests
+`--fetch-assets`, which does not work yet.
 
 ### Tabs and single instance
 
@@ -42,6 +48,16 @@ you can change: right-click a file, **Open with**, **Choose another app**, md-vi
 
 `--unregister` removes all of it; an extension's default is reset only while it still points at md-view. On Linux and
 macOS both options print a message and exit with status 2.
+
+## Status and limitations
+
+[PARITY.md](PARITY.md) lists every py-md-view feature with its state. The main differences today:
+
+- Code colours come from syntect themes that approximate Pygments' styles; token boundaries differ too.
+- Footnotes use pulldown-cmark's markup; attr_list (`{: .cls }`) and `markdown="1"` are not supported.
+- Admonitions and abbreviation definitions are recognised only at the start of a line, not inside lists or quotes.
+- `.svgz` files are not shown, and image dimensions are not read.
+- `--help` prints a short usage line only.
 
 ## Running Tests & Checks
 
