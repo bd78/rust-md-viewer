@@ -44,25 +44,20 @@ use crate::tabs::History;
 use crate::viewer::{document_parts, DocParts};
 use crate::watcher::{poll, FileState, POLL, SETTLE};
 
-/// A painted file, the state the watcher held for it before the paint, and whether it was
-/// marked stale.
-pub type OldWatch = (PathBuf, Option<FileState>, bool);
-
 #[derive(Debug, PartialEq)]
 pub enum UiEvent {
     /// Settle a call's promise in the page.
     Eval(String),
     /// Show a freshly built page. `old_key` and `old_shown` are the previous page's bridge key
-    /// and tab id, `old_watch` what the watcher knew of the painted file before: if the load
-    /// fails, they are restored (`State::load_failed`) so the visible page's controls keep
-    /// working on what it shows, and a change the new page would have shown is seen again.
+    /// and tab id: if the load fails, they are restored (`State::load_failed`) so the visible
+    /// page's controls keep working on what it shows. `page_no` is the new page's number.
     Load {
         url: String,
         title: String,
         background: (u8, u8, u8, u8),
         old_key: String,
         old_shown: Option<u64>,
-        old_watch: Option<OldWatch>,
+        page_no: u64,
     },
     ToggleFullscreen,
     /// Bring the window forward for files handed off by another launch.
@@ -123,6 +118,9 @@ struct State {
     shown_state: HashMap<PathBuf, FileState>,
     /// Documents changed on disk since they were shown, in a background tab (app.py's `_stale`).
     stale: HashSet<PathBuf>,
+    /// For each file painted since the last page that loaded, its `shown_state` and stale mark
+    /// from before: put back if the newest page fails to load.
+    unconfirmed: HashMap<PathBuf, (Option<FileState>, bool)>,
 }
 
 /// Rendered documents kept, as documents.py's `_DOC_CACHE_LIMIT`.
@@ -215,6 +213,7 @@ impl State {
             docs_cache: Lru::new(DOC_CACHE_LIMIT),
             shown_state: HashMap::new(),
             stale: HashSet::new(),
+            unconfirmed: HashMap::new(),
         }
     }
 
@@ -417,15 +416,18 @@ impl State {
     /// on screen loses access (app.py's `_paint` and `_stage`).
     fn paint(&mut self) -> UiEvent {
         // What the watcher compares against: the file as shown now (app.py's `_paint`).
-        let old_watch = self.current().cloned().map(|path| {
+        if let Some(path) = self.current().cloned() {
             let before = self.shown_state.get(&path).copied();
             let was_stale = self.stale.remove(&path);
+            // The oldest record since the last page that loaded: that page is on screen.
+            self.unconfirmed
+                .entry(path.clone())
+                .or_insert((before, was_stale));
             let now = FileState::inspect(&path);
             if now.modified.is_some() {
-                self.shown_state.insert(path.clone(), now);
+                self.shown_state.insert(path, now);
             }
-            (path, before, was_stale)
-        });
+        }
         self.page = self.page_for();
         self.page_no += 1;
         let old_key = self.key.clone();
@@ -439,27 +441,33 @@ impl State {
             background: hex_rgba(style_bg(&self.style)),
             old_key,
             old_shown,
-            old_watch,
+            page_no: self.page_no,
+        }
+    }
+
+    /// Page `page_no` loaded: what the watcher recorded for it is what is on screen.
+    fn load_succeeded(&mut self, page_no: u64) {
+        // An older page's load is followed by a newer one still to come.
+        if page_no == self.page_no {
+            self.unconfirmed.clear();
         }
     }
 
     /// The page `paint` built did not load, so the previous one is still on screen: its key
     /// and its tab come back, so its calls (scroll reports, tab steps) act on what it shows.
-    /// A tab closed meanwhile cannot come back; the active one stays. The watcher's record of
-    /// the painted file comes back too, so a change it never showed is reported again.
-    fn load_failed(
-        &mut self,
-        old_key: String,
-        old_shown: Option<u64>,
-        old_watch: Option<OldWatch>,
-    ) {
-        if let Some((path, before, was_stale)) = old_watch {
-            match before {
-                Some(state) => self.shown_state.insert(path.clone(), state),
-                None => self.shown_state.remove(&path),
-            };
-            if was_stale {
-                self.stale.insert(path);
+    /// A tab closed meanwhile cannot come back; the active one stays. When the newest page
+    /// fails, the watcher's records go back to those of the last page that loaded, so a
+    /// change no page showed is reported again.
+    fn load_failed(&mut self, old_key: String, old_shown: Option<u64>, page_no: u64) {
+        if page_no == self.page_no {
+            for (path, (before, was_stale)) in self.unconfirmed.drain() {
+                match before {
+                    Some(state) => self.shown_state.insert(path.clone(), state),
+                    None => self.shown_state.remove(&path),
+                };
+                if was_stale {
+                    self.stale.insert(path);
+                }
             }
         }
         self.key = old_key;
@@ -1158,6 +1166,30 @@ fn pick_files(start: Option<&Path>) -> Vec<PathBuf> {
     modal(|| dialog.pick_files()).unwrap_or_default()
 }
 
+/// Starts the listener later launches hand their files to (cli.py), in the launch that owns
+/// the lock only. Another window (`--new-window`, no files while one runs, a path the hand-off
+/// cannot carry) would replace the owner's record and delete it on close, while the owner
+/// still holds the lock: later launches would then wait for ever.
+fn serve_hand_offs(
+    dir: &Path,
+    owner: &mut Option<Owner>,
+    open: impl Fn(Vec<PathBuf>) + Send + 'static,
+) -> Option<InstanceServer> {
+    owner.as_ref()?;
+    match InstanceServer::start(dir, open) {
+        Ok(server) => Some(server),
+        Err(e) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "{APP_NAME}: single-instance listener unavailable ({e})"
+            );
+            // Nobody can reach this window: do not keep later launches waiting for it.
+            drop(owner.take());
+            None
+        }
+    }
+}
+
 /// Runs the window. `owner` is this launch's hold on the single-instance lock: it lives as
 /// long as the window, since the event loop never returns.
 pub fn run_host(args: Args, mut owner: Option<Owner>) -> Result<(), Box<dyn std::error::Error>> {
@@ -1191,6 +1223,8 @@ pub fn run_host(args: Args, mut owner: Option<Owner>) -> Result<(), Box<dyn std:
     else {
         return Err("no start page".into());
     };
+    // The webview is built on this page: if it cannot load, the window never opens.
+    state.load_succeeded(state.page_no);
     let state = Arc::new(Mutex::new(state));
 
     let window = WindowBuilder::new()
@@ -1259,33 +1293,16 @@ pub fn run_host(args: Args, mut owner: Option<Owner>) -> Result<(), Box<dyn std:
         Some(spawn_watcher(Arc::clone(&state), proxy.clone())?)
     };
 
-    // Later launches hand their files to this window (cli.py), unless it is a --new-window.
-    let server = if args.new_window {
-        None
-    } else {
-        let open_state = Arc::clone(&state);
-        let open_proxy = proxy.clone();
-        let started = InstanceServer::start(&data_dir(), move |paths| {
-            // Off the UI thread; waits while a dialog holds the state, then paints once.
-            let Ok(load) = open_state.lock().map(|mut s| s.open_tabs(&paths)) else {
-                return;
-            };
-            let _ = open_proxy.send_event(load);
-            let _ = open_proxy.send_event(UiEvent::Raise);
-        });
-        match started {
-            Ok(server) => Some(server),
-            Err(e) => {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "{APP_NAME}: single-instance listener unavailable ({e})"
-                );
-                // Nobody can reach this window: do not keep later launches waiting for it.
-                drop(owner.take());
-                None
-            }
-        }
-    };
+    let open_state = Arc::clone(&state);
+    let open_proxy = proxy.clone();
+    let server = serve_hand_offs(&data_dir(), &mut owner, move |paths| {
+        // Off the UI thread; waits while a dialog holds the state, then paints once.
+        let Ok(load) = open_state.lock().map(|mut s| s.open_tabs(&paths)) else {
+            return;
+        };
+        let _ = open_proxy.send_event(load);
+        let _ = open_proxy.send_event(UiEvent::Raise);
+    });
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -1334,7 +1351,7 @@ pub fn run_host(args: Args, mut owner: Option<Owner>) -> Result<(), Box<dyn std:
                 background,
                 old_key,
                 old_shown,
-                old_watch,
+                page_no,
             }) => {
                 window.set_title(&title);
                 let _ = webview.set_background_color(background);
@@ -1342,9 +1359,11 @@ pub fn run_host(args: Args, mut owner: Option<Owner>) -> Result<(), Box<dyn std:
                 // and the active tab already moved, so the old page's controls would send a key
                 // nothing matches, or act on another tab. Restore both: the old page is still
                 // visible, and Refresh keeps working.
-                if let Err(_e) = webview.load_url(&url) {
-                    if let Some(mut s) = lock_unless_modal(&state) {
-                        s.load_failed(old_key, old_shown, old_watch);
+                let loaded = webview.load_url(&url);
+                if let Some(mut s) = lock_unless_modal(&state) {
+                    match loaded {
+                        Ok(()) => s.load_succeeded(page_no),
+                        Err(_) => s.load_failed(old_key, old_shown, page_no),
                     }
                 }
             }
@@ -1673,13 +1692,13 @@ mod tests {
         let Some(UiEvent::Load {
             old_key,
             old_shown,
-            old_watch,
+            page_no,
             ..
         }) = call(&mut s, "select_tab", json!([1])).unwrap().1
         else {
             panic!("select_tab paints")
         };
-        s.load_failed(old_key, old_shown, old_watch);
+        s.load_failed(old_key, old_shown, page_no);
         assert_eq!(
             (s.key.as_str(), s.current()),
             (shown_key.as_str(), Some(&p[0]))
@@ -1706,13 +1725,13 @@ mod tests {
         let Some(UiEvent::Load {
             old_key,
             old_shown,
-            old_watch,
+            page_no,
             ..
         }) = call(&mut s, "close_tab", json!([2])).unwrap().1
         else {
             panic!("close_tab paints")
         };
-        s.load_failed(old_key, old_shown, old_watch);
+        s.load_failed(old_key, old_shown, page_no);
         assert_eq!(s.active, 1);
         call(&mut s, "save_scroll", json!([0.8])).unwrap();
         assert_eq!((s.history[0].scroll, s.history[1].scroll), (0.0, 0.8));
@@ -1730,6 +1749,7 @@ mod tests {
         write_at(&p[0], "# a2", later);
         let (path, now) = poll(&s.watched(), FileState::inspect, || {})[0].clone();
         s.file_changed(&path, now);
+        s.load_succeeded(s.page_no);
         assert!(s.stale.contains(&p[0]));
         write_at(&p[1], "# b2", later);
         // Refreshing B, then switching to A, both fail to load: the old page is still there.
@@ -1742,13 +1762,13 @@ mod tests {
             let Some(UiEvent::Load {
                 old_key,
                 old_shown,
-                old_watch,
+                page_no,
                 ..
             }) = call(&mut s, name, args).unwrap().1
             else {
                 panic!("{name} paints")
             };
-            s.load_failed(old_key, old_shown, old_watch);
+            s.load_failed(old_key, old_shown, page_no);
         }
         // B's change is seen again, so the refresh is retried; A keeps its dot.
         let changed: Vec<PathBuf> = poll(&s.watched(), FileState::inspect, || {})
@@ -1757,6 +1777,59 @@ mod tests {
             .collect();
         assert_eq!(changed, [p[1].clone()]);
         assert!(s.stale.contains(&p[0]));
+    }
+
+    #[test]
+    fn two_queued_pages_that_both_fail_leave_the_shown_record() {
+        let (_dir, p) = files(&["b.md"]);
+        let t0 = std::fs::metadata(&p[0]).unwrap().modified().unwrap();
+        let mut s = state();
+        s.open_tab(&p[0]);
+        s.load_succeeded(s.page_no);
+        // The file changes, then two refreshes are painted before either page loads: the
+        // second one finds the first one's record.
+        write_at(&p[0], "# b1", t0 + std::time::Duration::from_secs(5));
+        let loads = [
+            call(&mut s, "refresh", json!([])).unwrap().1,
+            call(&mut s, "refresh", json!([])).unwrap().1,
+        ];
+        for load in loads {
+            let Some(UiEvent::Load {
+                old_key,
+                old_shown,
+                page_no,
+                ..
+            }) = load
+            else {
+                panic!("refresh paints")
+            };
+            s.load_failed(old_key, old_shown, page_no);
+        }
+        // The first page is still on screen: the change is reported, so it is retried.
+        assert_eq!(poll(&s.watched(), FileState::inspect, || {}).len(), 1);
+        // A page that loads makes its record the shown one.
+        call(&mut s, "refresh", json!([])).unwrap();
+        s.load_succeeded(s.page_no);
+        assert!(poll(&s.watched(), FileState::inspect, || {}).is_empty());
+    }
+
+    #[test]
+    fn only_the_lock_owner_takes_later_launches() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("instance.json");
+        let mut owner = crate::instance::instance_lock(dir.path());
+        let first = serve_hand_offs(dir.path(), &mut owner, |_| {}).unwrap();
+        let written = std::fs::read_to_string(&record).unwrap();
+        // A second window leaves the owner's record alone.
+        assert!(serve_hand_offs(dir.path(), &mut None, |_| {}).is_none());
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), written);
+        first.close();
+        drop(owner);
+        // A listener that cannot start releases the lock.
+        let mut owner = crate::instance::instance_lock(dir.path());
+        assert!(owner.is_some());
+        assert!(serve_hand_offs(&dir.path().join("missing"), &mut owner, |_| {}).is_none());
+        assert!(owner.is_none());
     }
 
     #[test]
