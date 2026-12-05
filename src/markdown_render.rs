@@ -1,7 +1,9 @@
 use crate::html;
-use pulldown_cmark::{html as cmark_html, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    html as cmark_html, CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd,
+};
 use regex::{Captures, Regex};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use syntect::parsing::SyntaxSet;
 
@@ -47,71 +49,79 @@ pub fn render_markdown(text: &str) -> (String, String) {
 
     let mut events = Vec::new();
     let mut toc_entries = Vec::new();
-    let mut current_heading_level = 0;
-    let mut current_heading_id = String::new();
-    let mut current_heading_text = String::new();
-    let mut in_heading = false;
-    let mut heading_counter = 0;
+    let mut used_ids = reserved_ids;
+    let mut id_counters = HashMap::new();
+    let mut heading: Option<OpenHeading> = None;
+    let mut image_depth = 0u32;
 
     let mut iter = parser.into_iter();
     while let Some(event) = iter.next() {
+        if let Some(open) = heading.as_mut() {
+            match event {
+                Event::End(TagEnd::Heading(level)) => {
+                    let OpenHeading {
+                        id,
+                        classes,
+                        attrs,
+                        inner,
+                        name,
+                    } = std::mem::take(open);
+                    let name = collapse_whitespace(&name);
+                    // An explicit `{#id}` wins and is kept as written, as toc.py does.
+                    let id = match id {
+                        Some(explicit) => explicit.to_string(),
+                        None => unique_id(slugify(&name), &mut used_ids, &mut id_counters),
+                    };
+                    let lvl = level as u32;
+                    if (2..=4).contains(&lvl) {
+                        toc_entries.push((lvl, id.clone(), name));
+                    }
+                    // `permalink: ""` in markdown_render.py: an empty link the CSS draws.
+                    let permalink = format!(
+                        r##"<a class="headerlink" href="#{}" title="Permanent link"></a>"##,
+                        html::escape(&id)
+                    );
+                    events.push(Event::Start(Tag::Heading {
+                        level,
+                        id: Some(id.into()),
+                        classes,
+                        attrs,
+                    }));
+                    events.extend(inner);
+                    events.push(Event::InlineHtml(permalink.into()));
+                    events.push(Event::End(TagEnd::Heading(level)));
+                    heading = None;
+                    image_depth = 0;
+                }
+                other => {
+                    // Raw HTML tags, footnote references and image alt text are not
+                    // part of the name (toc.py strips tags and removes footnote refs).
+                    match &other {
+                        Event::Text(t) | Event::Code(t) if image_depth == 0 => {
+                            open.name.push_str(t)
+                        }
+                        Event::SoftBreak | Event::HardBreak => open.name.push(' '),
+                        Event::Start(Tag::Image { .. }) => {
+                            image_depth = image_depth.saturating_add(1)
+                        }
+                        Event::End(TagEnd::Image) => image_depth = image_depth.saturating_sub(1),
+                        _ => {}
+                    }
+                    open.inner.push(other);
+                }
+            }
+            continue;
+        }
         match event {
             Event::Start(Tag::Heading {
-                level,
-                id,
-                classes,
-                attrs,
-                ..
+                id, classes, attrs, ..
             }) => {
-                let lvl = level as u32;
-                let resolved_id = if let Some(explicit) = id.as_ref() {
-                    explicit.to_string()
-                } else {
-                    // Generate an ID that does not collide with any explicit one.
-                    loop {
-                        heading_counter += 1;
-                        let candidate = format!("heading-{}", heading_counter);
-                        if !reserved_ids.contains(&candidate) {
-                            break candidate;
-                        }
-                    }
-                };
-
-                if (2..=4).contains(&lvl) {
-                    current_heading_level = lvl;
-                    current_heading_id = resolved_id.clone();
-                    current_heading_text = String::new();
-                    in_heading = true;
-                }
-                events.push(Event::Start(Tag::Heading {
-                    level,
-                    id: Some(resolved_id.into()),
+                heading = Some(OpenHeading {
+                    id,
                     classes,
                     attrs,
-                }));
-            }
-            Event::End(TagEnd::Heading(level)) => {
-                if in_heading {
-                    toc_entries.push((
-                        current_heading_level,
-                        current_heading_id.clone(),
-                        current_heading_text.clone(),
-                    ));
-                    in_heading = false;
-                }
-                events.push(Event::End(TagEnd::Heading(level)));
-            }
-            Event::Text(ref t) if in_heading => {
-                current_heading_text.push_str(t);
-                events.push(event);
-            }
-            Event::Code(ref t) if in_heading => {
-                current_heading_text.push_str(t);
-                events.push(event);
-            }
-            Event::InlineMath(ref t) | Event::DisplayMath(ref t) if in_heading => {
-                current_heading_text.push_str(t);
-                events.push(event);
+                    ..OpenHeading::default()
+                });
             }
             Event::Start(Tag::CodeBlock(ref kind)) => {
                 let lang_str = match kind {
@@ -203,6 +213,91 @@ pub fn mermaid_block(source: &str) -> String {
         r#"<div class="mermaid-figure"><pre class="mermaid" data-src="{}">{}</pre></div>"#,
         escaped, escaped
     )
+}
+
+/// A heading being read: its start-tag attributes, inner events and plain text.
+#[derive(Default)]
+struct OpenHeading<'a> {
+    id: Option<CowStr<'a>>,
+    classes: Vec<CowStr<'a>>,
+    attrs: Vec<(CowStr<'a>, Option<CowStr<'a>>)>,
+    inner: Vec<Event<'a>>,
+    name: String,
+}
+
+/// Python's `str.isspace` for the characters that matter here (it adds U+001C..U+001F).
+fn is_py_space(c: char) -> bool {
+    c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)
+}
+
+/// toc.py's `strip_tags` ends with `' '.join(text.split())`.
+fn collapse_whitespace(text: &str) -> String {
+    text.split(is_py_space)
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Python-Markdown's `toc.slugify(value, "-")` (unicode off): NFKD, drop non-ASCII, keep
+/// `[\w\s-]`, strip, lower-case, then each run of `-` and whitespace becomes one `-`.
+fn slugify(value: &str) -> String {
+    let nfkd = icu_normalizer::DecomposingNormalizerBorrowed::new_nfkd();
+    let kept: String = nfkd
+        .normalize_iter(value.chars())
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-') || is_py_space(*c))
+        .collect();
+    let mut slug = String::with_capacity(kept.len());
+    let mut in_run = false;
+    for c in kept.trim_matches(is_py_space).chars() {
+        if c == '-' || is_py_space(c) {
+            if !in_run {
+                slug.push('-');
+            }
+            in_run = true;
+        } else {
+            slug.push(c.to_ascii_lowercase());
+            in_run = false;
+        }
+    }
+    slug
+}
+
+/// Python-Markdown's `toc.unique`: a taken or empty id gets `_1`, `_2`…, and an id that
+/// already ends in `_N` counts on from N. `counters` remembers, per base, the highest N
+/// known taken, so many equal headings stay linear, exactly as Python's cache does.
+fn unique_id(id: String, ids: &mut HashSet<String>, counters: &mut HashMap<String, u64>) -> String {
+    if !id.is_empty() && !ids.contains(&id) {
+        ids.insert(id.clone());
+        return id;
+    }
+    // `^(.*)_([0-9]+)$`. shortcut: a suffix past u64::MAX / 2 counts as no suffix (Python's
+    // ints are unbounded), only hit by absurd headings; upgrade if one ever matters.
+    let (base, mut count) = match id.rsplit_once('_') {
+        Some((base, digits))
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            match digits.parse::<u64>() {
+                Ok(n) if n < u64::MAX / 2 => (base.to_string(), n),
+                _ => (id.clone(), 0),
+            }
+        }
+        _ => (id.clone(), 0),
+    };
+    let known = counters.get(&base).copied().unwrap_or(0);
+    let skip = count <= known || id == format!("{base}_{}", known.saturating_add(1));
+    if skip {
+        count = count.max(known);
+    }
+    count = count.saturating_add(1);
+    while ids.contains(&format!("{base}_{count}")) {
+        count = count.saturating_add(1);
+    }
+    let id = format!("{base}_{count}");
+    if skip {
+        counters.insert(base, count);
+    }
+    ids.insert(id.clone());
+    id
 }
 
 fn build_toc(entries: &[(u32, String, String)]) -> String {
@@ -450,18 +545,133 @@ mod tests {
     // Finding 5 regression: generated IDs must not collide with explicit ones.
     #[test]
     fn test_heading_ids_no_collision() {
-        // The first heading has an explicit ID "heading-1"; the second has no explicit ID.
-        // The generated ID for the second must skip "heading-1".
-        let md = "## First {#heading-1}\n\n## Second\n";
-        let (body, _toc) = render_markdown(md);
-        assert!(body.contains("id=\"heading-1\""), "explicit ID preserved");
-        // The generated ID must not also be "heading-1".
-        let count = body.matches("id=\"heading-1\"").count();
-        assert_eq!(count, 1, "heading-1 must appear exactly once");
-        assert!(
-            body.contains("id=\"heading-2\""),
-            "generated ID should be heading-2 (skipping heading-1)"
+        // Python: <h2 id="second">First… then <h2 id="second_1">Second…
+        let (body, _toc) = render_markdown("## First {#second}\n\n## Second\n");
+        assert_eq!(heading_ids(&body), ["second", "second_1"]);
+    }
+
+    fn heading_ids(body: &str) -> Vec<String> {
+        Regex::new(r#"<h[1-6][^>]* id="([^"]*)""#)
+            .map(|re| re.captures_iter(body).map(|c| c[1].to_string()).collect())
+            .unwrap_or_default()
+    }
+
+    // Expected ids are py-md-view's render_markdown output (Python-Markdown 3.11.3).
+    #[test]
+    fn heading_ids_match_python_markdown() {
+        let cases = [
+            ("My Title", "my-title"),
+            ("Hello, World!", "hello-world"),
+            ("  Spaces   inside  ", "spaces-inside"),
+            ("Café crème", "cafe-creme"),
+            ("žlutý kůň", "zluty-kun"),
+            ("日本語", "_1"),
+            ("Emoji 🎉 party", "emoji-party"),
+            ("A `code` span", "a-code-span"),
+            ("*Emph* and **strong**", "emph-and-strong"),
+            ("Tom &amp; Jerry", "tom-jerry"),
+            ("Tom & Jerry", "tom-jerry"),
+            ("a <b>bold</b> tag", "a-bold-tag"),
+            ("x<br>y", "xy"),
+            ("a<!-- c -->b", "ab"),
+            ("Under_score", "under_score"),
+            ("dash--dash", "dash-dash"),
+            ("- lead", "-lead"),
+            ("trail -", "trail-"),
+            ("a - b", "a-b"),
+            ("!!!", "_1"),
+            ("Ⅻ ﬁ ①", "xii-fi-1"),
+            ("foo_1", "foo_1"),
+            ("Ünïcödé", "unicode"),
+            ("Link [text](http://x)", "link-text"),
+            ("Img ![alt](a.png) after", "img-after"),
+            ("Note[^1]", "note"),
+            ("1. Numbered", "1-numbered"),
+            ("C++ & C#", "c-c"),
+            ("über-cool", "uber-cool"),
+            ("\u{a0}nbsp\u{a0}", "nbsp"),
+            ("a\u{2028}b", "a-b"),
+            (r"\*star\* x", "star-x"),
+            ("\"><script>alert(1)</script>", "alert1"),
+            ("a\" onmouseover=\"x", "a-onmouseoverx"),
+            ("&lt;tag&gt;", "tag"),
+            ("ÆØÅ æøå ß", "a-a"),
+            ("ﬀ", "ff"),
+        ];
+        for (text, want) in cases {
+            let (body, _) = render_markdown(&format!("## {text}\n\n[^1]: n\n"));
+            assert_eq!(heading_ids(&body), [want], "heading {text:?}");
+        }
+    }
+
+    #[test]
+    fn duplicate_heading_ids_count_on_like_python_markdown() {
+        let md = "## A\n\n## A\n\n## A_1\n\n## A\n\n## x {#a_3}\n\n## A\n\n## !\n\n## ?\n\n# Top\n\n##### Deep\n";
+        let (body, toc) = render_markdown(md);
+        let want = [
+            "a", "a_1", "a_2", "a_4", "a_3", "a_5", "_1", "_2", "top", "deep",
+        ];
+        assert_eq!(heading_ids(&body), want);
+        // The TOC (levels 2-4) links the same ids.
+        assert!(toc.contains(r##"<a href="#a_4">A</a>"##) && !toc.contains("#top"));
+    }
+
+    #[test]
+    fn many_equal_headings_get_distinct_ids() {
+        let (body, _) = render_markdown(&"## Same\n\n".repeat(2000));
+        let ids = heading_ids(&body);
+        assert_eq!(ids.len(), 2000);
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 2000);
+        assert_eq!(ids[1999], "same_1999");
+    }
+
+    #[test]
+    fn fragment_link_targets_the_heading_and_its_permalink() {
+        let (body, _) = render_markdown("## My Title\n\n[go](#my-title)\n");
+        assert!(body.contains(
+            r##"<h2 id="my-title">My Title<a class="headerlink" href="#my-title" title="Permanent link"></a></h2>"##
+        ));
+        assert!(body.contains(r##"<a href="#my-title">go</a>"##));
+    }
+
+    #[test]
+    fn hostile_heading_text_and_ids_cannot_add_attributes() {
+        // Heading text never reaches an attribute, and an explicit id is escaped in the
+        // permalink. (`{#a onclick=y}` is attr_list syntax, kept as Python-Markdown does.)
+        let only_ours = Regex::new(
+            r#"^<h2 id="[^"<>]*">.*<a class="headerlink" href="\#[^"<>]*" title="Permanent link"></a></h2>$"#,
         );
+        for md in [
+            "## a\" onmouseover=\"x\n",
+            "## x {#a\"b}\n",
+            "## x {#a'b\"c<d>}\n",
+            "## <span title='\"'>t</span>\" x=\"\n",
+        ] {
+            let (body, _) = render_markdown(md);
+            let line = body.trim_end();
+            assert!(
+                only_ours.as_ref().is_ok_and(|re| re.is_match(line)),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn slugify_handles_python_whitespace_and_control_characters() {
+        assert_eq!(slugify("\x1cA\tB\x1f"), "a-b");
+        assert_eq!(slugify(""), "");
+        assert_eq!(collapse_whitespace(" a \n b "), "a b");
+    }
+
+    #[test]
+    fn unique_id_survives_huge_suffixes() {
+        let mut ids = HashSet::from(["x_99999999999999999999999".to_string()]);
+        let id = unique_id(
+            "x_99999999999999999999999".into(),
+            &mut ids,
+            &mut HashMap::new(),
+        );
+        assert_eq!(id, "x_99999999999999999999999_1");
     }
 
     // Finding 2 regression: explicit heading IDs outside TOC levels are preserved.
