@@ -4,7 +4,7 @@
 - Mermaid standalone diagrams & CDN fallback / verification (`assets.rs`): partial: `.mmd`/`.mermaid` files and fences render from a hash-checked local copy (next to the program, then the user cache) or the pinned CDN URL with its SRI hash; `--fetch-assets`, the background fetch, the repaint when mermaid arrives and `--no-mermaid` are not done
 - CSV/TSV table viewer with delimiter sniffing, row cap and aligned columns: done (PR #39)
 - Raster images & SVG rendering with natural sizing: done (PR #39)
-- Multi-tab navigation with bounded history, back/forward stack, and scroll state: partial: tabs (PR #36, #38) and per-tab Back/Forward (`[`, `]`, Alt+Left, Back button) are done; scroll save/restore is not
+- Multi-tab navigation with bounded history, back/forward stack, and scroll state: done: tabs (PR #36, #38), per-tab Back/Forward (`[`, `]`, Alt+Left, Back button) (PR #47), and a per-tab scroll position kept across reload, tab switch and CSV alignment, reset by links and Back/Forward (PR #48)
 - Sidebar file explorer & open documents tree with lazy expansion & Reveal: done (PR #36)
 - File modification watcher with stability debounce & stale tab marking (T4.3): done (PR #40)
 - Link classification & network/UNC path confirmation prompts (T4.4): done (PR #41)

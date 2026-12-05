@@ -44,13 +44,15 @@ use crate::viewer::document_parts;
 pub enum UiEvent {
     /// Settle a call's promise in the page.
     Eval(String),
-    /// Show a freshly built page. `old_key` is the previous bridge key: if the load fails, it is
-    /// restored so the visible page's controls keep working.
+    /// Show a freshly built page. `old_key` and `old_shown` are the previous page's bridge key
+    /// and tab id: if the load fails, they are restored (`State::load_failed`) so the visible
+    /// page's controls keep working on what it shows.
     Load {
         url: String,
         title: String,
         background: (u8, u8, u8, u8),
         old_key: String,
+        old_shown: Option<u64>,
     },
     ToggleFullscreen,
     Quit,
@@ -92,6 +94,10 @@ struct State {
     page: String,
     page_no: u64,
     key: String,
+    /// The tab (`History::id`) of the last page built (`None` for the Start page).
+    shown: Option<u64>,
+    /// The last tab id handed out.
+    last_tab_id: u64,
     /// Asks the person a yes/no question; a fixed answer in tests.
     ask: fn(&str) -> bool,
     /// The file dialog: chosen paths, starting in the given folder.
@@ -178,6 +184,8 @@ impl State {
             page: String::new(),
             page_no: 0,
             key: String::new(),
+            shown: None,
+            last_tab_id: 0,
             ask: |_| false,
             pick: |_| Vec::new(),
         }
@@ -185,6 +193,14 @@ impl State {
 
     fn current(&self) -> Option<&PathBuf> {
         self.docs.get(self.active)
+    }
+
+    /// A new tab's history, under an id no other tab has had.
+    fn new_tab(&mut self) -> History {
+        self.last_tab_id = self.last_tab_id.wrapping_add(1);
+        let mut tab = History::default();
+        tab.id = self.last_tab_id;
+        tab
     }
 
     /// Adds `path` to the open documents unless it is already there, and returns its index.
@@ -196,7 +212,8 @@ impl State {
             Some(i) => i,
             None => {
                 self.docs.push(path);
-                self.history.push(History::default());
+                let tab = self.new_tab();
+                self.history.push(tab);
                 self.docs.len() - 1
             }
         }
@@ -215,13 +232,13 @@ impl State {
             self.active = i;
         } else if self.docs.is_empty() {
             self.docs.push(path);
-            self.history = vec![History::default()];
+            self.history = vec![self.new_tab()];
             self.active = 0;
         } else {
             let at = (self.active + 1).min(self.docs.len());
             self.docs.insert(at, path);
-            self.history
-                .insert(at.min(self.history.len()), History::default());
+            let tab = self.new_tab();
+            self.history.insert(at.min(self.history.len()), tab);
             self.active = at;
         }
     }
@@ -239,7 +256,8 @@ impl State {
             }
             None => {
                 self.docs.push(path);
-                self.history.push(History::default());
+                let tab = self.new_tab();
+                self.history.push(tab);
                 self.active = self.docs.len() - 1;
             }
         }
@@ -301,7 +319,7 @@ impl State {
             font: &self.font,
             zoom: self.zoom,
             fit: self.fit,
-            scroll: 0.0,
+            scroll: self.history.get(self.active).map_or(0.0, |h| h.scroll),
             can_go_back: self.can_go_back(),
             tabs: &tabs,
             active_tab: self.active,
@@ -346,6 +364,8 @@ impl State {
         self.page = self.page_for();
         self.page_no += 1;
         let old_key = self.key.clone();
+        let shown = self.history.get(self.active).map(|h| h.id);
+        let old_shown = std::mem::replace(&mut self.shown, shown);
         // No randomness leaves the key empty, which no call matches: the page has no bridge.
         self.key = token(32).unwrap_or_default();
         UiEvent::Load {
@@ -353,7 +373,20 @@ impl State {
             title: self.title(),
             background: hex_rgba(style_bg(&self.style)),
             old_key,
+            old_shown,
         }
+    }
+
+    /// The page `paint` built did not load, so the previous one is still on screen: its key
+    /// and its tab come back, so its calls (scroll reports, tab steps) act on what it shows.
+    /// A tab closed meanwhile cannot come back; the active one stays.
+    fn load_failed(&mut self, old_key: String, old_shown: Option<u64>) {
+        self.key = old_key;
+        // By tab id, not path: two tabs can show the same document.
+        if let Some(i) = old_shown.and_then(|id| self.history.iter().position(|h| h.id == id)) {
+            self.active = i;
+        }
+        self.shown = old_shown;
     }
 
     /// Saves the view state (app.py's `_persist`).
@@ -575,6 +608,15 @@ fn handle_call(
         "go_back" | "go_forward" => Ok((Value::Null, s.go(method == "go_back"))),
         "mermaid_missing" => Err(format!("{method}: not implemented yet")),
         "refresh" => Ok((Value::Null, Some(s.paint()))),
+        "save_scroll" => {
+            let fraction = opt(args, 0)
+                .and_then(Value::as_f64)
+                .ok_or_else(|| format!("{method}: argument 0 must be a number"))?;
+            if let Some(h) = s.history.get_mut(s.active) {
+                h.scroll = clamp_scroll(fraction);
+            }
+            none(json!(true))
+        }
         "open_path" => {
             let (opened, event) = s.open_path(text(method, args, 0)?);
             Ok((json!(opened), event))
@@ -724,6 +766,16 @@ fn clamp_zoom(zoom: f64) -> f64 {
         zoom.clamp(lo, hi)
     } else {
         1.0
+    }
+}
+
+/// A scroll position from the page: a fraction of the scrollable height (viewer.js's
+/// `__mdv_scroll`), so anything outside 0..=1 is clamped and a non-finite one is the top.
+fn clamp_scroll(fraction: f64) -> f64 {
+    if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
     }
 }
 
@@ -1078,15 +1130,17 @@ pub fn run_host(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 title,
                 background,
                 old_key,
+                old_shown,
             }) => {
                 window.set_title(&title);
                 let _ = webview.set_background_color(background);
-                // load_url can fail (WebView2 rejects the URL, the webview is closed). The new
-                // key already rotated, so the old page's controls send a key nothing matches.
-                // Restore it: the old page is still visible, and Refresh keeps working.
+                // load_url can fail (WebView2 rejects the URL, the webview is closed). The key
+                // and the active tab already moved, so the old page's controls would send a key
+                // nothing matches, or act on another tab. Restore both: the old page is still
+                // visible, and Refresh keeps working.
                 if let Err(_e) = webview.load_url(&url) {
                     if let Some(mut s) = lock_unless_modal(&state) {
-                        s.key = old_key;
+                        s.load_failed(old_key, old_shown);
                     }
                 }
             }
@@ -1213,6 +1267,166 @@ mod tests {
         call(&mut s, "close_tab", json!([0])).unwrap();
         assert_eq!((s.history.len(), s.current()), (1, Some(&p[2])));
         assert!(!s.can_go_back());
+    }
+
+    /// The scroll fraction the page on screen restores.
+    fn page_scroll(s: &State) -> Value {
+        let start = s.page.find("\"scroll\":").unwrap() + "\"scroll\":".len();
+        let rest = &s.page[start..];
+        let end = rest.find([',', '}']).unwrap();
+        serde_json::from_str(&rest[..end]).unwrap()
+    }
+
+    #[test]
+    fn reload_and_csv_alignment_keep_the_scroll_position_like_app_py() {
+        let (_dir, p) = files(&["a.md"]);
+        let mut s = state();
+        s.open_tab(&p[0]);
+        assert_eq!(page_scroll(&s), json!(0.0));
+        assert_eq!(
+            call(&mut s, "save_scroll", json!([0.25])).unwrap(),
+            (json!(true), None)
+        );
+        call(&mut s, "refresh", json!([])).unwrap();
+        assert_eq!(page_scroll(&s), json!(0.25));
+        call(&mut s, "save_scroll", json!([0.5])).unwrap();
+        call(&mut s, "toggle_csv_align", json!([])).unwrap();
+        assert_eq!(page_scroll(&s), json!(0.5));
+    }
+
+    #[test]
+    fn each_tab_keeps_its_own_scroll_position() {
+        let (_dir, p) = files(&["a.md", "b.md"]);
+        let mut s = state();
+        s.open_tab(&p[0]);
+        call(&mut s, "save_scroll", json!([0.3])).unwrap();
+        s.open_tab(&p[1]);
+        assert_eq!(page_scroll(&s), json!(0.0));
+        call(&mut s, "save_scroll", json!([0.7])).unwrap();
+        call(&mut s, "select_tab", json!([0])).unwrap();
+        assert_eq!(page_scroll(&s), json!(0.3));
+        call(&mut s, "next_tab", json!([])).unwrap();
+        assert_eq!(page_scroll(&s), json!(0.7));
+        // Focusing an open document by opening it again keeps its position too.
+        s.open_tab(&p[0]);
+        assert_eq!(page_scroll(&s), json!(0.3));
+        // Closing a tab drops its position with it.
+        call(&mut s, "close_tab", json!([0])).unwrap();
+        assert_eq!((s.current(), page_scroll(&s)), (Some(&p[1]), json!(0.7)));
+    }
+
+    #[test]
+    fn links_back_and_forward_start_at_the_top_like_app_py() {
+        let (_dir, p) = files(&["a.md", "b.md"]);
+        let mut s = state();
+        s.open_tab(&p[0]);
+        call(&mut s, "save_scroll", json!([0.4])).unwrap();
+        s.show(&p[1]);
+        assert_eq!(page_scroll(&s), json!(0.0));
+        call(&mut s, "save_scroll", json!([0.6])).unwrap();
+        call(&mut s, "go_back", json!([])).unwrap();
+        assert_eq!(page_scroll(&s), json!(0.0));
+        call(&mut s, "save_scroll", json!([0.6])).unwrap();
+        call(&mut s, "go_forward", json!([])).unwrap();
+        assert_eq!(page_scroll(&s), json!(0.0));
+        // Nothing to go to keeps the position, as app.py returns early.
+        call(&mut s, "save_scroll", json!([0.6])).unwrap();
+        call(&mut s, "go_forward", json!([])).unwrap();
+        call(&mut s, "refresh", json!([])).unwrap();
+        assert_eq!(page_scroll(&s), json!(0.6));
+        // Following a link to the document already shown starts at the top too.
+        s.show(&p[1]);
+        assert_eq!(page_scroll(&s), json!(0.0));
+    }
+
+    #[test]
+    fn a_failed_load_gives_the_calls_back_to_the_tab_on_screen() {
+        let (_dir, p) = files(&["a.md", "b.md"]);
+        let mut s = state();
+        s.open_tab(&p[0]);
+        s.open_tab(&p[1]);
+        call(&mut s, "select_tab", json!([0])).unwrap();
+        let shown_key = s.key.clone();
+        call(&mut s, "save_scroll", json!([0.3])).unwrap();
+        // Switching to B fails to load: A stays on screen, with its key and its tab.
+        let Some(UiEvent::Load {
+            old_key, old_shown, ..
+        }) = call(&mut s, "select_tab", json!([1])).unwrap().1
+        else {
+            panic!("select_tab paints")
+        };
+        s.load_failed(old_key, old_shown);
+        assert_eq!(
+            (s.key.as_str(), s.current()),
+            (shown_key.as_str(), Some(&p[0]))
+        );
+        call(&mut s, "save_scroll", json!([0.9])).unwrap();
+        assert_eq!((s.history[0].scroll, s.history[1].scroll), (0.9, 0.0));
+        // The same switch, loaded: B's reports go to B.
+        call(&mut s, "select_tab", json!([1])).unwrap();
+        call(&mut s, "save_scroll", json!([0.5])).unwrap();
+        assert_eq!((s.history[0].scroll, s.history[1].scroll), (0.9, 0.5));
+    }
+
+    #[test]
+    fn a_failed_load_keeps_the_tab_on_screen_when_two_tabs_show_one_document() {
+        let (_dir, p) = files(&["a.md", "b.md", "c.md"]);
+        let mut s = state();
+        for path in &p {
+            s.open_tab(path);
+        }
+        call(&mut s, "select_tab", json!([1])).unwrap();
+        s.show(&p[0]);
+        assert_eq!((s.docs[..2].to_vec(), s.active), (vec![p[0].clone(); 2], 1));
+        // Closing the inactive C fails to load: the second A is still on screen.
+        let Some(UiEvent::Load {
+            old_key, old_shown, ..
+        }) = call(&mut s, "close_tab", json!([2])).unwrap().1
+        else {
+            panic!("close_tab paints")
+        };
+        s.load_failed(old_key, old_shown);
+        assert_eq!(s.active, 1);
+        call(&mut s, "save_scroll", json!([0.8])).unwrap();
+        assert_eq!((s.history[0].scroll, s.history[1].scroll), (0.0, 0.8));
+    }
+
+    #[test]
+    fn bad_scroll_values_are_refused_or_clamped() {
+        let (_dir, p) = files(&["a.md"]);
+        let mut s = state();
+        // No document open: accepted, nothing to keep.
+        assert!(call(&mut s, "save_scroll", json!([0.5])).is_ok());
+        s.open_tab(&p[0]);
+        call(&mut s, "save_scroll", json!([0.5])).unwrap();
+        for bad in [
+            json!([]),
+            json!([null]),
+            json!(["0.9"]),
+            json!([[1]]),
+            json!([{}]),
+        ] {
+            assert!(call(&mut s, "save_scroll", bad.clone()).is_err(), "{bad}");
+        }
+        call(&mut s, "refresh", json!([])).unwrap();
+        assert_eq!(
+            page_scroll(&s),
+            json!(0.5),
+            "a refused call changes nothing"
+        );
+        for (given, kept) in [
+            (json!(-3), 0.0),
+            (json!(7), 1.0),
+            (json!(1e308), 1.0),
+            (json!(-0.0), 0.0),
+        ] {
+            call(&mut s, "save_scroll", json!([given])).unwrap();
+            call(&mut s, "refresh", json!([])).unwrap();
+            assert_eq!(page_scroll(&s), json!(kept), "{given}");
+        }
+        // A non-finite number cannot come through JSON, but must not reach the page either.
+        assert_eq!(clamp_scroll(f64::NAN), 0.0);
+        assert_eq!(clamp_scroll(f64::INFINITY), 0.0);
     }
 
     #[test]

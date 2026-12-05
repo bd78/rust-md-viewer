@@ -20,6 +20,8 @@
 //! - `pick_file` — none → first chosen path (string) or null
 //! - `refresh` — none → null
 //! - `reveal_active` — none → bool
+//! - `save_scroll` — scroll fraction (number, clamped to 0..=1), sent by the shim ahead of every
+//!   other call → true
 //! - `save_view_prefs` — `{zoom, style, fit, mode}` → bool
 //! - `select_tab` — index (number) → null
 //! - `set_doc_collapsed` — folder paths (array of strings) → true
@@ -31,8 +33,8 @@
 //! - `toggle_csv_align` — none → the new setting (bool)
 //! - `toggle_fullscreen` — none → null
 //!
-//! Rust → JS is only `window.__ipcResolve`; app.py's `evaluate_js("window.__mdv_scroll()")`
-//! (scroll capture before a repaint) is not ported yet.
+//! Rust → JS is only `window.__ipcResolve`. app.py instead asks the page for
+//! `window.__mdv_scroll()` before a repaint; here the shim sends it with `save_scroll`.
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -114,6 +116,15 @@ pub fn pywebview_shim_script() -> &'static str {
       if (new TextEncoder().encode(message).length > 1048576) {
         reject(new Error("message too large"));
         return;
+      }
+      // app.py reads the scroll position before a repaint; here the page reports it ahead of
+      // each call, so the host keeps it for the active tab. Its reply settles nothing.
+      if (String(method) !== "save_scroll" && typeof window.__mdv_scroll === "function") {
+        try {
+          window.ipc.postMessage(JSON.stringify({
+            id: ++next, key: key, method: "save_scroll", args: [Number(window.__mdv_scroll())]
+          }));
+        } catch (e) { /* a lost position is cosmetic: the call still goes */ }
       }
       pending.set(id, { key: key, resolve: resolve, reject: reject });
       try { window.ipc.postMessage(message); }
@@ -211,6 +222,17 @@ mod tests {
         let limit = format!("encode(message).length > {MAX_MESSAGE_BYTES})");
         assert!(at(&limit) < at("pending.set(id"));
         assert!(at("JSON.stringify") < at(&limit));
+    }
+
+    #[test]
+    fn shim_reports_the_scroll_position_ahead_of_each_call() {
+        let script = pywebview_shim_script();
+        let at = |needle: &str| script.find(needle).unwrap();
+        assert!(script.contains(r#"method: "save_scroll", args: [Number(window.__mdv_scroll())]"#));
+        assert!(script.contains(r#"String(method) !== "save_scroll""#));
+        // Sent before the call itself, so the host has it before the repaint.
+        assert!(at(r#"method: "save_scroll""#) < at("window.ipc.postMessage(message)"));
+        assert!(crate::page::VIEWER_JS.contains("window.__mdv_scroll = function"));
     }
 
     #[test]
