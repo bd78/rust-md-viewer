@@ -1,14 +1,29 @@
-# Golden Tests for Markdown Rendering
+# Golden tests for Markdown rendering
 
-Golden tests compare Rust's `render_markdown` output against Python-Markdown (`py-md-view` specification) across test files in `py-md-view/samples/` and custom golden fixtures.
+`tests/golden.rs` renders every `<name>.md` in this folder with `render_markdown` and compares the result with
+`<name>.html`. Only whitespace between tags is ignored (Python-Markdown and pulldown-cmark break lines differently);
+any other change in the output fails the test, which then writes the actual output under `target/tmp/golden/`.
+The fixture texts are original to this repository.
 
-## How they work
+## Where the expected HTML comes from
 
-1. Python-Markdown renders the `.md` source files using the exact same configuration (`extra`, `toc`, `sane_lists`, `admonition`, mermaid extension, codehilite).
-2. The Rust golden test suite (`tests/golden.rs`) runs `render_markdown` on the same `.md` inputs and compares the resulting HTML against expected output (or Python's output).
-3. Minor normalization (whitespace collapsing, attribute ordering) is applied to prevent spurious failures from insignificant formatting differences.
+These match py-md-view exactly; their `.html` is the output of py-md-view's `render_markdown` (Python-Markdown
+3.11.3, Pygments 2.21.0):
 
-To generate or update golden expectation files from Python:
-```bash
-python -I -c "import sys, pathlib; sys.path.insert(0, r'E:\dev\perso\py-md-view'); import md_view.markdown_render as mr; p = pathlib.Path(r'E:\dev\perso\py-md-view\samples\demo.md'); body, toc = mr.render_markdown(p.read_text('utf-8')); print(body)"
-```
+- `abbreviations`, `admonitions`, `headings`, `inline`, `mermaid`, `tasks`
+
+These are the port's own output, because it knowingly differs from py-md-view:
+
+- `code-highlight`: syntect's scope classes instead of Pygments' token classes.
+- `code-plain`: `"` inside code is escaped as `&quot;` (the browser shows the same text).
+- `footnotes`: pulldown-cmark's footnote markup, not Python-Markdown's `div.footnote` list with back links.
+- `raw-html`: a raw `<meta>` line is not wrapped in `<p>` as Python-Markdown does.
+- `tables`: `style="text-align: left"` without Python-Markdown's trailing `;`.
+
+When the port closes one of these gaps, regenerate that file from Python and move it to the first list.
+
+## Regenerating from py-md-view
+
+From a checkout of py-md-view with its virtual environment, write a small script that imports
+`md_view.markdown_render.render_markdown`, renders each `.md` here and writes `body + "\n"` with LF line endings to
+the matching `.html`. Run it with `python -I`, and add the py-md-view folder to `sys.path` inside the script.
