@@ -14,8 +14,8 @@ A read-only desktop viewer for Markdown, Mermaid, CSV, SVG, and images. This is 
 cargo run -- <file_or_folder>
 ```
 
-`--fetch-assets` is not implemented yet: it prints a message and exits with an error. `--no-watch` and
-`--no-mermaid` are accepted with a warning and have no effect yet.
+`--fetch-assets` is not implemented yet: it prints a message and exits with an error. `--no-mermaid` is accepted
+with a warning and has no effect yet.
 
 ### Tabs and single instance
 

@@ -144,21 +144,31 @@ impl Refusal {
     }
 }
 
-/// The real path of `requested`, opened, when it may be served: not a network path (checked
-/// before anything touches the file system, so no sign-in is sent), under the real `root` as
+/// The real path of `requested`, opened, when it may be served: under the real `root` as
 /// written and with no `..`, still under it once its links are followed (so a symlink out of
-/// it is refused), and a regular file. Links are followed by `resolve`, one hop at a time, so
-/// a link to a share is refused before anything touches the share. The file type is checked
-/// again on the handle, so a file swapped in after the path checks is not what gets read.
+/// it is refused), and a regular file.
+///
+/// A network path is served only under a `root` on the network, which is the folder of a
+/// document the reader opened there (a mapped drive canonicalises to `\\server\share`), so
+/// that share is already signed in to. Anywhere else it is refused from the text alone,
+/// before anything touches the file system, so no sign-in is sent. Under a local root, links
+/// are followed by `resolve`, one hop at a time, so a link to a share is refused before
+/// anything touches the share. The file type is checked again on the handle, so a file
+/// swapped in after the path checks is not what gets read.
 // shortcut: a folder swapped for a link between `resolve` and the open is still followed;
 // closing that needs a root-confined open (openat with O_NOFOLLOW per component), not in std.
 pub fn served_file(requested: &Path, root: &Path) -> Result<(PathBuf, File), Refusal> {
-    if is_network_path(requested) || is_network_path(root) {
+    let on_share = is_network_path(root);
+    if is_network_path(requested) != on_share {
         return Err(Refusal::Forbidden);
     }
-    let root = resolve(root)
-        .filter(|r| !is_network_path(r))
-        .ok_or(Refusal::Forbidden)?;
+    let root = if on_share {
+        root.to_path_buf()
+    } else {
+        resolve(root)
+            .filter(|r| !is_network_path(r))
+            .ok_or(Refusal::Forbidden)?
+    };
     // Checked as written first, so a request cannot even learn whether a file outside exists.
     // Case-insensitive on Windows, as its volumes are; `real` below is checked exactly.
     if !crate::sidebar::is_under(requested, &root)
@@ -168,8 +178,22 @@ pub fn served_file(requested: &Path, root: &Path) -> Result<(PathBuf, File), Ref
     {
         return Err(Refusal::Forbidden);
     }
-    let real = resolve(requested).ok_or(Refusal::NotFound)?;
-    if is_network_path(&real) || !real.starts_with(&root) {
+    let (root, real) = if on_share {
+        // `resolve` leaves share paths alone: the OS follows their links here, and both sides
+        // come back in one spelling, so a link out of the opened folder fails the check below.
+        let root = dunce::canonicalize(&root).map_err(|_| Refusal::Forbidden)?;
+        (
+            root,
+            dunce::canonicalize(requested).map_err(|_| Refusal::NotFound)?,
+        )
+    } else {
+        let real = resolve(requested).ok_or(Refusal::NotFound)?;
+        if is_network_path(&real) {
+            return Err(Refusal::Forbidden);
+        }
+        (root, real)
+    };
+    if !real.starts_with(&root) {
         return Err(Refusal::Forbidden);
     }
     let regular = |meta: std::io::Result<std::fs::Metadata>| match meta {
@@ -425,6 +449,77 @@ mod tests {
             path_from_request("/file///zeus/share/x.png").map(|p| is_network_path(&p)),
             Some(true)
         );
+    }
+
+    /// A document opened from a mapped drive canonicalises to `\\server\share\…`: its pictures
+    /// are served. `\\?\C:\…` takes the same path through the code without a real share.
+    #[cfg(windows)]
+    #[test]
+    fn serves_pictures_under_an_opened_document_on_a_share() {
+        let (_dir, root) = setup();
+        let served_file = |p: &Path, root: &Path| served_file(p, root).map(|(real, _)| real);
+        let share = PathBuf::from(format!(r"\\?\{}", root.display()));
+        assert!(is_network_path(&share));
+        assert_eq!(
+            served_file(&share.join("img").join("x.png"), &share),
+            Ok(root.join("img").join("x.png"))
+        );
+        assert!(served_file_in(
+            &share.join("img").join("x.png"),
+            std::slice::from_ref(&share)
+        )
+        .is_ok());
+        assert_eq!(
+            served_file(&share.join("none.png"), &share),
+            Err(Refusal::NotFound)
+        );
+        assert_eq!(
+            served_file(&share.join("img"), &share),
+            Err(Refusal::Forbidden)
+        );
+        // The other checks still hold on a share.
+        let escape = share.join("..").join("secret.txt");
+        assert_eq!(served_file(&escape, &share), Err(Refusal::Forbidden));
+        let outside = share.parent().unwrap().join("secret.txt");
+        assert_eq!(served_file(&outside, &share), Err(Refusal::Forbidden));
+        // A share path is never served from a local root, nor a local path from a share root.
+        assert_eq!(
+            served_file(&share.join("img").join("x.png"), &root),
+            Err(Refusal::Forbidden)
+        );
+        assert_eq!(
+            served_file(&root.join("img").join("x.png"), &share),
+            Err(Refusal::Forbidden)
+        );
+        // A link out of the opened folder is refused once the OS has followed it.
+        let link = root.join("out.txt");
+        if std::os::windows::fs::symlink_file(root.parent().unwrap().join("secret.txt"), &link)
+            .is_err()
+        {
+            eprintln!("symlink not permitted here; skipped");
+            return;
+        }
+        assert_eq!(
+            served_file(&share.join("out.txt"), &share),
+            Err(Refusal::Forbidden)
+        );
+    }
+
+    /// Refused from the text alone: nothing here may touch zeus or hermes.
+    #[cfg(windows)]
+    #[test]
+    fn refuses_share_paths_outside_the_opened_folder_without_touching_them() {
+        let served_file = |p: &str| {
+            served_file(Path::new(p), Path::new(r"\\zeus\share\docs")).map(|(real, _)| real)
+        };
+        for p in [
+            r"\\zeus\share\secret.png",
+            r"\\zeus\share\docs\..\secret.png",
+            r"\\hermes\share\docs\x.png",
+            r"\\zeus\share\docsx\x.png",
+        ] {
+            assert_eq!(served_file(p), Err(Refusal::Forbidden), "{p}");
+        }
     }
 
     #[cfg(unix)]

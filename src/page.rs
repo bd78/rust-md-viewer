@@ -750,7 +750,12 @@ mod tests {
     fn find_query_and_paths_cannot_close_the_config_script() {
         let hostile = "/home/me/</script><meta http-equiv=refresh content=0;url=x>&/notes.md";
         let sidebar = Sidebar {
-            docs: build_doc_tree(&[PathBuf::from(hostile)], 0, &HashSet::new()),
+            docs: build_doc_tree(
+                &[PathBuf::from(hostile)],
+                0,
+                &HashSet::new(),
+                &HashSet::new(),
+            ),
             ..Sidebar::default()
         };
         for query in ["</script><b>x</b>", "<!--<script></script>"] {

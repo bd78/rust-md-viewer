@@ -151,13 +151,12 @@ where
 /// Options that parse but have no effect yet, each with whether it stops the program.
 ///
 /// `--fetch-assets` is a whole command that would otherwise open a window instead, so it stops.
-/// `--no-watch` and `--no-mermaid` ask for what is harmless to ignore (nothing is watched,
-/// diagrams still render), so they only warn. `--force` only means something with
+/// `--no-mermaid` asks for what is harmless to ignore (diagrams still render), so it only warns.
+/// `--force` only means something with
 /// `--fetch-assets`, as in Python.
 pub fn not_implemented(args: &Args) -> Vec<(&'static str, bool)> {
     [
         (args.fetch_assets, "--fetch-assets", true),
-        (args.no_watch, "--no-watch", false),
         (args.no_mermaid, "--no-mermaid", false),
     ]
     .into_iter()
@@ -243,21 +242,17 @@ mod tests {
     fn reports_options_that_do_nothing_yet() {
         let none = parse_args(["a.md", "--dark", "--debug"]).unwrap();
         assert!(not_implemented(&none).is_empty());
-        for (flag, stops) in [
-            ("--fetch-assets", true),
-            ("--no-watch", false),
-            ("--no-mermaid", false),
-        ] {
+        for (flag, stops) in [("--fetch-assets", true), ("--no-mermaid", false)] {
             let args = parse_args([flag]).unwrap();
             assert_eq!(not_implemented(&args), vec![(flag, stops)], "{flag}");
         }
-        let both = parse_args(["--no-watch", "--fetch-assets"]).unwrap();
+        let both = parse_args(["--no-mermaid", "--fetch-assets"]).unwrap();
         assert_eq!(
             not_implemented(&both),
-            vec![("--fetch-assets", true), ("--no-watch", false)]
+            vec![("--fetch-assets", true), ("--no-mermaid", false)]
         );
         // Implemented now: no warning.
-        for flag in ["--register", "--unregister", "--new-window"] {
+        for flag in ["--register", "--unregister", "--new-window", "--no-watch"] {
             assert!(
                 not_implemented(&parse_args([flag]).unwrap()).is_empty(),
                 "{flag}"

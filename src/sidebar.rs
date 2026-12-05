@@ -6,7 +6,10 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
 
+use crate::cache::Lru;
 use crate::config::is_viewable_ext;
 use crate::documents::suffix;
 
@@ -78,10 +81,35 @@ fn is_hidden(entry: &fs::DirEntry, name: &str) -> bool {
     false
 }
 
+/// Listings keyed by folder and its modification time (trees.py's `_DIR_CACHE`): every page
+/// re-lists every expanded folder, and one whose time has not moved holds the same entries.
+static DIR_CACHE: Mutex<Lru<(PathBuf, SystemTime), Listing>> = Mutex::new(Lru::new(128));
+
+/// A folder's entries and how many more there were.
+type Listing = (Vec<FsNode>, usize);
+
 /// Sub-folders and viewable files of `dir` (folders first, each sorted by name ignoring case),
 /// at most TREE_CHILD_LIMIT, plus how many more there were. Fails when `dir` cannot be read
 /// or the listing stops part-way. Symlinks are not followed, as trees.py does.
 pub fn dir_entries(dir: &Path) -> std::io::Result<(Vec<FsNode>, usize)> {
+    let key = fs::metadata(dir)
+        .and_then(|m| m.modified())
+        .ok()
+        .map(|t| (dir.to_path_buf(), t));
+    if let Some(key) = &key {
+        if let Some(hit) = DIR_CACHE.lock().ok().and_then(|mut c| c.get(key)) {
+            return Ok(hit);
+        }
+    }
+    // A failed listing is not kept: the folder may become readable.
+    let listing = scan_dir(dir)?;
+    if let (Some(key), Ok(mut cache)) = (key, DIR_CACHE.lock()) {
+        cache.put(key, listing.clone());
+    }
+    Ok(listing)
+}
+
+fn scan_dir(dir: &Path) -> std::io::Result<(Vec<FsNode>, usize)> {
     let mut dirs = Vec::new();
     let mut files = Vec::new();
     for item in fs::read_dir(dir)? {
@@ -248,6 +276,9 @@ pub struct DocNode {
     pub open: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub is_root: bool,
+    /// Changed on disk since its tab was last shown: the row shows a dot.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
     pub children: Vec<DocNode>,
 }
 
@@ -261,6 +292,7 @@ impl DocNode {
             active: false,
             open: true,
             is_root: false,
+            stale: false,
             children: Vec::new(),
         }
     }
@@ -271,11 +303,13 @@ const MAX_DOC_TREE_DEPTH: usize = 64;
 
 /// The open documents arranged by their folders, as trees.py's `build_doc_tree`: one root per
 /// drive (the deepest folder holding all its documents), only folders that hold a document, and
-/// chains of single sub-folders folded into one row. Folders in `collapsed` start closed: the
-/// page is rebuilt on every navigation, so that state is applied here.
+/// chains of single sub-folders folded into one row. Documents in `stale` changed on disk since
+/// they were shown. Folders in `collapsed` start closed: the page is rebuilt on every
+/// navigation, so that state is applied here.
 pub fn build_doc_tree(
     docs: &[PathBuf],
     active: usize,
+    stale: &HashSet<PathBuf>,
     collapsed: &HashSet<PathBuf>,
 ) -> Vec<DocNode> {
     // Grouped by drive (or "/"): documents on different drives share no folder.
@@ -324,6 +358,7 @@ pub fn build_doc_tree(
                 active: index == active,
                 open: false,
                 is_root: false,
+                stale: stale.contains(path),
                 children: Vec::new(),
             };
             // Capped, so the recursive insert, sort and fold stay shallow; deeper documents sit
@@ -422,6 +457,44 @@ mod tests {
         assert!(dir_entries(&tmp.path().join("missing")).is_err());
     }
 
+    /// Sets a folder's modification time.
+    fn touch_dir(dir: &Path, time: SystemTime) {
+        let mut open = fs::OpenOptions::new();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_FLAG_BACKUP_SEMANTICS: needed to open a folder.
+            open.write(true).custom_flags(0x0200_0000);
+        }
+        #[cfg(not(windows))]
+        open.read(true);
+        open.open(dir).unwrap().set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn dir_entries_are_cached_until_the_folder_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("a.md"), b"x").unwrap();
+        let names = || -> Vec<String> {
+            dir_entries(dir)
+                .unwrap()
+                .0
+                .into_iter()
+                .map(|n| n.name)
+                .collect()
+        };
+        let then = fs::metadata(dir).unwrap().modified().unwrap();
+        assert_eq!(names(), ["a.md"]);
+        // Same folder time: served from the cache, without the new file.
+        std::fs::write(dir.join("b.md"), b"x").unwrap();
+        touch_dir(dir, then);
+        assert_eq!(names(), ["a.md"]);
+        // A new time lists again.
+        touch_dir(dir, then + std::time::Duration::from_secs(5));
+        assert_eq!(names(), ["a.md", "b.md"]);
+    }
+
     #[test]
     fn dir_entries_caps_long_listings() {
         let tmp = tempfile::tempdir().unwrap();
@@ -472,7 +545,7 @@ mod tests {
             base.join("a").join("b").join("c").join("two.md"),
             base.join("d").join("three.md"),
         ];
-        let tree = build_doc_tree(&docs, 2, &HashSet::new());
+        let tree = build_doc_tree(&docs, 2, &HashSet::new(), &HashSet::new());
         assert_eq!(tree.len(), 1);
         let root = &tree[0];
         assert!(root.is_root && root.open);
@@ -484,7 +557,7 @@ mod tests {
         assert_eq!(abc.children.len(), 2);
         assert!(abc.children[1].active && abc.children[1].tab == Some(2));
         assert_eq!(root.children[2].tab, Some(0));
-        assert!(build_doc_tree(&[], 0, &HashSet::new()).is_empty());
+        assert!(build_doc_tree(&[], 0, &HashSet::new(), &HashSet::new()).is_empty());
     }
 
     #[test]
@@ -492,7 +565,7 @@ mod tests {
         let docs = vec![PathBuf::from("/w/d/x.md"), PathBuf::from("/w/y.md")];
         let d = PathBuf::from("/w").join("d");
         let collapsed: HashSet<PathBuf> = [d.clone()].into();
-        let tree = build_doc_tree(&docs, 1, &collapsed);
+        let tree = build_doc_tree(&docs, 1, &HashSet::new(), &collapsed);
         let json = serde_json::to_value(&tree).unwrap();
         let root = &json[0];
         assert_eq!(
@@ -533,7 +606,12 @@ mod tests {
             deep.push("d");
         }
         deep.push("leaf.md");
-        let tree = build_doc_tree(&[PathBuf::from("/w/top.md"), deep], 1, &HashSet::new());
+        let tree = build_doc_tree(
+            &[PathBuf::from("/w/top.md"), deep],
+            1,
+            &HashSet::new(),
+            &HashSet::new(),
+        );
         let mut node = &tree[0];
         let mut levels = 0;
         while let Some(dir) = node.children.iter().find(|c| c.is_dir) {
