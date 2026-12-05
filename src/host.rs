@@ -31,7 +31,7 @@ use crate::links::is_network_path;
 use crate::page::{render_document, render_error, render_welcome, token, Sidebar, TabInfo, View};
 use crate::security::{
     content_type, is_our_page, local_path_from_href, page_number, page_url, path_from_request,
-    read_capped, served_file_in, Refusal, MAX_SERVED_BYTES, SCHEME,
+    read_capped, served_file_in, Refusal, MAX_SERVED_BYTES, MERMAID_PATH, SCHEME,
 };
 use crate::sidebar::{
     build_doc_tree, build_fs_tree, dir_entries, filesystem_roots, is_under, node_key, same_path,
@@ -810,6 +810,13 @@ fn serve(state: &Mutex<State>, request_path: &str) -> Response<Cow<'static, [u8]
             .map(|s| s.page.clone().into_bytes());
         return match page {
             Some(html) => respond(200, "text/html; charset=utf-8", html),
+            None => refused(Refusal::NotFound),
+        };
+    }
+    if request_path == MERMAID_PATH {
+        // Read and hash-checked again here, so a copy swapped after the page was built is refused.
+        return match crate::assets::mermaid_script() {
+            Some(js) => respond(200, "text/javascript; charset=utf-8", js),
             None => refused(Refusal::NotFound),
         };
     }

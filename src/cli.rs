@@ -152,8 +152,9 @@ where
 ///
 /// `--register`, `--unregister` and `--fetch-assets` are whole commands that would otherwise
 /// open a window instead, so they stop. `--no-watch`, `--no-mermaid` and `--new-window` ask for
-/// what already happens (nothing is watched, mermaid is never loaded, every launch is its own
-/// window), so they only warn. `--force` only means something with `--fetch-assets`, as in Python.
+/// what is harmless to ignore or already happens (nothing is watched, diagrams still render,
+/// every launch is its own window), so they only warn. `--force` only means something with
+/// `--fetch-assets`, as in Python.
 pub fn not_implemented(args: &Args) -> Vec<(&'static str, bool)> {
     [
         (args.register, "--register", true),
