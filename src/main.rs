@@ -12,6 +12,7 @@
     clippy::unreachable
 )]
 
+use md_view::association::{register_command, unregister_command, Outcome};
 use md_view::cli::{not_implemented, parse_args};
 use md_view::config::{data_dir, APP_NAME};
 use md_view::host::run_host;
@@ -105,6 +106,19 @@ fn main() -> ExitCode {
     if parsed.version {
         report(&format!("md-view {}", env!("CARGO_PKG_VERSION")), false);
         return ExitCode::SUCCESS;
+    }
+
+    // Like Python, these commands run instead of the window.
+    let command = if parsed.register {
+        Some(register_command())
+    } else if parsed.unregister {
+        Some(unregister_command())
+    } else {
+        None
+    };
+    if let Some(Outcome { text, code }) = command {
+        report(&text, code != 0);
+        return ExitCode::from(code);
     }
 
     let missing = not_implemented(&parsed);

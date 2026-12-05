@@ -14,8 +14,8 @@ A read-only desktop viewer for Markdown, Mermaid, CSV, SVG, and images. This is 
 cargo run -- <file_or_folder>
 ```
 
-`--register`, `--unregister` and `--fetch-assets` are not implemented yet: they print a message and exit with an
-error. `--no-watch` and `--no-mermaid` are accepted with a warning and have no effect yet.
+`--fetch-assets` is not implemented yet: it prints a message and exits with an error. `--no-watch` and
+`--no-mermaid` are accepted with a warning and have no effect yet.
 
 ### Tabs and single instance
 
@@ -24,6 +24,24 @@ instead of starting a second window. Launches that start together (several files
 window: a lock file, `instance.lock`, lets only one of them become the window. The running window is found through a
 loopback port recorded in `instance.json` in the per-user data folder (`%LOCALAPPDATA%\md-view` on Windows), guarded
 by a per-session token so nothing else on the machine can drive it. Pass `--new-window` to get a separate window.
+
+## File associations (Windows)
+
+```powershell
+md-view --register     # HKCU only, no administrator rights needed
+md-view --unregister
+```
+
+`--register` makes md-view the default handler for `.md`, `.markdown`, `.mdown`, `.mkd`, `.mkdn`, `.mdtext`, `.mmd`
+and `.mermaid`, and adds a **"View with md-view"** right-click entry for those plus every supported image type. Image
+defaults are left alone. The registry stores the absolute path of the program: re-run `--register` after moving it.
+Explorer may show the change only after you sign out and back in.
+
+If Windows still opens another app for `.md` afterwards, that extension already has a saved *UserChoice*, which only
+you can change: right-click a file, **Open with**, **Choose another app**, md-view, **Always**.
+
+`--unregister` removes all of it; an extension's default is reset only while it still points at md-view. On Linux and
+macOS both options print a message and exit with status 2.
 
 ## Running Tests & Checks
 

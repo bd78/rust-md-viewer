@@ -150,14 +150,12 @@ where
 
 /// Options that parse but have no effect yet, each with whether it stops the program.
 ///
-/// `--register`, `--unregister` and `--fetch-assets` are whole commands that would otherwise
-/// open a window instead, so they stop. `--no-watch` and `--no-mermaid` ask for what is
-/// harmless to ignore (nothing is watched, diagrams still render), so they only warn. `--force`
-/// only means something with `--fetch-assets`, as in Python.
+/// `--fetch-assets` is a whole command that would otherwise open a window instead, so it stops.
+/// `--no-watch` and `--no-mermaid` ask for what is harmless to ignore (nothing is watched,
+/// diagrams still render), so they only warn. `--force` only means something with
+/// `--fetch-assets`, as in Python.
 pub fn not_implemented(args: &Args) -> Vec<(&'static str, bool)> {
     [
-        (args.register, "--register", true),
-        (args.unregister, "--unregister", true),
         (args.fetch_assets, "--fetch-assets", true),
         (args.no_watch, "--no-watch", false),
         (args.no_mermaid, "--no-mermaid", false),
@@ -246,8 +244,6 @@ mod tests {
         let none = parse_args(["a.md", "--dark", "--debug"]).unwrap();
         assert!(not_implemented(&none).is_empty());
         for (flag, stops) in [
-            ("--register", true),
-            ("--unregister", true),
             ("--fetch-assets", true),
             ("--no-watch", false),
             ("--no-mermaid", false),
@@ -255,12 +251,17 @@ mod tests {
             let args = parse_args([flag]).unwrap();
             assert_eq!(not_implemented(&args), vec![(flag, stops)], "{flag}");
         }
-        let both = parse_args(["--no-watch", "--register"]).unwrap();
+        let both = parse_args(["--no-watch", "--fetch-assets"]).unwrap();
         assert_eq!(
             not_implemented(&both),
-            vec![("--register", true), ("--no-watch", false)]
+            vec![("--fetch-assets", true), ("--no-watch", false)]
         );
         // Implemented now: no warning.
-        assert!(not_implemented(&parse_args(["--new-window"]).unwrap()).is_empty());
+        for flag in ["--register", "--unregister", "--new-window"] {
+            assert!(
+                not_implemented(&parse_args([flag]).unwrap()).is_empty(),
+                "{flag}"
+            );
+        }
     }
 }
