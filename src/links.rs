@@ -476,7 +476,8 @@ mod link_action_tests {
             classify_href("https://example.com", tmp.path()),
             LinkAction::OpenBrowser("https://example.com".to_string())
         );
-        let md_path = tmp.path().join("doc.md");
+        // classify_href canonicalizes the existing part of the path (8.3 names on Windows).
+        let md_path = dunce::canonicalize(tmp.path()).unwrap().join("doc.md");
         assert_eq!(
             classify_href("doc.md", tmp.path()),
             LinkAction::OpenTab(md_path)
