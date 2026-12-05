@@ -6,7 +6,10 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
 
+use crate::cache::Lru;
 use crate::config::is_viewable_ext;
 use crate::documents::suffix;
 
@@ -78,10 +81,35 @@ fn is_hidden(entry: &fs::DirEntry, name: &str) -> bool {
     false
 }
 
+/// Listings keyed by folder and its modification time (trees.py's `_DIR_CACHE`): every page
+/// re-lists every expanded folder, and one whose time has not moved holds the same entries.
+static DIR_CACHE: Mutex<Lru<(PathBuf, SystemTime), Listing>> = Mutex::new(Lru::new(128));
+
+/// A folder's entries and how many more there were.
+type Listing = (Vec<FsNode>, usize);
+
 /// Sub-folders and viewable files of `dir` (folders first, each sorted by name ignoring case),
 /// at most TREE_CHILD_LIMIT, plus how many more there were. Fails when `dir` cannot be read
 /// or the listing stops part-way. Symlinks are not followed, as trees.py does.
 pub fn dir_entries(dir: &Path) -> std::io::Result<(Vec<FsNode>, usize)> {
+    let key = fs::metadata(dir)
+        .and_then(|m| m.modified())
+        .ok()
+        .map(|t| (dir.to_path_buf(), t));
+    if let Some(key) = &key {
+        if let Some(hit) = DIR_CACHE.lock().ok().and_then(|mut c| c.get(key)) {
+            return Ok(hit);
+        }
+    }
+    // A failed listing is not kept: the folder may become readable.
+    let listing = scan_dir(dir)?;
+    if let (Some(key), Ok(mut cache)) = (key, DIR_CACHE.lock()) {
+        cache.put(key, listing.clone());
+    }
+    Ok(listing)
+}
+
+fn scan_dir(dir: &Path) -> std::io::Result<(Vec<FsNode>, usize)> {
     let mut dirs = Vec::new();
     let mut files = Vec::new();
     for item in fs::read_dir(dir)? {
@@ -420,6 +448,44 @@ mod tests {
             json!({"name": "zdir", "path": tmp.path().join("zdir").to_string_lossy(), "dir": true})
         );
         assert!(dir_entries(&tmp.path().join("missing")).is_err());
+    }
+
+    /// Sets a folder's modification time.
+    fn touch_dir(dir: &Path, time: SystemTime) {
+        let mut open = fs::OpenOptions::new();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_FLAG_BACKUP_SEMANTICS: needed to open a folder.
+            open.write(true).custom_flags(0x0200_0000);
+        }
+        #[cfg(not(windows))]
+        open.read(true);
+        open.open(dir).unwrap().set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn dir_entries_are_cached_until_the_folder_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("a.md"), b"x").unwrap();
+        let names = || -> Vec<String> {
+            dir_entries(dir)
+                .unwrap()
+                .0
+                .into_iter()
+                .map(|n| n.name)
+                .collect()
+        };
+        let then = fs::metadata(dir).unwrap().modified().unwrap();
+        assert_eq!(names(), ["a.md"]);
+        // Same folder time: served from the cache, without the new file.
+        std::fs::write(dir.join("b.md"), b"x").unwrap();
+        touch_dir(dir, then);
+        assert_eq!(names(), ["a.md"]);
+        // A new time lists again.
+        touch_dir(dir, then + std::time::Duration::from_secs(5));
+        assert_eq!(names(), ["a.md", "b.md"]);
     }
 
     #[test]

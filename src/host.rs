@@ -21,6 +21,7 @@ use wry::http::{header, Request, Response};
 use wry::{RequestAsyncResponder, WebViewBuilder};
 
 use crate::bridge::{key_matches, parse_message, pywebview_shim_script, reply_script, IpcMessage};
+use crate::cache::Lru;
 use crate::cli::Args;
 use crate::config::{
     is_viewable_ext, load_prefs, prefs_path, resolve_csv_aligned, resolve_font, resolve_style,
@@ -38,7 +39,8 @@ use crate::sidebar::{
     FsNode, KEY_SEP,
 };
 use crate::tabs::History;
-use crate::viewer::document_parts;
+use crate::viewer::{document_parts, DocParts};
+use crate::watcher::FileState;
 
 #[derive(Debug, PartialEq)]
 pub enum UiEvent {
@@ -102,7 +104,13 @@ struct State {
     ask: fn(&str) -> bool,
     /// The file dialog: chosen paths, starting in the given folder.
     pick: fn(Option<&Path>) -> Vec<PathBuf>,
+    /// Rendered documents by path, modification time, length and CSV alignment
+    /// (documents.py's `_DOC_CACHE`): a tab switch or a sidebar change does not read again.
+    docs_cache: Lru<(PathBuf, FileState, bool), Arc<DocParts>>,
 }
+
+/// Rendered documents kept, as documents.py's `_DOC_CACHE_LIMIT`.
+const DOC_CACHE_LIMIT: usize = 32;
 
 fn canon(path: &Path) -> PathBuf {
     dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
@@ -188,6 +196,7 @@ impl State {
             last_tab_id: 0,
             ask: |_| false,
             pick: |_| Vec::new(),
+            docs_cache: Lru::new(DOC_CACHE_LIMIT),
         }
     }
 
@@ -309,9 +318,41 @@ impl State {
         }
     }
 
+    /// The parts of the document at `path` (a regular file), from the cache when the file has
+    /// not changed since (documents.py's `document_parts`).
+    fn parts(&mut self, path: &Path) -> std::io::Result<Arc<DocParts>> {
+        // Taken before the read: a change during it gives the next paint another key.
+        let key = (path.to_path_buf(), FileState::inspect(path), self.csv_align);
+        if let Some(hit) = self.docs_cache.get(&key) {
+            return Ok(hit);
+        }
+        let parts = Arc::new(document_parts(path, self.csv_align)?);
+        // Without a modification time a change could not be seen: nothing is kept.
+        if key.1.modified.is_some() {
+            self.docs_cache.put(key, Arc::clone(&parts));
+        }
+        Ok(parts)
+    }
+
     /// The page for the active tab (app.py's `_page_for`). Never fails: a bad document gets
     /// an error page.
-    fn page_for(&self) -> String {
+    fn page_for(&mut self) -> String {
+        let loaded = self.current().cloned().map(|path| {
+            let shown = path.display().to_string();
+            let parts = match std::fs::metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Err(("File not found", shown))
+                }
+                Err(e) => Err(("Cannot read this file", e.to_string())),
+                Ok(m) if m.is_dir() => Err(("That is a folder", shown)),
+                // Reading a FIFO or a device would block forever.
+                Ok(m) if !m.is_file() => Err(("Not a regular file", shown)),
+                Ok(_) => self
+                    .parts(&path)
+                    .map_err(|e| ("Cannot read this file", e.to_string())),
+            };
+            (path, parts)
+        });
         let tabs = self.tab_infos();
         let sidebar = self.sidebar();
         let view = View {
@@ -327,22 +368,10 @@ impl State {
             csv_align: self.csv_align,
             find_query: &self.find_query,
         };
-        let Some(path) = self.current() else {
-            return render_welcome(&view);
-        };
-        let shown = path.display().to_string();
-        match std::fs::metadata(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                render_error("File not found", &shown, &view)
-            }
-            Err(e) => render_error("Cannot read this file", &e.to_string(), &view),
-            Ok(m) if m.is_dir() => render_error("That is a folder", &shown, &view),
-            // Reading a FIFO or a device would block forever.
-            Ok(m) if !m.is_file() => render_error("Not a regular file", &shown, &view),
-            Ok(_) => match document_parts(path, self.csv_align) {
-                Ok(parts) => render_document(path, &parts, &view),
-                Err(e) => render_error("Cannot read this file", &e.to_string(), &view),
-            },
+        match loaded {
+            None => render_welcome(&view),
+            Some((path, Ok(parts))) => render_document(&path, &parts, &view),
+            Some((_, Err((title, message)))) => render_error(title, &message, &view),
         }
     }
 
@@ -607,7 +636,14 @@ fn handle_call(
     match method {
         "go_back" | "go_forward" => Ok((Value::Null, s.go(method == "go_back"))),
         "mermaid_missing" => Err(format!("{method}: not implemented yet")),
-        "refresh" => Ok((Value::Null, Some(s.paint()))),
+        "refresh" => {
+            // Rebuilt from disk, as app.py's `refresh`: the cache key can miss an edit that
+            // kept the time and the length.
+            if let Some(path) = s.current().cloned() {
+                s.docs_cache.retain(|(p, _, _)| *p != path);
+            }
+            Ok((Value::Null, Some(s.paint())))
+        }
         "save_scroll" => {
             let fraction = opt(args, 0)
                 .and_then(Value::as_f64)
@@ -1292,6 +1328,61 @@ mod tests {
         call(&mut s, "save_scroll", json!([0.5])).unwrap();
         call(&mut s, "toggle_csv_align", json!([])).unwrap();
         assert_eq!(page_scroll(&s), json!(0.5));
+    }
+
+    /// Writes `text` to `path` and gives it the modification time `time`.
+    fn write_at(path: &Path, text: &str, time: std::time::SystemTime) {
+        std::fs::write(path, text).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+
+    #[test]
+    fn documents_are_rendered_again_only_when_they_change_like_documents_py() {
+        let (_dir, p) = files(&["a.md", "b.md"]);
+        let t0 = std::fs::metadata(&p[0]).unwrap().modified().unwrap();
+        let mut s = state();
+        write_at(&p[0], "aaaa", t0);
+        s.open_tab(&p[0]);
+        assert!(s.page.contains("aaaa"));
+        // Same time and length: a tab switch serves the cached page, not the file.
+        write_at(&p[0], "bbbb", t0);
+        s.open_tab(&p[1]);
+        call(&mut s, "select_tab", json!([0])).unwrap();
+        assert!(s.page.contains("aaaa"));
+        // A new length reads again.
+        write_at(&p[0], "ccccc", t0);
+        call(&mut s, "select_tab", json!([1])).unwrap();
+        call(&mut s, "select_tab", json!([0])).unwrap();
+        assert!(s.page.contains("ccccc"));
+        // So does a new time.
+        let t1 = t0 + std::time::Duration::from_secs(5);
+        write_at(&p[0], "ddddd", t1);
+        call(&mut s, "select_tab", json!([1])).unwrap();
+        call(&mut s, "select_tab", json!([0])).unwrap();
+        assert!(s.page.contains("ddddd"));
+        // Reload always reads from disk.
+        write_at(&p[0], "eeeee", t1);
+        call(&mut s, "select_tab", json!([1])).unwrap();
+        call(&mut s, "select_tab", json!([0])).unwrap();
+        assert!(s.page.contains("ddddd"));
+        call(&mut s, "refresh", json!([])).unwrap();
+        assert!(s.page.contains("eeeee"));
+        // Bounded: one entry per (file, time, length, alignment), at most DOC_CACHE_LIMIT.
+        assert_eq!(s.docs_cache.len(), 2);
+        let names: Vec<String> = (0..DOC_CACHE_LIMIT + 5)
+            .map(|i| format!("{i}.md"))
+            .collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (_more, many) = files(&names);
+        for path in &many {
+            s.open_tab(path);
+        }
+        assert_eq!(s.docs_cache.len(), DOC_CACHE_LIMIT);
     }
 
     #[test]
