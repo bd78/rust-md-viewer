@@ -7,10 +7,10 @@ fn normalise(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html.trim();
     let mut in_pre = 0usize;
-    while let Some(gt) = rest.find('>') {
+    while let Some(gt) = tag_end(rest) {
         let segment = &rest[..=gt];
         out.push_str(segment);
-        let tag = segment[segment.rfind('<').unwrap_or(0)..].to_ascii_lowercase();
+        let tag = segment[segment.find('<').unwrap_or(0)..].to_ascii_lowercase();
         let named = |prefix: &str| {
             tag.strip_prefix(prefix)
                 .is_some_and(|t| t.starts_with(['>', ' ', '\t', '\n']))
@@ -30,6 +30,22 @@ fn normalise(html: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Where the next tag ends: its `>`, not one inside a quoted attribute value.
+fn tag_end(html: &str) -> Option<usize> {
+    let start = html.find('<')?;
+    let mut quote = None;
+    for (i, c) in html[start..].char_indices() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '>') => return Some(start + i),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Every `tests/golden/<name>.md` renders to `tests/golden/<name>.html` (see `tests/golden/README`).
@@ -77,6 +93,16 @@ fn normaliser_ignores_only_whitespace_between_tags() {
     assert_ne!(
         normalise("<pre><code><span>a</span>\n    <span>b</span></code></pre>"),
         normalise("<pre><code><span>a</span>\n<span>b</span></code></pre>")
+    );
+    // A `>` inside an attribute value does not end the tag.
+    assert_ne!(
+        normalise("<p title=\"a> <b\">x</p>"),
+        normalise("<p title=\"a><b\">x</p>")
+    );
+    // A `</pre>` inside an attribute value does not end the block.
+    assert_ne!(
+        normalise("<pre><span title=\"</pre>\">a</span>    <span>b</span></pre>"),
+        normalise("<pre><span title=\"</pre>\">a</span><span>b</span></pre>")
     );
     assert_eq!(
         normalise("<pre class=\"x\">a\n <b>c</b></pre>\n<p>d</p>"),
