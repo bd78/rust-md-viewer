@@ -445,7 +445,8 @@ fn opens_html_block(line: &str) -> Option<&'static [&'static str]> {
         Some(&["-->"])
     } else if head.starts_with(b"<?") {
         Some(&["?>"])
-    } else if head.starts_with(b"<![cdata[") {
+    } else if rest.starts_with("<![CDATA[") {
+        // Upper case only, unlike the tag names above (CommonMark).
         Some(&["]]>"])
     } else if head.get(..2) == Some(b"<!") && head.get(2).is_some_and(u8::is_ascii_alphabetic) {
         Some(&[">"])
@@ -1119,6 +1120,13 @@ mod tests {
             assert!(!body.contains("admonition"), "{md:?}: {body}");
             assert!(body.trim_end().ends_with("\n<p>A</p>"), "{md:?}: {body}");
         }
+        // CDATA opens a block in upper case only; tag names in any case.
+        let cdata = |opener: &str| {
+            render_markdown(&format!("{opener}\n!!! note\n    x\n")).contains("admonition-title")
+        };
+        assert!(!cdata("<![CDATA["));
+        assert!(cdata("<![cdata["));
+        assert!(!cdata("<PrE>"));
         // After the block ends, markers work again; a one-line block opens nothing.
         let body = render_markdown("<!-- c -->\n<pre>x</pre>\n\n!!! note\n    x\n");
         assert!(body.contains("<div class=\"admonition note\">"), "{body}");
