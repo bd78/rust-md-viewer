@@ -25,5 +25,8 @@ When the port closes one of these gaps, regenerate that file from Python and mov
 ## Regenerating from py-md-view
 
 From a checkout of py-md-view with its virtual environment, write a small script that imports
-`md_view.markdown_render.render_markdown`, renders each `.md` here and writes `body + "\n"` with LF line endings to
-the matching `.html`. Run it with `python -I`, and add the py-md-view folder to `sys.path` inside the script.
+`md_view.markdown_render.render_markdown`, renders the `.md` of each fixture in the first list above (only those:
+the others hold the port's own output on purpose) and writes `body + "\n"` with LF line endings to the matching
+`.html`. Run it with `python -I`, and add the py-md-view folder to `sys.path` inside the script. A fixture in the
+second list is regenerated with the port instead: copy the actual output the failing test writes under
+`target/tmp/golden/`, after checking the difference is intended.

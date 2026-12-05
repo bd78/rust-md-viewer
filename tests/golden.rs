@@ -2,14 +2,27 @@ use md_view::markdown_render::render_markdown;
 use std::path::Path;
 
 /// Whitespace between tags is not compared: Python-Markdown and pulldown-cmark break lines differently.
+/// Inside `<pre>` it is content (code indentation), so it is kept there.
 fn normalise(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html.trim();
+    let mut in_pre = 0usize;
     while let Some(gt) = rest.find('>') {
-        out.push_str(&rest[..=gt]);
+        let segment = &rest[..=gt];
+        out.push_str(segment);
+        let tag = segment[segment.rfind('<').unwrap_or(0)..].to_ascii_lowercase();
+        let named = |prefix: &str| {
+            tag.strip_prefix(prefix)
+                .is_some_and(|t| t.starts_with(['>', ' ', '\t', '\n']))
+        };
+        if named("<pre") {
+            in_pre += 1;
+        } else if named("</pre") {
+            in_pre = in_pre.saturating_sub(1);
+        }
         let after = &rest[gt + 1..];
         let trimmed = after.trim_start();
-        rest = if trimmed.starts_with('<') {
+        rest = if in_pre == 0 && trimmed.starts_with('<') {
             trimmed
         } else {
             after
@@ -60,6 +73,15 @@ fn normaliser_ignores_only_whitespace_between_tags() {
     assert_eq!(normalise("<p>a</p>\n\n<p>b</p>\n"), "<p>a</p><p>b</p>");
     assert_ne!(normalise("<p>a b</p>"), normalise("<p>a  b</p>"));
     assert_ne!(normalise("<p>a</p>"), normalise("<p>b</p>"));
+    // Indentation in code is content.
+    assert_ne!(
+        normalise("<pre><code><span>a</span>\n    <span>b</span></code></pre>"),
+        normalise("<pre><code><span>a</span>\n<span>b</span></code></pre>")
+    );
+    assert_eq!(
+        normalise("<pre class=\"x\">a\n <b>c</b></pre>\n<p>d</p>"),
+        "<pre class=\"x\">a\n <b>c</b></pre><p>d</p>"
+    );
 }
 
 #[test]
