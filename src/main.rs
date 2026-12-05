@@ -12,7 +12,7 @@
     clippy::unreachable
 )]
 
-use md_view::cli::parse_args;
+use md_view::cli::{not_implemented, parse_args};
 use md_view::host::run_host;
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -103,6 +103,20 @@ fn main() -> ExitCode {
     if parsed.version {
         report(&format!("md-view {}", env!("CARGO_PKG_VERSION")), false);
         return ExitCode::SUCCESS;
+    }
+
+    let missing = not_implemented(&parsed);
+    // Like Python, only the first command runs; one message, not one box per option.
+    if let Some((option, _)) = missing.iter().find(|(_, stops)| *stops) {
+        report(&format!("{option}: not implemented yet"), true);
+        return ExitCode::FAILURE;
+    }
+    for (option, _) in missing {
+        // A warning only, never a message box: what the option asks for already happens.
+        write_line(
+            &mut io::stderr(),
+            &format!("{option}: not implemented yet, ignored"),
+        );
     }
 
     match run_host(parsed) {
