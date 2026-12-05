@@ -9,6 +9,6 @@
 - File modification watcher with stability debounce & stale tab marking (T4.3): done (PR #40)
 - Link classification & network/UNC path confirmation prompts (T4.4): done (PR #41)
 - Local content CSP and custom protocol security: done (PR #36)
-- Windows file association registration (--register / --unregister): done (PR #1)
+- Windows file association registration (--register / --unregister): not started (the options answer "not implemented yet")
 - Single instance lock and inter-process hand-off: done (PR #1)
 - Wry / tao WebView2 desktop host with console window suppression on Windows: done (PR #35, #36, #37)

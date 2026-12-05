@@ -12,13 +12,10 @@ A read-only desktop viewer for Markdown, Mermaid, CSV, SVG, and images. This is 
 ```bash
 # Run viewer on a file or folder
 cargo run -- <file_or_folder>
-
-# Register Windows file associations
-cargo run -- --register
-
-# Unregister Windows file associations
-cargo run -- --unregister
 ```
+
+`--register`, `--unregister` and `--fetch-assets` are not implemented yet: they print a message and exit with an
+error. `--no-watch`, `--no-mermaid` and `--new-window` are accepted with a warning and have no effect yet.
 
 ## Running Tests & Checks
 

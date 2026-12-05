@@ -46,7 +46,51 @@ where
 
     while let Some(arg) = args.next() {
         let s = arg.into();
-        match s.as_str() {
+        // `--opt=value` is the same as `--opt value`, as with argparse.
+        let (name, inline) = match s.split_once('=') {
+            Some((n, v)) if n.starts_with("--") => (n, Some(v.to_string())),
+            _ => (s.as_str(), None),
+        };
+        let mut value = |opt: &str| {
+            inline
+                .clone()
+                .or_else(|| args.next().map(Into::into))
+                .ok_or_else(|| format!("{opt} requires an argument"))
+        };
+        match name {
+            "--style" => {
+                let val_str = value(name)?;
+                if STYLES.contains(&val_str.as_str()) {
+                    style = Some(val_str);
+                    style_count += 1;
+                } else {
+                    return Err(format!(
+                        "unknown style: {val_str} (allowed: {})",
+                        STYLES.join(", ")
+                    ));
+                }
+            }
+            "--font" => {
+                let val_str = value(name)?;
+                if crate::config::FONTS.contains(&val_str.as_str()) {
+                    font = Some(val_str);
+                } else {
+                    return Err(format!(
+                        "unknown font: {val_str} (allowed: {})",
+                        crate::config::FONTS.join(", ")
+                    ));
+                }
+            }
+            "--zoom" => {
+                let val_str = value(name)?;
+                let f: f64 = val_str
+                    .parse()
+                    .map_err(|_| format!("invalid zoom factor: {val_str}"))?;
+                zoom = Some(f);
+            }
+            _ if inline.is_some() => {
+                return Err(format!("{name}: does not take a value"));
+            }
             "-h" | "--help" => help = true,
             "-v" | "--version" => version = true,
             "--no-watch" => no_watch = true,
@@ -72,48 +116,6 @@ where
             "--github-ext" => {
                 style = Some("github-ext".to_string());
                 style_count += 1;
-            }
-            "--style" => {
-                if let Some(val) = args.next() {
-                    let val_str = val.into();
-                    if STYLES.contains(&val_str.as_str()) {
-                        style = Some(val_str);
-                        style_count += 1;
-                    } else {
-                        return Err(format!(
-                            "unknown style: {val_str} (allowed: {})",
-                            STYLES.join(", ")
-                        ));
-                    }
-                } else {
-                    return Err("--style requires an argument".to_string());
-                }
-            }
-            "--font" => {
-                if let Some(val) = args.next() {
-                    let val_str = val.into();
-                    if crate::config::FONTS.contains(&val_str.as_str()) {
-                        font = Some(val_str);
-                    } else {
-                        return Err(format!(
-                            "unknown font: {val_str} (allowed: {})",
-                            crate::config::FONTS.join(", ")
-                        ));
-                    }
-                } else {
-                    return Err("--font requires an argument".to_string());
-                }
-            }
-            "--zoom" => {
-                if let Some(val) = args.next() {
-                    let val_str = val.into();
-                    let f: f64 = val_str
-                        .parse()
-                        .map_err(|_| format!("invalid zoom factor: {val_str}"))?;
-                    zoom = Some(f);
-                } else {
-                    return Err("--zoom requires an argument".to_string());
-                }
             }
             other if other.starts_with('-') => {
                 return Err(format!("unknown option: {other}"));
@@ -144,6 +146,27 @@ where
         help,
         version,
     })
+}
+
+/// Options that parse but have no effect yet, each with whether it stops the program.
+///
+/// `--register`, `--unregister` and `--fetch-assets` are whole commands that would otherwise
+/// open a window instead, so they stop. `--no-watch`, `--no-mermaid` and `--new-window` ask for
+/// what already happens (nothing is watched, mermaid is never loaded, every launch is its own
+/// window), so they only warn. `--force` only means something with `--fetch-assets`, as in Python.
+pub fn not_implemented(args: &Args) -> Vec<(&'static str, bool)> {
+    [
+        (args.register, "--register", true),
+        (args.unregister, "--unregister", true),
+        (args.fetch_assets, "--fetch-assets", true),
+        (args.no_watch, "--no-watch", false),
+        (args.no_mermaid, "--no-mermaid", false),
+        (args.new_window, "--new-window", false),
+    ]
+    .into_iter()
+    .filter(|(set, _, _)| *set)
+    .map(|(_, name, stops)| (name, stops))
+    .collect()
 }
 
 #[cfg(test)]
@@ -196,5 +219,48 @@ mod tests {
     fn validates_font() {
         assert!(parse_args(["--font", "mono"]).is_ok());
         assert!(parse_args(["--font", "invalid-font"]).is_err());
+    }
+
+    #[test]
+    fn accepts_inline_values_with_the_same_validation() {
+        let args = parse_args(["--zoom=1.5", "--style=dark", "--font=mono", "a.md"]).unwrap();
+        assert_eq!(args.zoom, Some(1.5));
+        assert_eq!(args.style.as_deref(), Some("dark"));
+        assert_eq!(args.font.as_deref(), Some("mono"));
+        assert_eq!(args.paths, vec![PathBuf::from("a.md")]);
+        assert!(parse_args(["--zoom=abc"]).is_err());
+        assert!(parse_args(["--zoom="]).is_err());
+        assert!(parse_args(["--style=nope"]).is_err());
+        assert!(parse_args(["--font=nope"]).is_err());
+        assert!(parse_args(["--style=dark", "--light"]).is_err());
+        // A flag given a value is an error, not silently accepted.
+        assert!(parse_args(["--debug=1"]).is_err());
+        // An `=` inside a file name is part of the name.
+        assert_eq!(
+            parse_args(["a=b.md"]).unwrap().paths,
+            vec![PathBuf::from("a=b.md")]
+        );
+    }
+
+    #[test]
+    fn reports_options_that_do_nothing_yet() {
+        let none = parse_args(["a.md", "--dark", "--debug"]).unwrap();
+        assert!(not_implemented(&none).is_empty());
+        for (flag, stops) in [
+            ("--register", true),
+            ("--unregister", true),
+            ("--fetch-assets", true),
+            ("--no-watch", false),
+            ("--no-mermaid", false),
+            ("--new-window", false),
+        ] {
+            let args = parse_args([flag]).unwrap();
+            assert_eq!(not_implemented(&args), vec![(flag, stops)], "{flag}");
+        }
+        let both = parse_args(["--no-watch", "--register"]).unwrap();
+        assert_eq!(
+            not_implemented(&both),
+            vec![("--register", true), ("--no-watch", false)]
+        );
     }
 }
