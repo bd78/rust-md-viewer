@@ -1,5 +1,6 @@
-//! One tab's Back and Forward lists (app.py's `Tab.history`/`Tab.forward`, `show`, `go_back`
-//! and `go_forward`). Pure: the host owns one per tab and repaints after a move.
+//! One tab's Back and Forward lists and scroll position (app.py's `Tab.history`/`Tab.forward`/
+//! `Tab.scroll`, `show`, `go_back` and `go_forward`). Pure: the host owns one per tab and
+//! repaints after a move.
 
 use std::path::{Path, PathBuf};
 
@@ -10,12 +11,19 @@ const MAX_HISTORY: usize = 1000;
 pub struct History {
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
+    /// Where the page is scrolled to, as a fraction of its scrollable height (0 = top). Every
+    /// move starts at the top, as app.py's do.
+    pub scroll: f64,
+    /// Names the tab for its whole life: two tabs can show the same document.
+    pub id: u64,
 }
 
 impl History {
     /// The tab moves from `from` to `to` by a new navigation (a followed link): `from` goes on
-    /// the Back list and Forward is cleared. Showing the same document again records nothing.
+    /// the Back list and Forward is cleared. Showing the same document again records nothing in
+    /// the lists, but still starts at the top.
     pub fn visit(&mut self, from: &Path, to: &Path) {
+        self.scroll = 0.0;
         if from != to {
             push_bounded(&mut self.back, from.to_path_buf());
             self.forward.clear();
@@ -26,6 +34,7 @@ impl History {
     pub fn back(&mut self, current: &Path) -> Option<PathBuf> {
         let target = self.back.pop()?;
         push_bounded(&mut self.forward, current.to_path_buf());
+        self.scroll = 0.0;
         Some(target)
     }
 
@@ -33,6 +42,7 @@ impl History {
     pub fn forward(&mut self, current: &Path) -> Option<PathBuf> {
         let target = self.forward.pop()?;
         push_bounded(&mut self.back, current.to_path_buf());
+        self.scroll = 0.0;
         Some(target)
     }
 
