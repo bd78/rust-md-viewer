@@ -61,6 +61,18 @@ Branch `feat/ipc-open-document`: committed as `dfa51ab` and pushed; **no pull re
    Golden tests, Python-Markdown parser options, slugification & permalinks, syntect code highlighting, task lists, mermaid fences, raw HTML pass-through, and image handling.
 5. ~~T4.1 & T4.2 (Tab Model, History & Document Cache/Async Rendering)~~ — completed on main (2026-12-03).
    Bounded document cache (max 32), background worker threads for async reading/parsing, and robust TabManager state with history & forward stacks.
+6. ~~T3.1 - T3.5 (Document Kinds)~~ — PR #40 squash-merged into main as 8a0defc (2026-12-04).
+   Markdown, plain text, CSV/TSV table viewer with row cap and padding, Mermaid assets caching with SHA-256, images/SVG, and Start/welcome/error pages.
+7. ~~T4.3 (File Watching)~~ — completed on main (2026-12-04).
+   Background polling watcher with stability debounce, active tab auto-refresh keeping scroll, and background tab stale marking.
+8. ~~T4.4 (Links & Security Prompts)~~ — PR #41 squash-merged into main as 3a2179e (2026-12-04).
+   Link classification, default browser/OS opening, and secure network/UNC path confirmation prompts.
+9. ~~T4.5 (Sidebar Model / trees.rs)~~ — completed on main (2026-12-04).
+   Filesystem roots, anchor handling, lazy subfolder tree expansion, safe Windows attribute filtering, and document tree building (`build_doc_tree`).
+10. ~~T4.6 (File Dialog & Window Commands)~~ — completed on main (2026-12-04).
+    Non-blocking file picker using `rfd::FileDialog` with viewable filters and multi-select tab insertion, plus window control bridge commands (fullscreen toggle, close tab).
+11. ~~T6.1 (CLI Extension & Tests)~~ — completed on main (2026-12-04).
+    Full CLI option parsing (`--zoom`, mutually exclusive styles, `--font`, `--no-watch`, `--no-mermaid`, `--register`, `--unregister`, `--fetch-assets`, `--force`, `--new-window`, `--debug`, `--version`, `--help`), tilde expansion, and Windows release-mode console suppression via message dialogs.
 
 ---
 
