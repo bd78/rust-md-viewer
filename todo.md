@@ -23,45 +23,40 @@ feature with state + PR number). The ported CSS/JS is the author's own code (rul
 
 ---
 
-## Status — 2026-12-04, checked against the code on `main` (read this first)
+## Status — 2026-12-05, checked against branch `feat/audit-findings-7-15` (read this first)
 
-Checked at `e4bf031` (local `main`, one commit ahead of `origin/main`). `cargo fmt --check`,
-`cargo clippy --all-targets -- -D warnings` and `cargo test` (147 tests) pass. Passing tests do not mean a feature
-works: several modules are tested but never called by the app. An earlier version of this file marked T3.3, T4.1,
-T4.2, T4.3 and T6.1 completed; the code does not bear that out.
+Checked on `feat/audit-findings-7-15` (`main` up to PR #50 plus audit findings 7–15, not merged yet).
+`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass. `PARITY.md` has the
+feature-by-feature state.
 
 | Task | State | What is left |
 |------|-------|--------------|
 | T1.0 recorded decision | done | |
 | T1.1 window host | partial | window icon, web data folder, context menu off, WebView2-missing message with download link |
-| T1.2 page assembly | partial | `pygments_css` is empty, mermaid script tag never emitted |
-| T1.3 bridge | partial | `go_back`, `go_forward`, `mermaid_missing` answer "not implemented"; scroll capture not ported |
+| T1.2 page assembly | done | code colours (PR #49) and the mermaid script tag (PR #46) |
+| T1.3 bridge | partial | `mermaid_missing` answers "not implemented" (Back/Forward PR #47, scroll PR #48) |
 | T1.4 protocol / CSP | done | |
 | T1.5 saving UI state | done | |
-| T2 Markdown | partial | see section 2 |
+| T2 Markdown | partial | see section 2; golden files in `tests/golden/` |
 | T3.1 text, T3.2 CSV, T3.5 start/error pages | done | |
-| T3.3 mermaid | **not wired** | no diagram renders at all |
-| T3.4 images / SVG | partial | `.svgz`, raster dimensions, EXIF |
-| T4.1 tabs | partial | no history, no scroll restore |
-| T4.2 cache / async | **not started** | |
-| T4.3 file watching | **not wired** | |
+| T3.3 mermaid | partial | diagrams render (PR #46); `--fetch-assets`, background fetch, repaint, `--no-mermaid` |
+| T3.4 images / SVG | partial | `.svgz`, raster dimensions, EXIF (the `image` crate was removed until then) |
+| T4.1 tabs | done | history (PR #47), scroll (PR #48) |
+| T4.2 cache / async | partial | cache done (this branch); a new document is still rendered on the UI thread |
+| T4.3 file watching | done | this branch |
 | T4.4 links | done | the dialog runs on the UI thread |
-| T4.5 sidebar | mostly done | drive probing is synchronous, anchor is the first document's folder, no listing cache |
+| T4.5 sidebar | mostly done | drive probing is synchronous, anchor is the first document's folder (listing cache: this branch) |
 | T4.6 dialogs / window | mostly done | the file dialog runs on the UI thread |
-| T5 JS features | unverified | browser accelerator keys not disabled; Back/Forward and mermaid cannot work yet |
-| T6.1 CLI | partial | options parse but most do nothing |
-| T6.2 single instance | **not wired** | stub |
-| T6.3 associations | **not wired** | stub |
+| T5 JS features | unverified | browser accelerator keys not disabled |
+| T6.1 CLI | partial | `--fetch-assets`/`--force`, `--no-mermaid`, `--help` option list, `~` expansion |
+| T6.2 single instance | done | this branch |
+| T6.3 associations | done | this branch; no Explorer notify (needs `unsafe`), no icon or version resource |
 | T6.4 prefs | done | |
-| T7 verification, docs, release | not started | |
+| T7 verification, docs, release | partial | T7.3 partly done (this branch); T7.1, T7.2, T7.4 not started |
 
-Dead code (no caller in the app): `tabs.rs` (the host keeps its own `Vec<PathBuf>`), `watcher.rs`, `instance.rs`,
-`association.rs`, `assets.rs`, `links::classify_href`, `security::validate_readonly_content`, `build_toc` in
-`markdown_render.rs` (its result is discarded).
-
-**Wrong elsewhere, fix with the tasks above:** `PARITY.md` lists mermaid, back/forward and scroll state, the watcher,
-`--register` and single instance as done; `README.md` tells the user to run `--register` / `--unregister`, which only
-opens the window.
+Dead code: none known. `tabs.rs`, `watcher.rs`, `instance.rs`, `association.rs` and `assets.rs` are wired;
+`links::classify_href`, `security::validate_readonly_content`, the TOC builder and the `image` crate were deleted
+(this branch, finding 15).
 
 ---
 
@@ -96,7 +91,7 @@ toolchain in its own PR if needed). Also `rfd` (MIT, file dialogs, message boxes
 **Tests:** a headless unit test for event-enum plumbing; the window itself is verified in T7.1.
 
 ### T1.2 Page assembly — `src/page.rs`, `assets/viewer.css`/`viewer.js`
-**Status (2026-12-04):** partial (PR #36). `pygments_css` in `page.rs` is empty and no mermaid `<script>` is emitted (T3.3).
+**Status (2026-12-05):** done (PR #36; code colours PR #49, mermaid `<script>` PR #46).
 
 Port `page.py` (`build_page`), `styles.py` (`css_for(style, font)`, `STYLE_BG`, `pygments_css`) and `viewer_js.py`.
 - Keep the JS and CSS as **files embedded with `include_str!`** (`assets/…`) with the same parameter substitution Python
@@ -112,7 +107,7 @@ Port `page.py` (`build_page`), `styles.py` (`css_for(style, font)`, `STYLE_BG`, 
 `styles.py` (hex values copied) and passes through no unreplaced placeholder (`{{`/`%%`).
 
 ### T1.3 JS ⇄ Rust bridge — `src/bridge.rs`
-**Status (2026-12-04):** partial. `go_back`, `go_forward` and `mermaid_missing` return "not implemented yet"; `window.__mdv_scroll` is never called.
+**Status (2026-12-05):** partial. `go_back`/`go_forward` work (PR #47) and the scroll is captured (PR #48); `mermaid_missing` still returns "not implemented yet".
 
 Python's JS calls `window.pywebview.api.<method>(…)` (promise-returning) and Python calls `evaluate_js`. Inventory every
 `pywebview.api.*` call in `viewer_js.py` and every `evaluate_js`/`window.__*` call in `app.py` first (write the list into
@@ -172,6 +167,9 @@ ported CSS/JS apply unchanged.
 source and compares after a small normaliser (whitespace between tags, attribute order, self-closing style). Keep the
 generator script in `tests/golden/README` as a command line, not as a Python file in this repo unless it is trivially
 small. Where Rust deliberately differs (document in PARITY.md), list the exception in the test.
+**Status (2026-12-05):** done on this branch (finding 13) with eleven original fixtures rather than `samples/`: six
+match py-md-view's output, five hold the port's own output where it knowingly differs (listed in
+`tests/golden/README`). Only whitespace between tags is normalised.
 
 ### T2.1 Parser options and dialect differences
 **Status (2026-12-04):** options done. No table-driven test per bullet.
@@ -185,7 +183,7 @@ small. Where Rust deliberately differs (document in PARITY.md), list the excepti
 **Test:** table-driven `md → html` per bullet.
 
 ### T2.2 Heading ids and permalinks
-**Status (2026-12-04):** not done: ids are `heading-N`, no slugs, no permalinks, so `[x](#some-title)` links do not work.
+**Status (2026-12-05):** done (PR #50): Python-Markdown slugs, `_1`/`_2` duplicates, explicit `{#id}`, permalinks. `data-toc-label` is not read. The TOC string was never used and is gone (finding 15).
 
 Python-Markdown `toc` slug: NFKD → ASCII fold, lower, strip chars other than word/space/`-`, whitespace → `-`, collapse
 `-`; duplicates `_1`, `_2`…; explicit `{#id}` wins. Emit `<hN id="…">text<a class="headerlink" href="#id" title="…">¶</a></hN>`
@@ -193,7 +191,7 @@ exactly as Python does (read `markdown_render.py` toc config: `permalink` char/t
 which breaks `[x](#mermaid-inline)` — fix. (Anchor scrolling itself is JS.)
 
 ### T2.3 Code blocks and highlighting
-**Status (2026-12-04):** partial: syntect emits classes (`ClassStyle::Spaced`) but no CSS styles them, so code shows **uncoloured**. Size caps done.
+**Status (2026-12-05):** partial (PR #49): code is coloured in every style from syntect's bundled themes, which approximate Pygments' colours; token classes differ (golden file `code-highlight`). Size caps done.
 
 - Markup = codehilite: `<div class="codehilite"><pre><span></span><code>…</code></pre></div>`, highlight **only when a
   language is given** (`guess_lang: False`); info forms ```` ```python ````, ```` ```{.python} ````, `~~~`, extra words
@@ -208,7 +206,7 @@ which breaks `[x](#mermaid-inline)` — fix. (Anchor scrolling itself is JS.)
 **Tests:** one fixture per language above produces ≥1 token span; unlabeled block has none; `<`/`&` always escaped.
 
 ### T2.4 Tables, lists, quotes, inline
-**Status (2026-12-04):** unverified: there are no golden files; `tests/golden.rs` reads `E:\\dev\\perso\\py-md-view` and passes silently when it is absent (so it checks nothing in CI).
+**Status (2026-12-05):** partly verified: golden files `inline`, `tables` and `code-plain` (this branch) match py-md-view except table `style` semicolons and `&quot;` in code. Nested-list indentation rules are not checked yet.
 
 Match Python-Markdown's markup: `<table><thead><tr><th>…`, column alignment, `sane_lists` (a list type change starts a
 new list; no lazy renumbering surprises), nested lists via 4-space indent rules (Python-Markdown requires **4 spaces**
@@ -217,7 +215,7 @@ nested in Python-Markdown), loose vs tight `<li><p>`, hard wraps, escaped chars.
 keep.
 
 ### T2.5 Admonitions, definition lists, footnotes, abbr, attr_list, md_in_html
-**Status (2026-12-05):** partial: definition lists, admonitions and abbr done. Admonitions and abbreviation definitions are found only in column 0 (top level or inside another admonition), not inside lists or block quotes. attr_list on paragraphs stays literal text; footnote markup is pulldown-cmark's, not Python-Markdown's.
+**Status (2026-12-05):** partial: definition lists (PR #38), admonitions and abbr (this branch) done. Admonitions and abbreviation definitions are found only in column 0 (top level or inside another admonition), not inside lists or block quotes. attr_list on paragraphs stays literal text; footnote markup is pulldown-cmark's, not Python-Markdown's.
 
 Pre-pass over source lines (like the mermaid preprocessor) or tree post-pass:
 - `!!! type "Title"` + 4-space body → `<div class="admonition type"><p class="admonition-title">Title</p>…</div>`;
@@ -236,7 +234,7 @@ Only list items whose rendered `<li>` **starts** with `[ ]`/`[x]`/`[X]` + whites
 only; loose items keep literal `[ ]`. Keep the quirk (default) and note it in PARITY.md.
 
 ### T2.7 Mermaid fences (port `markdown_render.py:17-87`)
-**Status (2026-12-04):** fences become the right markup; `{ .mermaid }` wrapper form and the Python test cases are only partly covered. Nothing renders them (T3.3).
+**Status (2026-12-05):** partial: fences become the right markup and render (PR #46; golden file `mermaid`). The `~~~ { .mermaid }` wrapper form stays a code block, while py-md-view makes it a diagram.
 
 Detect `` ```mermaid ``/`~~~mermaid` with ≤3 spaces indent, optional `{ .mermaid }`/`{mermaid}` wrapper; **not** inside
 another fence or raw-HTML `pre/script/style/textarea/comment` blocks; closing fence = same char, ≥ opening length, ≤3
@@ -281,7 +279,7 @@ by padding to the column's max char count except the last column). Toggle re-ren
 the tab and keeps the scroll (JS restores scroll — see T4.1). Tests exist; extend for the 5 000 cap and padding.
 
 ### T3.3 Mermaid files and mermaid.js — `assets.rs`
-**Status (2026-12-04):** **not wired.** `assets.rs` (download + SHA check) has no caller, the page has no mermaid script, `.mmd` files show "not implemented yet", `--fetch-assets` and `--no-mermaid` are ignored.
+**Status (2026-12-05):** partial (PR #46): `.mmd`/`.mermaid` files and fences render from a hash-checked local copy or the pinned CDN URL with SRI. Not done: `--fetch-assets [--force]` (answers "not implemented yet"), the background fetch, `mermaid_missing` repaint, `--no-mermaid` (warns, ignored).
 
 - `.mmd/.mermaid` → the same figure markup in `mode-mermaid`. mermaid.js stays pinned + SHA-256-checked
   (`mermaid_assets.py`): `find_mermaid()` order (user cache, then bundled/app dir, else CDN fallback in the page as
@@ -294,7 +292,7 @@ the tab and keeps the scroll (JS restores scroll — see T4.1). Tests exist; ext
 **Tests:** SHA mismatch rejected, cache hit, fetch failure leaves no partial file (atomic rename), flag plumbing.
 
 ### T3.4 Images and SVG
-**Status (2026-12-04):** partial: raster and `.svg` display through the protocol. `.svgz` shows a notice; raster dimensions and EXIF are not read (the `image` crate is declared but unused).
+**Status (2026-12-04):** partial: raster and `.svg` display through the protocol. `.svgz` shows a notice; raster dimensions and EXIF are not read. The unused `image` crate was removed (finding 15); add it back with this task.
 
 `mode-image`: Python (read `documents.py`/`viewer_js.py`) decides what to send (data URI vs file URL; dimensions;
 SVG natural size from `svg_dimensions`; subtitle = `human_size`; decode-failure page "Cannot display this image").
@@ -315,7 +313,7 @@ fallback).
 ## 4. Application state and navigation (`app.py`) — `src/viewer.rs`, `tabs.rs`
 
 ### T4.1 Tab model — rewrite `tabs.rs`
-**Status (2026-12-04):** partial. Open, focus, select, close, next/prev and title work, in `host.rs`. Missing: Back/Forward (`show` keeps no history, Back is always disabled), scroll save/restore (always 0). `tabs.rs` is unused: wire it or delete it.
+**Status (2026-12-05):** done: tabs in `host.rs`, per-tab Back/Forward with `tabs::History` (PR #47), scroll kept across reload, tab switch and CSV alignment (PR #48).
 
 `Tab { path: Option<PathBuf>, history, forward, scroll: f32 (fraction) }` (all from `app.py:311-402`):
 - Paths canonicalised (`dunce::canonicalize`, fall back to the input) — one file = one tab however spelled.
@@ -330,7 +328,7 @@ fallback).
 **Tests:** port the semantics (current test covers a trivial lifecycle; its global history is wrong).
 
 ### T4.2 Document cache and async rendering
-**Status (2026-12-04):** **not started.** Every paint re-reads and re-renders the file, on the UI thread.
+**Status (2026-12-05):** partial (this branch): documents cached by path, mtime, length and CSV alignment (32), folder listings by mtime (128); reload drops the entry. A document not seen yet is still read and rendered on the UI thread.
 
 Cache `(canonical path, mtime, csv_align)` → payload, max 32 (evict oldest). Reload (F5/button) invalidates that path and
 keeps scroll. Tab switch never re-parses. Reading, parsing and highlighting run on a worker thread; the UI thread only
@@ -338,7 +336,7 @@ evaluates the resulting script. A 5 MB markdown file must not freeze the window 
 Python signals it).
 
 ### T4.3 File watching (`app.py:482-515`, `tests/test_watcher.py`)
-**Status (2026-12-04):** **not wired.** `watcher.rs` only compares mtime/length and has no caller; no polling thread, `stale` is always false, `--no-watch` is ignored.
+**Status (2026-12-05):** done (this branch): one thread polls shown documents every 0.7 s, 150 ms settle; active tab reloads keeping scroll, background tab gets the stale dot; `--no-watch` skips the thread.
 
 Poll every 0.7 s on a thread (`--no-watch` off). Per path (deduped across tabs) remember mtime at paint; on change wait
 150 ms, require stable mtime, update, invalidate cache; **active tab → refresh with scroll kept; background tab → mark
@@ -413,7 +411,7 @@ so the verifier knows what to check in T7.1; none of it needs Rust except where 
 ## 6. Process-level features
 
 ### T6.1 CLI (`cli.py`) — extend `cli.rs`
-**Status (2026-12-04):** partial. Parsing works, as do style, font, zoom and `--debug`. `main.rs` ignores `--register`, `--unregister`, `--fetch-assets`, `--force` (they open the window); `--no-watch`, `--no-mermaid`, `--new-window` have no effect. Missing too: `~` expansion, "no such file" + exit 1, `--help` option list and shortcuts.
+**Status (2026-12-05):** partial. Parsing works (also `--zoom=F`), as do style, font, zoom, `--debug`, `--register`/`--unregister` (T6.3), `--new-window` (T6.2), `--no-watch` (T4.3) and "no such file" + exit 1. `--fetch-assets` answers "not implemented yet" and exits 1; `--no-mermaid` warns (PR #45). Missing: `~` expansion, `--help` option list and shortcuts.
 
 Options: `file...`; `--zoom F`; mutually exclusive `--style {light,dark,github,github-ext}` | `--dark` | `--light` |
 `--github` | `--github-ext` (conflict → usage error, exit 2); `--font {system,sans,serif,mono}`; `--no-watch`;
@@ -433,7 +431,7 @@ system`, zoom `args.zoom || prefs.zoom || 1.0` clamped) → resolve paths (`~` e
 **Tests:** extend `cli.rs` for every option, exclusivity, exit codes, `~` expansion.
 
 ### T6.2 Single instance (`single_instance.py`, `tests/test_single_instance.py`) — `src/instance.rs`
-**Status (2026-12-04):** **not wired.** `instance.rs` is a stub with no caller: no exclusive lock (`File::create`), no accept loop, no client hand-off.
+**Status (2026-12-05):** done (this branch): `File::try_lock` on `instance.lock`, loopback listener with token in `instance.json`, hand-off with retry, window raised without un-maximising, record removed only if ours.
 
 - Lock: per-user `instance.lock` in the data dir, exclusive non-blocking (`File::try_lock` stable from Rust 1.89, else
   `fs2`/`fd-lock` — check licence); held for the window's lifetime; lock failure for any reason other than "held by
@@ -449,7 +447,7 @@ system`, zoom `args.zoom || prefs.zoom || 1.0` clamped) → resolve paths (`~` e
 **Tests:** port `test_single_instance.py` (token, ok/empty/denied, stale record, lock contention), loopback only.
 
 ### T6.3 Windows file associations (`windows_assoc.py`) — rewrite `association.rs`
-**Status (2026-12-04):** **not wired.** `association.rs` still shells out to `reg.exe`, covers only the ProgID command and extension default, never resets defaults on unregister, and has no caller. Its test no longer writes the registry (`cfg(not(test))`). No icon or version resource.
+**Status (2026-12-05):** done (this branch): `winreg` behind a trait with an in-memory fake in tests; ProgIDs, extension defaults, `OpenWithProgids`, right-click verbs, unregister resets only our defaults. Not done: Explorer notify (`SHChangeNotify` needs `unsafe`; the output says a sign-out may be needed), icon and version resource.
 
 HKCU only, no admin. Behaviour (read the file above; it is short):
 - ProgIDs `md-view.markdown` ("Markdown Document", `.md .markdown .mdown .mkd .mkdn .mdtext` — take the list from
@@ -506,7 +504,7 @@ Rust rule 1), 1 000 000 emphasis markers, paths with Unicode/spaces/`#`/`%`, UNC
 file deleted while open, malformed IPC messages.
 
 ### T7.3 Docs and bookkeeping
-**Status (2026-12-04):** partial: `PARITY.md` exists but overstates (see Status); `README.md` advertises `--register`; `ATTRIBUTION.md` lacks the other direct dependencies' review; `graphify-out/` and `scratchpad/` are not in `.gitignore`.
+**Status (2026-12-05):** partial: `PARITY.md` rewritten feature by feature and `README.md` made true (this branch, finding 14); dead code deleted (finding 15). Left: `ATTRIBUTION.md` review of the other direct dependencies; `graphify-out/` and `scratchpad/` are not in `.gitignore`.
 
 Recreate `PARITY.md`; update this crate's `README.md` (install/run/register, shortcuts identical to Python's, requirements:
 WebView2 runtime on Windows / WebKitGTK on Linux, limitations: highlighter token differences vs Pygments); `ATTRIBUTION.md`
@@ -539,15 +537,16 @@ sanity (Linux: `webkit2gtk-4.1`, `libgtk-3` packages documented). CI is a separa
 
 ## 9. Ponytail audit — 2026-11-28 (re-checked 2026-12-04)
 
-Findings 1–5 and 7–12 are fixed or went away with the egui code. Still open: 6 (`validate_readonly_content` is dead
-code: delete it, the CSP nonce does the job) and 13 (modules with no caller, listed under Status: wire or delete).
+Findings 1–5 and 7–12 are fixed or went away with the egui code. 6 (`validate_readonly_content`) was deleted and 13
+(modules with no caller) is closed: the modules are wired and the rest deleted (section 10, finding 15; this branch).
 
 ---
 
 ## 10. Ponytail audit — 2026-12-04
 
 Assumed load: one person on one PC, files of a few MB, sometimes untrusted or on network drives. Findings 1 and 8
-come from reading the code only: reproduce them before fixing. Tick a box when the fix is merged.
+come from reading the code only: reproduce them before fixing. Tick a box when the fix is merged; boxes that say
+"this branch" are ticked for `feat/audit-findings-7-15`, which is not merged yet.
 
 ### Must fix
 
@@ -557,41 +556,69 @@ come from reading the code only: reproduce them before fixing. Tick a box when t
   (`IN_MODAL` check). Not done: making the main window the parent of the dialogs (`State.ask`/`pick` are fn
   pointers and cannot hold the window). Also found while merging it: on Linux every document file was refused with
   403 (doubled leading `/`); fixed in #43, which made CI green again.
-- [ ] **2. Options that do nothing** (`src/main.rs`, `src/cli.rs`). `--register`, `--unregister`, `--fetch-assets`,
+- [x] **2. Options that do nothing** (`src/main.rs`, `src/cli.rs`). `--register`, `--unregister`, `--fetch-assets`,
   `--no-watch`, `--no-mermaid`, `--new-window` are accepted silently; `--zoom=1.5` is rejected although Python accepts
   it. Fix: until each exists, answer "not implemented yet"; remove `--register` from `README.md`. (T6.1)
-- [ ] **3. Diagrams never appear** (`src/page.rs`, `src/viewer.rs`, `src/assets.rs`). The page never loads the mermaid
+  **Done in #45:** options that did nothing answer "not implemented yet" and `--zoom=1.5` parses. Since then
+  `--register`/`--unregister`, `--no-watch` and `--new-window` work (this branch), so `README.md` documents them
+  again. Left: `--fetch-assets`/`--force` and `--no-mermaid` (T3.3).
+- [x] **3. Diagrams never appear** (`src/page.rs`, `src/viewer.rs`, `src/assets.rs`). The page never loads the mermaid
   script; `.mmd` files show "not implemented yet". Fix: wire `assets.rs` into the page as `page.py` does. (T3.3)
-- [ ] **4. Following a link loses the document** (`src/host.rs`, `show`). No history, Back always disabled, `go_back`
+  **Partly done in #46:** the page loads a hash-checked local mermaid.js or the pinned CDN copy, fences and `.mmd`
+  files render. Left: `--fetch-assets`, background fetch, `mermaid_missing` repaint, `--no-mermaid` (T3.3).
+- [x] **4. Following a link loses the document** (`src/host.rs`, `show`). No history, Back always disabled, `go_back`
   errors; a link to a missing `.md` leaves only an error page. Fix: back and forward lists per tab. (T4.1)
-- [ ] **5. Reload jumps to the top** (`src/host.rs`, `page_for`). Scroll is always 0 after F5, tab switch or CSV
+  **Done in #47:** per-tab Back/Forward with `tabs::History`.
+- [x] **5. Reload jumps to the top** (`src/host.rs`, `page_for`). Scroll is always 0 after F5, tab switch or CSV
   alignment. Fix: send the scroll position before the rebuild and keep it per tab. (T4.1)
-- [ ] **6. Code is not coloured** (`src/page.rs`). syntect writes class names but `pygments_css` is empty, and the
+  **Done in #48:** the scroll position is sent before a rebuild and kept per tab.
+- [x] **6. Code is not coloured** (`src/page.rs`). syntect writes class names but `pygments_css` is empty, and the
   comment there says colours are inline, which is wrong. Fix: generate CSS from a syntect theme per style. (T2.3)
+  **Done in #49:** per-style CSS from syntect themes (they approximate Pygments' colours).
 - [x] **7. Common Markdown comes out wrong** (`src/markdown_render.rs`). Heading ids are `heading-N`, so
   `[go](#my-title)` does nothing; admonitions and abbreviations show as text; the task list class is never added.
   Fix: slug ids first, then one feature at a time. (T2.2, T2.5, T2.6)
-- [ ] **8. Pictures on mapped network drives probably do not load** (`src/host.rs` `canon`, `src/security.rs`
+  **Done in #50** (slug ids, permalinks) **and this branch** (admonitions, abbreviations, task lists). Left:
+  admonitions and abbreviation definitions only in column 0; attr_list; Python-Markdown footnote markup (T2.5).
+- [x] **8. Pictures on mapped network drives probably do not load** (`src/host.rs` `canon`, `src/security.rs`
   `served_file`). A mapped drive likely canonicalises to a `\\server\share` path, which is refused (403). Fix: test
   first. If confirmed, this conflicts with T1.4 ("refuse UNC/network paths"): check what py-md-view does and ask
   the person which policy the port follows before allowing any share path.
+  **Done on this branch:** confirmed (a mapped drive canonicalises to a share path; py-md-view loads such pictures
+  through `file://` URLs). A network path is now served only under the folder of a document opened from that share;
+  a network path under a local root is still refused from the text alone, before anything touches the share.
 
 ### Should fix
 
-- [ ] **9. The window freezes while files are read** (`src/host.rs`, `page_for`). Each paint converts the file again
+- [x] **9. The window freezes while files are read** (`src/host.rs`, `page_for`). Each paint converts the file again
   and rereads every expanded folder on the UI thread. Fix: worker thread and cache by path and mtime. (T4.2)
-- [ ] **10. Changes on disk are not noticed** (`src/watcher.rs` has no caller). Fix: one thread polling open files
+  **Partly done on this branch:** rendered documents and folder listings are cached by path and mtime, so tab
+  switches and sidebar changes no longer re-render. Left: a document not seen yet is still read and rendered on the
+  UI thread (T4.2).
+- [x] **10. Changes on disk are not noticed** (`src/watcher.rs` has no caller). Fix: one thread polling open files
   every 0.7 s that asks for a repaint. (T4.3)
-- [ ] **11. Each opened file starts another window** (`src/instance.rs`). Unused sketch: the lock locks nothing,
+  **Done on this branch:** one polling thread, 0.7 s, 150 ms settle, active tab reloads keeping scroll, background
+  tab marked stale, `--no-watch`.
+- [x] **11. Each opened file starts another window** (`src/instance.rs`). Unused sketch: the lock locks nothing,
   nothing listens; two windows also overwrite each other's prefs. Fix: delete it, then write it fully. (T6.2)
-- [ ] **12. The unused registration code would break associations if wired** (`src/association.rs`). `reg.exe` errors
+  **Done on this branch:** rewritten: `instance.lock` with `File::try_lock`, loopback listener with token, hand-off
+  with retry, `--new-window`.
+- [x] **12. The unused registration code would break associations if wired** (`src/association.rs`). `reg.exe` errors
   are ignored, and unregister leaves `.md` pointing at the deleted ProgID. Fix: delete it, then write T6.3 with a fake
   registry in tests. (T6.3)
-- [ ] **13. Comparison tests can pass without testing anything** (`tests/golden.rs`). They read
+  **Done on this branch:** rewritten with `winreg` behind a trait and a fake registry in tests; unregister resets
+  only our defaults. Left: Explorer notify (needs `unsafe`), icon resource (T6.3).
+- [x] **13. Comparison tests can pass without testing anything** (`tests/golden.rs`). They read
   `E:\dev\perso\py-md-view`, succeed when it is missing (as in CI) and compare no expected output. Fix: small input
   and expected HTML files under `tests/golden/`. (T2)
-- [ ] **14. Documents claim features that do not work** (`PARITY.md`, `README.md`): diagrams, watching, registration,
+  **Done on this branch:** eleven original fixtures and their expected HTML in `tests/golden/`, six from py-md-view's
+  output and five from the port's where it knowingly differs (`tests/golden/README`); no path outside the repository.
+- [x] **14. Documents claim features that do not work** (`PARITY.md`, `README.md`): diagrams, watching, registration,
   single instance, back/forward. Fix: mark them "not started" or "partial". (T7.3)
-- [ ] **15. Unused code and library** (`links::classify_href`, `security::validate_readonly_content`, the TOC builder
+  **Done on this branch:** `PARITY.md` rewritten feature by feature against the code; `README.md` describes watching,
+  mermaid.js and the main differences.
+- [x] **15. Unused code and library** (`links::classify_href`, `security::validate_readonly_content`, the TOC builder
   in `markdown_render.rs`, the `image` crate). `classify_href` also follows other link rules than `host.rs`. Fix:
   delete all four; add `image` back when T3.4 reads dimensions.
+  **Done on this branch:** all four deleted (the TOC also from `render_markdown`'s return value); nothing in `src/`,
+  `tests/` or `assets/` used them. Add `image` back with T3.4.
