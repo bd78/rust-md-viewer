@@ -44,19 +44,25 @@ use crate::tabs::History;
 use crate::viewer::{document_parts, DocParts};
 use crate::watcher::{poll, FileState, POLL, SETTLE};
 
+/// A painted file, the state the watcher held for it before the paint, and whether it was
+/// marked stale.
+pub type OldWatch = (PathBuf, Option<FileState>, bool);
+
 #[derive(Debug, PartialEq)]
 pub enum UiEvent {
     /// Settle a call's promise in the page.
     Eval(String),
     /// Show a freshly built page. `old_key` and `old_shown` are the previous page's bridge key
-    /// and tab id: if the load fails, they are restored (`State::load_failed`) so the visible
-    /// page's controls keep working on what it shows.
+    /// and tab id, `old_watch` what the watcher knew of the painted file before: if the load
+    /// fails, they are restored (`State::load_failed`) so the visible page's controls keep
+    /// working on what it shows, and a change the new page would have shown is seen again.
     Load {
         url: String,
         title: String,
         background: (u8, u8, u8, u8),
         old_key: String,
         old_shown: Option<u64>,
+        old_watch: Option<OldWatch>,
     },
     ToggleFullscreen,
     /// Bring the window forward for files handed off by another launch.
@@ -411,13 +417,15 @@ impl State {
     /// on screen loses access (app.py's `_paint` and `_stage`).
     fn paint(&mut self) -> UiEvent {
         // What the watcher compares against: the file as shown now (app.py's `_paint`).
-        if let Some(path) = self.current().cloned() {
+        let old_watch = self.current().cloned().map(|path| {
+            let before = self.shown_state.get(&path).copied();
+            let was_stale = self.stale.remove(&path);
             let now = FileState::inspect(&path);
             if now.modified.is_some() {
                 self.shown_state.insert(path.clone(), now);
             }
-            self.stale.remove(&path);
-        }
+            (path, before, was_stale)
+        });
         self.page = self.page_for();
         self.page_no += 1;
         let old_key = self.key.clone();
@@ -431,13 +439,29 @@ impl State {
             background: hex_rgba(style_bg(&self.style)),
             old_key,
             old_shown,
+            old_watch,
         }
     }
 
     /// The page `paint` built did not load, so the previous one is still on screen: its key
     /// and its tab come back, so its calls (scroll reports, tab steps) act on what it shows.
-    /// A tab closed meanwhile cannot come back; the active one stays.
-    fn load_failed(&mut self, old_key: String, old_shown: Option<u64>) {
+    /// A tab closed meanwhile cannot come back; the active one stays. The watcher's record of
+    /// the painted file comes back too, so a change it never showed is reported again.
+    fn load_failed(
+        &mut self,
+        old_key: String,
+        old_shown: Option<u64>,
+        old_watch: Option<OldWatch>,
+    ) {
+        if let Some((path, before, was_stale)) = old_watch {
+            match before {
+                Some(state) => self.shown_state.insert(path.clone(), state),
+                None => self.shown_state.remove(&path),
+            };
+            if was_stale {
+                self.stale.insert(path);
+            }
+        }
         self.key = old_key;
         // By tab id, not path: two tabs can show the same document.
         if let Some(i) = old_shown.and_then(|id| self.history.iter().position(|h| h.id == id)) {
@@ -1310,6 +1334,7 @@ pub fn run_host(args: Args, mut owner: Option<Owner>) -> Result<(), Box<dyn std:
                 background,
                 old_key,
                 old_shown,
+                old_watch,
             }) => {
                 window.set_title(&title);
                 let _ = webview.set_background_color(background);
@@ -1319,7 +1344,7 @@ pub fn run_host(args: Args, mut owner: Option<Owner>) -> Result<(), Box<dyn std:
                 // visible, and Refresh keeps working.
                 if let Err(_e) = webview.load_url(&url) {
                     if let Some(mut s) = lock_unless_modal(&state) {
-                        s.load_failed(old_key, old_shown);
+                        s.load_failed(old_key, old_shown, old_watch);
                     }
                 }
             }
@@ -1646,12 +1671,15 @@ mod tests {
         call(&mut s, "save_scroll", json!([0.3])).unwrap();
         // Switching to B fails to load: A stays on screen, with its key and its tab.
         let Some(UiEvent::Load {
-            old_key, old_shown, ..
+            old_key,
+            old_shown,
+            old_watch,
+            ..
         }) = call(&mut s, "select_tab", json!([1])).unwrap().1
         else {
             panic!("select_tab paints")
         };
-        s.load_failed(old_key, old_shown);
+        s.load_failed(old_key, old_shown, old_watch);
         assert_eq!(
             (s.key.as_str(), s.current()),
             (shown_key.as_str(), Some(&p[0]))
@@ -1676,15 +1704,59 @@ mod tests {
         assert_eq!((s.docs[..2].to_vec(), s.active), (vec![p[0].clone(); 2], 1));
         // Closing the inactive C fails to load: the second A is still on screen.
         let Some(UiEvent::Load {
-            old_key, old_shown, ..
+            old_key,
+            old_shown,
+            old_watch,
+            ..
         }) = call(&mut s, "close_tab", json!([2])).unwrap().1
         else {
             panic!("close_tab paints")
         };
-        s.load_failed(old_key, old_shown);
+        s.load_failed(old_key, old_shown, old_watch);
         assert_eq!(s.active, 1);
         call(&mut s, "save_scroll", json!([0.8])).unwrap();
         assert_eq!((s.history[0].scroll, s.history[1].scroll), (0.0, 0.8));
+    }
+
+    #[test]
+    fn a_change_a_failed_load_never_showed_is_reported_again() {
+        let (_dir, p) = files(&["a.md", "b.md"]);
+        let t0 = std::fs::metadata(&p[0]).unwrap().modified().unwrap();
+        let later = t0 + std::time::Duration::from_secs(5);
+        let mut s = state();
+        s.open_tab(&p[0]);
+        s.open_tab(&p[1]);
+        // A changes in the background and is marked; B changes while shown.
+        write_at(&p[0], "# a2", later);
+        let (path, now) = poll(&s.watched(), FileState::inspect, || {})[0].clone();
+        s.file_changed(&path, now);
+        assert!(s.stale.contains(&p[0]));
+        write_at(&p[1], "# b2", later);
+        // Refreshing B, then switching to A, both fail to load: the old page is still there.
+        for name in ["refresh", "select_tab"] {
+            let args = if name == "refresh" {
+                json!([])
+            } else {
+                json!([0])
+            };
+            let Some(UiEvent::Load {
+                old_key,
+                old_shown,
+                old_watch,
+                ..
+            }) = call(&mut s, name, args).unwrap().1
+            else {
+                panic!("{name} paints")
+            };
+            s.load_failed(old_key, old_shown, old_watch);
+        }
+        // B's change is seen again, so the refresh is retried; A keeps its dot.
+        let changed: Vec<PathBuf> = poll(&s.watched(), FileState::inspect, || {})
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        assert_eq!(changed, [p[1].clone()]);
+        assert!(s.stale.contains(&p[0]));
     }
 
     #[test]
