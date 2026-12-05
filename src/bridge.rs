@@ -9,7 +9,7 @@
 //!
 //! Every call the viewer script makes (method — arguments → what the promise resolves to):
 //! - `close_tab` — index (number, -1 = active; optional) → null
-//! - `go_back`, `go_forward` — none → *not implemented yet* (tab history is T4.1)
+//! - `go_back`, `go_forward` — none → null
 //! - `list_dir` — folder path (string) → `{path, entries: [{name, path, dir}], more, denied}`
 //! - `mermaid_missing` — none → *not implemented yet* (mermaid.js is T3.3)
 //! - `new_tab` — none → first chosen path (string) or null
