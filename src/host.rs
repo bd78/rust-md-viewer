@@ -37,6 +37,7 @@ use crate::sidebar::{
     build_doc_tree, build_fs_tree, dir_entries, filesystem_roots, is_under, node_key, same_path,
     FsNode, KEY_SEP,
 };
+use crate::tabs::History;
 use crate::viewer::document_parts;
 
 #[derive(Debug, PartialEq)]
@@ -65,6 +66,8 @@ const MAX_FIND_QUERY_CHARS: usize = 200;
 struct State {
     /// Open documents (tabs), canonical; `active` indexes it. None open is the Start tab.
     docs: Vec<PathBuf>,
+    /// Each tab's Back and Forward lists, in step with `docs`.
+    history: Vec<History>,
     active: usize,
     style: String,
     font: String,
@@ -148,6 +151,7 @@ impl State {
             .unwrap_or_default();
         State {
             docs: Vec::new(),
+            history: Vec::new(),
             active: 0,
             style: resolve_style(None, &prefs).to_string(),
             font: resolve_font(None, &prefs).to_string(),
@@ -192,6 +196,7 @@ impl State {
             Some(i) => i,
             None => {
                 self.docs.push(path);
+                self.history.push(History::default());
                 self.docs.len() - 1
             }
         }
@@ -210,25 +215,51 @@ impl State {
             self.active = i;
         } else if self.docs.is_empty() {
             self.docs.push(path);
+            self.history = vec![History::default()];
             self.active = 0;
         } else {
             let at = (self.active + 1).min(self.docs.len());
             self.docs.insert(at, path);
+            self.history
+                .insert(at.min(self.history.len()), History::default());
             self.active = at;
         }
     }
 
-    /// Points the active tab at `path` (app.py's `show`; history is not kept yet).
+    /// Points the active tab at `path`, the one it showed going on its Back list (app.py's
+    /// `show`).
     fn show(&mut self, path: &Path) -> UiEvent {
         let path = canon(path);
         match self.docs.get_mut(self.active) {
-            Some(slot) => *slot = path,
+            Some(slot) => {
+                if let Some(h) = self.history.get_mut(self.active) {
+                    h.visit(slot, &path);
+                }
+                *slot = path;
+            }
             None => {
                 self.docs.push(path);
+                self.history.push(History::default());
                 self.active = self.docs.len() - 1;
             }
         }
         self.paint()
+    }
+
+    /// Moves the active tab one step back or forward in its history (app.py's `go_back` and
+    /// `go_forward`). Nothing to go to paints nothing. A document that has gone since gets the
+    /// "File not found" page, as any other.
+    fn go(&mut self, back: bool) -> Option<UiEvent> {
+        let slot = self.docs.get_mut(self.active)?;
+        let h = self.history.get_mut(self.active)?;
+        *slot = if back { h.back(slot) } else { h.forward(slot) }?;
+        Some(self.paint())
+    }
+
+    fn can_go_back(&self) -> bool {
+        self.history
+            .get(self.active)
+            .is_some_and(History::can_go_back)
     }
 
     fn tab_infos(&self) -> Vec<TabInfo> {
@@ -271,7 +302,7 @@ impl State {
             zoom: self.zoom,
             fit: self.fit,
             scroll: 0.0,
-            can_go_back: false,
+            can_go_back: self.can_go_back(),
             tabs: &tabs,
             active_tab: self.active,
             sidebar: &sidebar,
@@ -441,6 +472,9 @@ impl State {
             return None;
         }
         self.docs.remove(i);
+        if i < self.history.len() {
+            self.history.remove(i);
+        }
         if self.active > i || self.active >= self.docs.len() {
             self.active = self.active.saturating_sub(1);
         }
@@ -538,9 +572,8 @@ fn handle_call(
 ) -> Result<(Value, Option<UiEvent>), String> {
     let none = |value: Value| Ok((value, None));
     match method {
-        "go_back" | "go_forward" | "mermaid_missing" => {
-            Err(format!("{method}: not implemented yet"))
-        }
+        "go_back" | "go_forward" => Ok((Value::Null, s.go(method == "go_back"))),
+        "mermaid_missing" => Err(format!("{method}: not implemented yet")),
         "refresh" => Ok((Value::Null, Some(s.paint()))),
         "open_path" => {
             let (opened, event) = s.open_path(text(method, args, 0)?);
@@ -1129,11 +1162,57 @@ mod tests {
     #[test]
     fn features_not_ported_yet_reject_without_breaking_anything() {
         let mut s = state();
-        for method in ["go_back", "go_forward", "mermaid_missing"] {
-            let err = call(&mut s, method, json!([])).unwrap_err();
-            assert!(err.ends_with("not implemented yet"), "{err}");
-        }
+        let err = call(&mut s, "mermaid_missing", json!([])).unwrap_err();
+        assert!(err.ends_with("not implemented yet"), "{err}");
         assert_eq!(s.page_no, 0);
+    }
+
+    #[test]
+    fn links_keep_a_history_per_tab_like_app_py() {
+        let (_dir, p) = files(&["a.md", "b.md", "c.md"]);
+        let mut s = state();
+        // Nothing to go to: no repaint, no error.
+        assert_eq!(
+            call(&mut s, "go_back", json!([])).unwrap(),
+            (Value::Null, None)
+        );
+        s.open_tab(&p[0]);
+        assert!(s.page.contains(r#"id="backBtn" title="Back ([)" disabled"#));
+        // A link to a missing document shows the error page, and Back returns.
+        let gone = p[0].with_file_name("gone.md");
+        let (opened, _) = s.open_path("gone.md");
+        assert!(opened);
+        assert_eq!(s.current(), Some(&gone));
+        assert!(s.page.contains("File not found"));
+        assert!(s.page.contains(r#"id="backBtn" title="Back ([)">"#));
+        assert!(call(&mut s, "go_back", json!([])).unwrap().1.is_some());
+        assert_eq!(s.current(), Some(&p[0]));
+        assert!(s.page.contains(r#"id="backBtn" title="Back ([)" disabled"#));
+        assert!(call(&mut s, "go_forward", json!([])).unwrap().1.is_some());
+        assert_eq!(s.current(), Some(&gone));
+        // A new link clears Forward; reload, the same document and other tabs record nothing.
+        call(&mut s, "go_back", json!([])).unwrap();
+        s.show(&p[1]);
+        assert!(call(&mut s, "go_forward", json!([])).unwrap().1.is_none());
+        call(&mut s, "refresh", json!([])).unwrap();
+        s.show(&p[1]);
+        s.open_tab(&p[2]);
+        assert!(!s.can_go_back());
+        call(&mut s, "select_tab", json!([0])).unwrap();
+        assert!(call(&mut s, "go_back", json!([])).unwrap().1.is_some());
+        assert_eq!(s.current(), Some(&p[0]));
+        assert!(call(&mut s, "go_back", json!([])).unwrap().1.is_none());
+        // A document deleted since is shown as not found, its history kept.
+        call(&mut s, "go_forward", json!([])).unwrap();
+        std::fs::remove_file(&p[1]).unwrap();
+        call(&mut s, "go_back", json!([])).unwrap();
+        call(&mut s, "go_forward", json!([])).unwrap();
+        assert!(s.page.contains("File not found"));
+        assert!(s.can_go_back());
+        // Closing a tab drops its history with it.
+        call(&mut s, "close_tab", json!([0])).unwrap();
+        assert_eq!((s.history.len(), s.current()), (1, Some(&p[2])));
+        assert!(!s.can_go_back());
     }
 
     #[test]

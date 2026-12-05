@@ -1,186 +1,108 @@
-//! Tab management and navigation history (port of app.py tab model - T4.1), with bounded history.
+//! One tab's Back and Forward lists (app.py's `Tab.history`/`Tab.forward`, `show`, `go_back`
+//! and `go_forward`). Pure: the host owns one per tab and repaints after a move.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-const MAX_HISTORY: usize = 200;
+/// Python keeps the lists unbounded; this keeps a very long session from growing them forever.
+const MAX_HISTORY: usize = 1000;
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Tab {
-    pub path: Option<PathBuf>,
-    pub title: String,
-    pub history: Vec<PathBuf>,
-    pub forward: Vec<PathBuf>,
-    pub scroll: f32,
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct History {
+    back: Vec<PathBuf>,
+    forward: Vec<PathBuf>,
 }
 
-#[derive(Debug, Clone)]
-pub struct TabManager {
-    tabs: Vec<Tab>,
-    active_index: usize,
+impl History {
+    /// The tab moves from `from` to `to` by a new navigation (a followed link): `from` goes on
+    /// the Back list and Forward is cleared. Showing the same document again records nothing.
+    pub fn visit(&mut self, from: &Path, to: &Path) {
+        if from != to {
+            push_bounded(&mut self.back, from.to_path_buf());
+            self.forward.clear();
+        }
+    }
+
+    /// The document to show instead of `current`, which goes on the Forward list.
+    pub fn back(&mut self, current: &Path) -> Option<PathBuf> {
+        let target = self.back.pop()?;
+        push_bounded(&mut self.forward, current.to_path_buf());
+        Some(target)
+    }
+
+    /// The document to show instead of `current`, which goes back on the Back list.
+    pub fn forward(&mut self, current: &Path) -> Option<PathBuf> {
+        let target = self.forward.pop()?;
+        push_bounded(&mut self.back, current.to_path_buf());
+        Some(target)
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.back.is_empty()
+    }
 }
 
-impl TabManager {
-    pub fn new(initial_path: Option<PathBuf>) -> Self {
-        let title = initial_path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "md-view".to_string());
-
-        let history = initial_path.as_ref().cloned().into_iter().collect();
-        let tab = Tab {
-            path: initial_path,
-            title,
-            history,
-            forward: Vec::new(),
-            scroll: 0.0,
-        };
-        Self {
-            tabs: vec![tab],
-            active_index: 0,
-        }
+fn push_bounded(list: &mut Vec<PathBuf>, path: PathBuf) {
+    if list.len() >= MAX_HISTORY {
+        list.remove(0);
     }
-
-    pub fn tabs(&self) -> &[Tab] {
-        &self.tabs
-    }
-
-    pub fn active_index(&self) -> usize {
-        self.active_index
-    }
-
-    pub fn active_tab(&self) -> Option<&Tab> {
-        self.tabs.get(self.active_index)
-    }
-
-    pub fn active_tab_mut(&mut self) -> Option<&mut Tab> {
-        self.tabs.get_mut(self.active_index)
-    }
-
-    pub fn open_path(&mut self, path: PathBuf) {
-        let canonical = dunce::canonicalize(&path).unwrap_or(path);
-        let title = canonical
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Untitled".to_string());
-
-        if let Some(pos) = self
-            .tabs
-            .iter()
-            .position(|t| t.path.as_ref() == Some(&canonical))
-        {
-            self.active_index = pos;
-        } else if self.tabs.len() == 1 && self.tabs[0].path.is_none() {
-            // Reuse empty Start tab
-            let tab = &mut self.tabs[0];
-            tab.path = Some(canonical.clone());
-            tab.title = title;
-            tab.history.push(canonical);
-            tab.forward.clear();
-        } else {
-            // Insert after active tab
-            let insert_pos = self.active_index + 1;
-            let tab = Tab {
-                path: Some(canonical.clone()),
-                title,
-                history: vec![canonical.clone()],
-                forward: Vec::new(),
-                scroll: 0.0,
-            };
-            self.tabs.insert(insert_pos, tab);
-            self.active_index = insert_pos;
-        }
-
-        // Bound history
-        if let Some(active) = self.tabs.get_mut(self.active_index) {
-            if active.history.len() > MAX_HISTORY {
-                let drain_count = active.history.len() - MAX_HISTORY;
-                active.history.drain(..drain_count);
-            }
-        }
-    }
-
-    pub fn close_tab(&mut self, index: usize) {
-        if self.tabs.len() > 1 && index < self.tabs.len() {
-            self.tabs.remove(index);
-            if self.active_index >= self.tabs.len() {
-                self.active_index = self.tabs.len() - 1;
-            }
-        }
-    }
-
-    pub fn select_tab(&mut self, index: usize) {
-        if index < self.tabs.len() {
-            self.active_index = index;
-        }
-    }
-
-    pub fn back(&mut self) -> Option<PathBuf> {
-        let tab = self.tabs.get_mut(self.active_index)?;
-        if tab.history.len() > 1 {
-            let current = tab.history.pop()?;
-            tab.forward.push(current);
-            let prev = tab.history.last()?.clone();
-            tab.path = Some(prev.clone());
-            Some(prev)
-        } else {
-            None
-        }
-    }
-
-    pub fn forward(&mut self) -> Option<PathBuf> {
-        let tab = self.tabs.get_mut(self.active_index)?;
-        if let Some(next) = tab.forward.pop() {
-            tab.history.push(next.clone());
-            tab.path = Some(next.clone());
-            Some(next)
-        } else {
-            None
-        }
-    }
+    list.push(path);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn p(name: &str) -> PathBuf {
+        PathBuf::from(name)
+    }
+
     #[test]
-    fn test_tab_manager_lifecycle_t41() {
-        let tmp = tempfile::tempdir().unwrap();
-        let a = tmp.path().join("a.md");
-        let b = tmp.path().join("b.md");
-        std::fs::write(&a, b"a").unwrap();
-        std::fs::write(&b, b"b").unwrap();
+    fn back_and_forward_move_between_the_lists() {
+        let mut h = History::default();
+        assert!(!h.can_go_back());
+        assert_eq!(h.back(&p("a")), None);
+        assert_eq!(h.forward(&p("a")), None);
+        h.visit(&p("a"), &p("b"));
+        h.visit(&p("b"), &p("c"));
+        assert!(h.can_go_back());
+        assert_eq!(h.back(&p("c")), Some(p("b")));
+        assert_eq!(h.back(&p("b")), Some(p("a")));
+        assert!(!h.can_go_back());
+        assert_eq!(h.back(&p("a")), None);
+        assert_eq!(h.forward(&p("a")), Some(p("b")));
+        assert_eq!(h.forward(&p("b")), Some(p("c")));
+        assert_eq!(h.forward(&p("c")), None);
+        assert_eq!(h.back(&p("c")), Some(p("b")));
+    }
 
-        let mut tm = TabManager::new(None);
-        assert_eq!(tm.tabs().len(), 1);
-        assert!(tm.active_tab().unwrap().path.is_none());
+    #[test]
+    fn a_new_navigation_clears_forward() {
+        let mut h = History::default();
+        h.visit(&p("a"), &p("b"));
+        assert_eq!(h.back(&p("b")), Some(p("a")));
+        h.visit(&p("a"), &p("d"));
+        assert_eq!(h.forward(&p("d")), None);
+        assert_eq!(h.back(&p("d")), Some(p("a")));
+    }
 
-        tm.open_path(a.clone());
-        assert_eq!(tm.tabs().len(), 1);
-        let canonical_a = dunce::canonicalize(&a).unwrap();
-        assert_eq!(
-            tm.active_tab().unwrap().path.as_ref().unwrap(),
-            &canonical_a
-        );
+    #[test]
+    fn showing_the_same_document_records_nothing() {
+        let mut h = History::default();
+        h.visit(&p("a"), &p("b"));
+        h.back(&p("b"));
+        h.visit(&p("a"), &p("a"));
+        assert!(!h.can_go_back());
+        assert_eq!(h.forward(&p("a")), Some(p("b")));
+    }
 
-        tm.open_path(b.clone());
-        assert_eq!(tm.tabs().len(), 2);
-        let canonical_b = dunce::canonicalize(&b).unwrap();
-        assert_eq!(
-            tm.active_tab().unwrap().path.as_ref().unwrap(),
-            &canonical_b
-        );
-
-        // Back / Forward navigation on the active tab
-        tm.active_tab_mut().unwrap().history = vec![canonical_a.clone(), canonical_b.clone()];
-        let prev = tm.back();
-        assert_eq!(prev.unwrap(), canonical_a);
-        let next = tm.forward();
-        assert_eq!(next.unwrap(), canonical_b);
-
-        // Close tab
-        tm.close_tab(1);
-        assert_eq!(tm.tabs().len(), 1);
+    #[test]
+    fn the_lists_are_bounded_and_drop_the_oldest() {
+        let mut h = History::default();
+        for i in 0..=MAX_HISTORY {
+            h.visit(&p(&i.to_string()), &p(&(i + 1).to_string()));
+        }
+        assert_eq!(h.back.len(), MAX_HISTORY);
+        assert_eq!(h.back.first(), Some(&p("1")));
+        assert_eq!(h.back.last(), Some(&p(&MAX_HISTORY.to_string())));
     }
 }
