@@ -1,6 +1,8 @@
 # Parity Tracking (py-md-view vs rust-md-viewer)
 
-- Markdown rendering & extras (tables, footnotes, admonitions, def lists, task lists, mermaid fences): done (PR #38)
+- Markdown rendering & extras (tables, footnotes, def lists, mermaid fences): done (PR #38)
+- Admonitions (`!!! type "Title"`, nested) and abbreviations (`*[ABBR]: title` to `<abbr title>`): partial (PR pending): only in column 0 (top level or inside another admonition), not inside lists or block quotes
+- Task lists (`- [ ]`/`- [x]` to a disabled checkbox in `li.task-item`): done (PR pending), with py-md-view's quirk: items of a loose list keep the literal `[ ]`
 - Heading ids and permalinks (Python-Markdown `toc` slugs, `_1`/`_2` duplicates, explicit `{#id}`, empty `headerlink` anchor), so `[x](#some-title)` links scroll: done (PR pending); `data-toc-label` is not read
 - Mermaid standalone diagrams & CDN fallback / verification (`assets.rs`): partial: `.mmd`/`.mermaid` files and fences render from a hash-checked local copy (next to the program, then the user cache) or the pinned CDN URL with its SRI hash; `--fetch-assets`, the background fetch, the repaint when mermaid arrives and `--no-mermaid` are not done
 - Code highlighting coloured per style (codehilite markup, `pygments_css` scoped by `data-style`): partial: fenced code with a language is coloured in every style from syntect's bundled themes (base16-ocean light/dark, InspiredGitHub), which approximate but do not match Pygments' friendly, github-dark and github-light colours

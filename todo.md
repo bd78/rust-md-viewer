@@ -217,7 +217,7 @@ nested in Python-Markdown), loose vs tight `<li><p>`, hard wraps, escaped chars.
 keep.
 
 ### T2.5 Admonitions, definition lists, footnotes, abbr, attr_list, md_in_html
-**Status (2026-12-04):** partial: definition lists only. Admonitions, abbr and attr_list on paragraphs stay literal text; footnote markup is pulldown-cmark's, not Python-Markdown's.
+**Status (2026-12-05):** partial: definition lists, admonitions and abbr done. Admonitions and abbreviation definitions are found only in column 0 (top level or inside another admonition), not inside lists or block quotes. attr_list on paragraphs stays literal text; footnote markup is pulldown-cmark's, not Python-Markdown's.
 
 Pre-pass over source lines (like the mermaid preprocessor) or tree post-pass:
 - `!!! type "Title"` + 4-space body → `<div class="admonition type"><p class="admonition-title">Title</p>…</div>`;
@@ -229,7 +229,7 @@ Pre-pass over source lines (like the mermaid preprocessor) or tree post-pass:
 **Tests:** one fixture per extension from the Python-Markdown docs + golden files.
 
 ### T2.6 Task lists — match the Python quirk
-**Status (2026-12-04):** not done: pulldown-cmark emits the checkbox itself, so the `task-item` regex never matches and the class is missing.
+**Status (2026-12-05):** done: pulldown-cmark's task lists are off, so `_task_lists` makes the checkboxes and the `task-item` class, with the Python quirk.
 
 Only list items whose rendered `<li>` **starts** with `[ ]`/`[x]`/`[X]` + whitespace become
 `<input type="checkbox" disabled [checked]>` (regex `<li>(\s*)\[([ xX])\]\s+` from `markdown_render.py`), so tight items
@@ -568,7 +568,7 @@ come from reading the code only: reproduce them before fixing. Tick a box when t
   alignment. Fix: send the scroll position before the rebuild and keep it per tab. (T4.1)
 - [ ] **6. Code is not coloured** (`src/page.rs`). syntect writes class names but `pygments_css` is empty, and the
   comment there says colours are inline, which is wrong. Fix: generate CSS from a syntect theme per style. (T2.3)
-- [ ] **7. Common Markdown comes out wrong** (`src/markdown_render.rs`). Heading ids are `heading-N`, so
+- [x] **7. Common Markdown comes out wrong** (`src/markdown_render.rs`). Heading ids are `heading-N`, so
   `[go](#my-title)` does nothing; admonitions and abbreviations show as text; the task list class is never added.
   Fix: slug ids first, then one feature at a time. (T2.2, T2.5, T2.6)
 - [ ] **8. Pictures on mapped network drives probably do not load** (`src/host.rs` `canon`, `src/security.rs`

@@ -22,20 +22,46 @@ static NAMED_TAG: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?i)<(img|form|embed|iframe|object)").ok());
 
 static TASK_ITEM: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)<li>(\s*)\[([ xX])\]\s+").ok());
+    LazyLock::new(|| Regex::new(r"<li>(\s*)\[([ xX])\]\s+").ok());
 
 static SCRIPT_TAG: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?si)<script[^>]*>.*?</script>").ok());
 
-pub fn render_markdown(text: &str) -> (String, String) {
-    // T2.1: Disable smart punctuation and strikethrough to match Python-Markdown dialect exactly
-    let mut options = Options::ENABLE_TABLES
+/// admonition.py's `RE`, for one line.
+static ADMONITION: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"^!!! ?([\w\-]+(?: +[\w\-]+)*)(?: +"(.*?)")? *$"#).ok());
+
+/// abbr.py's `AbbrBlockprocessor.RE`, for one line (the title may be on the next line).
+static ABBR_DEF: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^\*\[([^\\]*?)\] ?: *(.*)$").ok());
+
+/// Admonitions nested deeper than this stay text.
+const MAX_ADMONITION_DEPTH: usize = 16;
+
+fn options() -> Options {
+    // T2.1: Disable smart punctuation and strikethrough to match Python-Markdown dialect exactly.
+    // No ENABLE_TASKLISTS: py-md-view's `_task_lists` makes the checkboxes from the `[ ]` text.
+    Options::ENABLE_TABLES
         .union(Options::ENABLE_FOOTNOTES)
-        .union(Options::ENABLE_TASKLISTS)
         .union(Options::ENABLE_DEFINITION_LIST)
-        .union(Options::ENABLE_HEADING_ATTRIBUTES);
-    options.remove(Options::ENABLE_SMART_PUNCTUATION);
-    options.remove(Options::ENABLE_STRIKETHROUGH);
+        .union(Options::ENABLE_HEADING_ATTRIBUTES)
+}
+
+pub fn render_markdown(text: &str) -> (String, String) {
+    let options = options();
+
+    // Admonitions and abbreviation definitions are rewritten in the source. Abbreviations
+    // apply document-wide (also in admonition titles), so a first pass collects them.
+    let (text, abbreviations) = if text.contains("!!!") || text.contains("*[") {
+        let mut defs = Vec::new();
+        preprocess(text, 0, None, &mut defs);
+        let abbreviations = Abbreviations::new(&defs);
+        let (text, _) = preprocess(text, 0, Some(&abbreviations), &mut Vec::new());
+        (std::borrow::Cow::Owned(text), abbreviations)
+    } else {
+        (std::borrow::Cow::Borrowed(text), Abbreviations::default())
+    };
+    let text = text.as_ref();
 
     // First pass: collect explicit heading IDs so generated ones never collide.
     let reserved_ids: HashSet<String> = Parser::new_ext(text, options)
@@ -198,7 +224,7 @@ pub fn render_markdown(text: &str) -> (String, String) {
     }
 
     let mut body = String::new();
-    cmark_html::push_html(&mut body, events.into_iter());
+    cmark_html::push_html(&mut body, abbreviations.apply(events).into_iter());
 
     let toc = build_toc(&toc_entries);
     let body = post_process(&body);
@@ -213,6 +239,256 @@ pub fn mermaid_block(source: &str) -> String {
         r#"<div class="mermaid-figure"><pre class="mermaid" data-src="{}">{}</pre></div>"#,
         escaped, escaped
     )
+}
+
+/// Rewrites Python-Markdown's `!!! type "Title"` admonitions (4-space body) into the HTML
+/// admonition.py builds, with the body left as Markdown between raw `<div>` lines, and blanks
+/// out `*[ABBR]: title` definitions, pushing them to `defs`. Lines in fenced code are kept.
+/// `abbreviations` is `None` in the pass that only collects definitions.
+/// Returns the text and the fence (character, length) still open at its end.
+///
+/// shortcut: only blocks starting in column 0 (top level or inside another admonition) are
+/// found, not those inside lists or block quotes; upgrade if documents need them there.
+fn preprocess(
+    text: &str,
+    depth: usize,
+    abbreviations: Option<&Abbreviations>,
+    defs: &mut Vec<(String, String)>,
+) -> (String, Option<(char, usize)>) {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut fence: Option<(char, usize)> = None;
+    let mut i = 0;
+    while let Some(&line) = lines.get(i) {
+        i += 1;
+        if let Some((ch, len)) = fence {
+            if closes_fence(line, ch, len) {
+                fence = None;
+            }
+        } else if let Some(open) = opens_fence(line) {
+            fence = Some(open);
+        } else if let Some(caps) = ABBR_DEF.as_ref().and_then(|re| re.captures(line)) {
+            let group = |n| caps.get(n).map_or("", |m| m.as_str());
+            let abbr = group(1).trim();
+            let mut title = group(2).trim();
+            let mut used = 1;
+            if title.is_empty() {
+                if let Some(next) = lines.get(i) {
+                    title = next.trim();
+                    used = 2;
+                }
+            }
+            if !abbr.is_empty() && !title.is_empty() {
+                defs.push((abbr.to_string(), title.to_string()));
+                // A blank line, as abbr.py splits the block around the definition.
+                for _ in 0..used {
+                    out.push('\n');
+                }
+                i += used - 1;
+                continue;
+            }
+        } else if let Some(caps) = ADMONITION
+            .as_ref()
+            .filter(|_| depth < MAX_ADMONITION_DEPTH)
+            .and_then(|re| re.captures(line))
+        {
+            let class = caps
+                .get(1)
+                .map_or("", |m| m.as_str())
+                .to_lowercase()
+                .split(' ')
+                .filter(|w| !w.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            // The body: indented and blank lines, without the trailing blank ones.
+            let mut end = i;
+            for (j, l) in lines.iter().enumerate().skip(i) {
+                if !l.trim().is_empty() && dedent(l).is_none() {
+                    break;
+                }
+                if !l.trim().is_empty() {
+                    end = j + 1;
+                }
+            }
+            let body: String = lines
+                .get(i..end)
+                .unwrap_or_default()
+                .iter()
+                .map(|l| format!("{}\n", dedent(l).unwrap_or("")))
+                .collect();
+            i = end;
+            let (inner, open) = preprocess(&body, depth + 1, abbreviations, defs);
+
+            out.push_str(&format!(
+                "<div class=\"admonition {}\">\n",
+                html::escape(&class)
+            ));
+            let title = match caps.get(2).map(|m| m.as_str()) {
+                None => {
+                    let first = class.split(' ').next().unwrap_or("");
+                    let mut chars = first.chars();
+                    Some(
+                        chars
+                            .next()
+                            .map(|c| c.to_uppercase().chain(chars).collect::<String>())
+                            .unwrap_or_default(),
+                    )
+                }
+                Some("") => None,
+                Some(t) => Some(t.to_string()),
+            };
+            if let (Some(title), Some(abbreviations)) = (title, abbreviations) {
+                out.push_str("<p class=\"admonition-title\">");
+                out.push_str(&render_title(&title, abbreviations));
+                out.push_str("</p>\n");
+            }
+            out.push('\n');
+            out.push_str(&inner);
+            if let Some((ch, len)) = open {
+                out.extend(std::iter::repeat_n(ch, len));
+                out.push('\n');
+            }
+            // Blank lines so neither the body nor what follows runs into the raw `</div>`.
+            out.push_str("\n</div>\n\n");
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    (out, fence)
+}
+
+/// A title is inline Markdown, as admonition.py's `p.text`. One that pulldown-cmark reads as
+/// another block (`# x`, `- x`, raw HTML) stays plain text.
+fn render_title(title: &str, abbreviations: &Abbreviations) -> String {
+    let events: Vec<Event> = Parser::new_ext(title, options()).collect();
+    match events.as_slice() {
+        [Event::Start(Tag::Paragraph), inner @ .., Event::End(TagEnd::Paragraph)] => {
+            let mut out = String::new();
+            cmark_html::push_html(&mut out, abbreviations.apply(inner.to_vec()).into_iter());
+            out
+        }
+        _ => html::escape(title),
+    }
+}
+
+/// The removed indent of an admonition body line: 4 columns, a tab counting to the next stop.
+fn dedent(line: &str) -> Option<&str> {
+    let mut col = 0;
+    for (i, c) in line.char_indices() {
+        if col >= 4 {
+            return line.get(i..);
+        }
+        match c {
+            ' ' => col += 1,
+            '\t' => col = (col / 4 + 1) * 4,
+            _ => return None,
+        }
+    }
+    (col >= 4).then_some("")
+}
+
+/// A CommonMark code fence opening: up to 3 spaces, then 3+ backticks or tildes.
+fn opens_fence(line: &str) -> Option<(char, usize)> {
+    let rest = line.strip_prefix("   ").or_else(|| line.strip_prefix("  "));
+    let rest = rest.or_else(|| line.strip_prefix(' ')).unwrap_or(line);
+    let ch = rest.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let len = rest.chars().take_while(|&c| c == ch).count();
+    let info = rest.get(len..).unwrap_or("");
+    (len >= 3 && !(ch == '`' && info.contains('`'))).then_some((ch, len))
+}
+
+fn closes_fence(line: &str, ch: char, len: usize) -> bool {
+    let rest = line.trim_start_matches(' ');
+    line.len() - rest.len() <= 3
+        && rest.chars().take_while(|&c| c == ch).count() >= len
+        && rest.trim_start_matches(ch).trim().is_empty()
+}
+
+/// abbr.py: defined abbreviations, wrapped in `<abbr title>` wherever they stand as whole
+/// words in text (not in code, raw HTML or image alt text).
+#[derive(Default)]
+struct Abbreviations {
+    titles: HashMap<String, String>,
+    re: Option<Regex>,
+}
+
+impl Abbreviations {
+    /// Later definitions win; a title of `""` or `''` removes the abbreviation.
+    fn new(defs: &[(String, String)]) -> Self {
+        let mut titles = HashMap::new();
+        for (abbr, title) in defs {
+            if title == "\"\"" || title == "''" {
+                titles.remove(abbr);
+            } else {
+                titles.insert(abbr.clone(), title.clone());
+            }
+        }
+        let mut keys: Vec<&String> = titles.keys().collect();
+        keys.sort_by_key(|k| std::cmp::Reverse(k.len()));
+        let pattern = keys
+            .iter()
+            .map(|k| regex::escape(k))
+            .collect::<Vec<_>>()
+            .join("|");
+        // A pattern too big for the regex size limit fails to build: no abbreviations then.
+        let re = (!keys.is_empty())
+            .then(|| Regex::new(&format!(r"\b(?:{pattern})\b")).ok())
+            .flatten();
+        Self { titles, re }
+    }
+
+    fn apply<'a>(&self, events: Vec<Event<'a>>) -> Vec<Event<'a>> {
+        let Some(re) = &self.re else { return events };
+        let mut out = Vec::with_capacity(events.len());
+        let mut image_depth = 0u32;
+        // pulldown-cmark splits text runs; join them so a word is matched whole.
+        let mut text: Option<String> = None;
+        for event in events {
+            if let Event::Text(t) = &event {
+                if image_depth == 0 {
+                    text.get_or_insert_with(String::new).push_str(t);
+                    continue;
+                }
+            }
+            if let Some(t) = text.take() {
+                self.wrap(&t, re, &mut out);
+            }
+            match &event {
+                Event::Start(Tag::Image { .. }) => image_depth = image_depth.saturating_add(1),
+                Event::End(TagEnd::Image) => image_depth = image_depth.saturating_sub(1),
+                _ => {}
+            }
+            out.push(event);
+        }
+        if let Some(t) = text {
+            self.wrap(&t, re, &mut out);
+        }
+        out
+    }
+
+    fn wrap(&self, text: &str, re: &Regex, out: &mut Vec<Event<'_>>) {
+        let mut last = 0;
+        for m in re.find_iter(text) {
+            let Some(title) = self.titles.get(m.as_str()) else {
+                continue;
+            };
+            out.push(Event::Text(
+                text.get(last..m.start()).unwrap_or("").to_string().into(),
+            ));
+            // ElementTree leaves `'` as is in attributes.
+            let title = html::escape(title).replace("&#x27;", "'");
+            out.push(Event::InlineHtml(
+                format!("<abbr title=\"{title}\">").into(),
+            ));
+            out.push(Event::Text(m.as_str().to_string().into()));
+            out.push(Event::InlineHtml("</abbr>".into()));
+            last = m.end();
+        }
+        out.push(Event::Text(
+            text.get(last..).unwrap_or("").to_string().into(),
+        ));
+    }
 }
 
 /// A heading being read: its start-tag attributes, inner events and plain text.
@@ -366,16 +642,13 @@ fn _task_lists(html: &str) -> String {
         .as_ref()
         .map(|re| {
             re.replace_all(html, |caps: &Captures| {
-                let indent = &caps[1];
-                let checked = if caps[2].to_lowercase() == "x" {
-                    " checked"
-                } else {
+                let checked = if caps.get(2).is_some_and(|m| m.as_str() == " ") {
                     ""
+                } else {
+                    " checked"
                 };
-                format!(
-                    "<li class=\"task-item\">{}<input type=\"checkbox\" disabled{}> ",
-                    indent, checked
-                )
+                // The whitespace before `[ ]` is dropped, as in py-md-view.
+                format!("<li class=\"task-item\"><input type=\"checkbox\" disabled{checked}> ")
             })
         })
         .unwrap_or(std::borrow::Cow::Borrowed(html))
@@ -697,8 +970,182 @@ mod tests {
     #[test]
     fn test_task_lists() {
         let input = "<li> [ ] task</li><li> [x] done</li>";
-        let expected = "<li class=\"task-item\"> <input type=\"checkbox\" disabled> task</li><li class=\"task-item\"> <input type=\"checkbox\" disabled checked> done</li>";
+        let expected = "<li class=\"task-item\"><input type=\"checkbox\" disabled> task</li><li class=\"task-item\"><input type=\"checkbox\" disabled checked> done</li>";
         assert_eq!(_task_lists(input), expected);
+    }
+
+    // Expected HTML in the tests below is py-md-view's render_markdown output
+    // (Python-Markdown 3.11.3), unless a comment says otherwise.
+    fn assert_renders(md: &str, want: &str) {
+        let (body, _) = render_markdown(md);
+        assert_eq!(body.trim_end(), want, "markdown {md:?}");
+    }
+
+    #[test]
+    fn task_lists_match_python() {
+        assert_renders(
+            "- [ ] todo\n- [x] done\n- [X] Done\n- [ ]nospace\n- [] no\n",
+            "<ul>\n<li class=\"task-item\"><input type=\"checkbox\" disabled> todo</li>\n\
+             <li class=\"task-item\"><input type=\"checkbox\" disabled checked> done</li>\n\
+             <li class=\"task-item\"><input type=\"checkbox\" disabled checked> Done</li>\n\
+             <li>[ ]nospace</li>\n<li>[] no</li>\n</ul>",
+        );
+        assert_renders(
+            "1. [ ] ordered\n2. [x] o2\n",
+            "<ol>\n<li class=\"task-item\"><input type=\"checkbox\" disabled> ordered</li>\n\
+             <li class=\"task-item\"><input type=\"checkbox\" disabled checked> o2</li>\n</ol>",
+        );
+        assert_renders(
+            "- [ ]   lots of space\n- [ ]\ttab\n",
+            "<ul>\n<li class=\"task-item\"><input type=\"checkbox\" disabled> lots of space</li>\n\
+             <li class=\"task-item\"><input type=\"checkbox\" disabled> tab</li>\n</ul>",
+        );
+        // The Python quirk: items of a loose list keep the literal `[ ]`.
+        assert_renders(
+            "- [ ] loose\n\n- [x] loose2\n",
+            "<ul>\n<li>\n<p>[ ] loose</p>\n</li>\n<li>\n<p>[x] loose2</p>\n</li>\n</ul>",
+        );
+        // Raw `<LI>` is not a task item (the Python regex is case-sensitive).
+        assert_renders("<LI>[ ] raw", "<LI>[ ] raw");
+    }
+
+    #[test]
+    fn admonitions_match_python() {
+        let cases = [
+            (
+                "!!! note\n    Body text.\n",
+                "<div class=\"admonition note\">\n<p class=\"admonition-title\">Note</p>\n<p>Body text.</p>\n</div>",
+            ),
+            (
+                "!!! warning \"Be careful\"\n    Body.\n\n    Second para.\n",
+                "<div class=\"admonition warning\">\n<p class=\"admonition-title\">Be careful</p>\n<p>Body.</p>\n<p>Second para.</p>\n</div>",
+            ),
+            (
+                "!!! note \"\"\n    No title.\n",
+                "<div class=\"admonition note\">\n<p>No title.</p>\n</div>",
+            ),
+            (
+                "!!! danger custom \"Two classes\"\n    x\n",
+                "<div class=\"admonition danger custom\">\n<p class=\"admonition-title\">Two classes</p>\n<p>x</p>\n</div>",
+            ),
+            (
+                "!!! note \"a *b* `c`\"\n    x\n",
+                "<div class=\"admonition note\">\n<p class=\"admonition-title\">a <em>b</em> <code>c</code></p>\n<p>x</p>\n</div>",
+            ),
+            (
+                "!!! note\n    outer\n\n    !!! tip\n        inner\n",
+                "<div class=\"admonition note\">\n<p class=\"admonition-title\">Note</p>\n<p>outer</p>\n\
+                 <div class=\"admonition tip\">\n<p class=\"admonition-title\">Tip</p>\n<p>inner</p>\n</div>\n</div>",
+            ),
+            (
+                "text\n!!! note\n    body\n",
+                "<p>text</p>\n<div class=\"admonition note\">\n<p class=\"admonition-title\">Note</p>\n<p>body</p>\n</div>",
+            ),
+            (
+                "!!! note\nnot indented\n",
+                "<div class=\"admonition note\">\n<p class=\"admonition-title\">Note</p>\n</div>\n<p>not indented</p>",
+            ),
+            (
+                "!!! Note\n    x\n",
+                "<div class=\"admonition note\">\n<p class=\"admonition-title\">Note</p>\n<p>x</p>\n</div>",
+            ),
+            (
+                "!!!note\n    x\n",
+                "<div class=\"admonition note\">\n<p class=\"admonition-title\">Note</p>\n<p>x</p>\n</div>",
+            ),
+            (
+                "!!! note-x \"T\"\n    x\n",
+                "<div class=\"admonition note-x\">\n<p class=\"admonition-title\">T</p>\n<p>x</p>\n</div>",
+            ),
+            (
+                "!!! note\n",
+                "<div class=\"admonition note\">\n<p class=\"admonition-title\">Note</p>\n</div>",
+            ),
+            // Not admonitions. (Python keeps the 4-space indent of `x` in the paragraph.)
+            ("??? note\n    x\n", "<p>??? note\nx</p>"),
+            ("!!! note \"unterminated\n    x\n", "<p>!!! note \"unterminated\nx</p>"),
+            ("!!! note \"T\" extra\n    x\n", "<p>!!! note \"T\" extra\nx</p>"),
+        ];
+        for (md, want) in cases {
+            assert_renders(md, want);
+        }
+    }
+
+    #[test]
+    fn admonition_markers_in_fenced_code_stay_code() {
+        assert_renders(
+            "```\n!!! note\n    x\n*[A]: y\n```\n\nA\n",
+            "<div class=\"codehilite\"><pre><span></span><code>!!! note\n    x\n*[A]: y\n</code></pre></div>\n<p>A</p>",
+        );
+        // Rust only: Python-Markdown reads no indented fences, pulldown-cmark does; a fence
+        // left open in an admonition body is closed with the admonition.
+        assert_renders(
+            "!!! note\n    ```\n    code\nafter\n",
+            "<div class=\"admonition note\">\n<p class=\"admonition-title\">Note</p>\n\
+             <div class=\"codehilite\"><pre><span></span><code>code\n</code></pre></div></div>\n<p>after</p>",
+        );
+    }
+
+    #[test]
+    fn hostile_admonition_titles_and_classes_stay_inert() {
+        // Python passes this title's raw HTML through (CSP then blocks the script); a title
+        // pulldown-cmark reads as an HTML block is escaped here instead.
+        assert_renders(
+            "!!! tip \"<script>alert(1)</script> & \\\"q\\\"\"\n    x\n",
+            "<div class=\"admonition tip\">\n<p class=\"admonition-title\">&lt;script&gt;alert(1)&lt;/script&gt; &amp; \\&quot;q\\&quot;</p>\n<p>x</p>\n</div>",
+        );
+        // Inline raw HTML is kept, as in Python, and script tags are stripped as everywhere.
+        assert_renders(
+            "!!! tip \"a <script>x</script> b\"\n    x\n",
+            "<div class=\"admonition tip\">\n<p class=\"admonition-title\">a  b</p>\n<p>x</p>\n</div>",
+        );
+        // Quotes and angle brackets cannot reach the class attribute.
+        assert_renders("!!! a\"b\n    x\n", "<p>!!! a\"b\nx</p>");
+        // Deep nesting is bounded and does not overflow the stack.
+        let deep: String = (0..200)
+            .map(|d| format!("{}!!! note\n", "    ".repeat(d)))
+            .collect();
+        let (body, _) = render_markdown(&deep);
+        assert_eq!(
+            body.matches("<div class=\"admonition note\">").count(),
+            MAX_ADMONITION_DEPTH
+        );
+    }
+
+    #[test]
+    fn abbreviations_match_python() {
+        let cases = [
+            (
+                "The HTML spec is maintained by W3C. HTML5 HTMLx xHTML.\n\n*[HTML]: Hyper Text Markup Language\n*[W3C]:  World Wide Web Consortium\n",
+                "<p>The <abbr title=\"Hyper Text Markup Language\">HTML</abbr> spec is maintained by <abbr title=\"World Wide Web Consortium\">W3C</abbr>. HTML5 HTMLx xHTML.</p>",
+            ),
+            (
+                "A \"q\" <b>.\n\n*[q]: say \"hi\" <x> & y's\n",
+                "<p>A \"<abbr title=\"say &quot;hi&quot; &lt;x&gt; &amp; y's\">q</abbr>\" <b>.</p>",
+            ),
+            ("Use C++ now.\n\n*[C++]: plus\n", "<p>Use C++ now.</p>"),
+            (
+                "`HTML` and HTML and [HTML](x) and **HTML**\n\n*[HTML]: H\n",
+                "<p><code>HTML</code> and <abbr title=\"H\">HTML</abbr> and <a href=\"x\"><abbr title=\"H\">HTML</abbr></a> and <strong><abbr title=\"H\">HTML</abbr></strong></p>",
+            ),
+            (
+                "# HTML\n\nHTML\n\n*[HTML]: H\n",
+                "<h1 id=\"html\"><abbr title=\"H\">HTML</abbr><a class=\"headerlink\" href=\"#html\" title=\"Permanent link\"></a></h1>\n<p><abbr title=\"H\">HTML</abbr></p>",
+            ),
+            ("*[A]: one\n*[A]: two\n\nA\n", "<p><abbr title=\"two\">A</abbr></p>"),
+            ("*[A]: one\n*[A]: \"\"\n\nA\n", "<p>A</p>"),
+            ("*[a b]: two words\n\na b\n", "<p><abbr title=\"two words\">a b</abbr></p>"),
+            ("*[A]:\n  on the next line\n\nA\n", "<p><abbr title=\"on the next line\">A</abbr></p>"),
+            (
+                "!!! note \"HTML\"\n    HTML\n\n*[HTML]: H\n",
+                "<div class=\"admonition note\">\n<p class=\"admonition-title\"><abbr title=\"H\">HTML</abbr></p>\n<p><abbr title=\"H\">HTML</abbr></p>\n</div>",
+            ),
+            // Image alt text is an attribute: never wrapped (Python orders alt first).
+            ("![HTML](a.png)\n\n*[HTML]: H\n", "<p><img src=\"a.png\" alt=\"HTML\" /></p>"),
+        ];
+        for (md, want) in cases {
+            assert_renders(md, want);
+        }
     }
 
     #[test]
