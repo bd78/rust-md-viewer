@@ -1,7 +1,7 @@
 # Attribution & Licenses
 
 - **Mermaid.js**: MIT License (Copyright (c) 2015-present Knut Sveidqvist, fetched from jsDelivr CDN)
-- **Syntect**: MIT License (Syntax highlighting engine and default themes)
+- **Syntect**: MIT License (Syntax highlighting engine and default themes). The code colours use three of its bundled themes: base16-ocean light and dark (base16, Chris Kempson, MIT) and InspiredGitHub (Seth Lopez, MIT)
 - **Pulldown-cmark**: MIT License (Markdown parsing engine)
 - **Wry & Tao**: MIT / Apache-2.0 Licenses (WebView host and event loop)
 - **RFD**: MIT License (Native file dialogs and message boxes)

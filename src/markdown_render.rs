@@ -7,6 +7,9 @@ use syntect::parsing::SyntaxSet;
 
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
 
+/// Class names on highlighted code; page.rs builds its colour rules with the same style.
+pub const CLASS_STYLE: syntect::html::ClassStyle = syntect::html::ClassStyle::Spaced;
+
 fn is_tag_boundary(c: char) -> bool {
     " \t\n\x0C\r/>".contains(c)
 }
@@ -146,7 +149,7 @@ pub fn render_markdown(text: &str) -> (String, String) {
                         syntect::html::ClassedHTMLGenerator::new_with_class_style(
                             syntax,
                             &SYNTAX_SET,
-                            syntect::html::ClassStyle::Spaced,
+                            CLASS_STYLE,
                         );
                     let mut highlighted = Ok(());
                     for line in code.lines() {
