@@ -5,7 +5,7 @@ use crate::documents::{
     svg_dimensions, Kind,
 };
 use crate::html::{escape, thousands};
-use crate::markdown_render::render_markdown;
+use crate::markdown_render::{mermaid_block, render_markdown};
 use crate::security::file_url;
 use std::path::{Path, PathBuf};
 
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq)]
 pub struct DocParts {
     pub body: String,
-    /// "doc" or "image" (Python's "mermaid" mode waits for mermaid.js).
+    /// "doc", "mermaid" or "image".
     pub mode: &'static str,
     pub subtitle: String,
     /// The folder relative links resolve against (`<base href>`).
@@ -21,6 +21,8 @@ pub struct DocParts {
     pub vector: bool,
     pub view_box: Option<(f64, f64)>,
     pub csv: bool,
+    /// The page loads mermaid.js (documents.py's `with_mermaid`).
+    pub with_mermaid: bool,
 }
 
 impl DocParts {
@@ -33,13 +35,13 @@ impl DocParts {
             vector: false,
             view_box: None,
             csv: false,
+            with_mermaid: false,
         }
     }
 }
 
 /// Parses `path` (absolute, a regular file) into page parts; the caller checks it exists.
 /// Fails only when the file cannot be read.
-// shortcut: Mermaid files and fences show a notice or the raw source; they need mermaid.js (T3.3).
 pub fn document_parts(path: &Path, csv_align: bool) -> std::io::Result<DocParts> {
     let kind = classify(path);
     let ext = suffix(path);
@@ -70,12 +72,24 @@ pub fn document_parts(path: &Path, csv_align: bool) -> std::io::Result<DocParts>
             vector,
             view_box: if vector { svg_dimensions(path) } else { None },
             csv: false,
+            with_mermaid: false,
         });
     }
     let text = read_text(path)?;
     let note = cut_note(path);
     Ok(match kind {
-        Kind::Markdown => DocParts::doc(render_markdown(&text).0, note, path),
+        Kind::Markdown => {
+            let body = render_markdown(&text).0;
+            DocParts {
+                with_mermaid: body.contains(r#"class="mermaid""#),
+                ..DocParts::doc(body, note, path)
+            }
+        }
+        Kind::Mermaid => DocParts {
+            mode: "mermaid",
+            with_mermaid: true,
+            ..DocParts::doc(mermaid_block(&text), note, path)
+        },
         Kind::Csv => {
             let (rows, width, delimiter, truncated) = parse_delimited(&text, &ext);
             let body = render_delimited(&rows, width, delimiter, csv_align, truncated);
@@ -91,7 +105,7 @@ pub fn document_parts(path: &Path, csv_align: bool) -> std::io::Result<DocParts>
             }
         }
         // shortcut: .svgz is gzip and needs decompressing first; shown as a notice until a gzip decoder is added.
-        Kind::Svg | Kind::Raster | Kind::Mermaid => DocParts::doc(
+        Kind::Svg | Kind::Raster => DocParts::doc(
             format!(
                 r#"<div class="csv-info">Preview of {} files is not implemented yet.</div>"#,
                 escape(&ext)
@@ -159,6 +173,27 @@ mod tests {
         let parts = document_parts(&csv, false).unwrap();
         assert!(parts.csv);
         assert_eq!(parts.subtitle, "3 × 2");
+    }
+
+    #[test]
+    fn mermaid_fences_and_files_become_diagrams_as_python_writes_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let figure = r#"<div class="mermaid-figure"><pre class="mermaid" data-src="graph TD; A--&gt;B">graph TD; A--&gt;B</pre></div>"#;
+        let md = dir.path().join("a.md");
+        std::fs::write(&md, "# T\n\n```mermaid\ngraph TD; A-->B\n```\n").unwrap();
+        let parts = document_parts(&md, false).unwrap();
+        assert!(parts.body.contains(figure), "{}", parts.body);
+        assert_eq!((parts.mode, parts.with_mermaid), ("doc", true));
+        for name in ["b.mmd", "c.MERMAID"] {
+            let file = dir.path().join(name);
+            std::fs::write(&file, "\ngraph TD; A-->B\n\n").unwrap();
+            let parts = document_parts(&file, false).unwrap();
+            assert_eq!(parts.body, figure);
+            assert_eq!((parts.mode, parts.with_mermaid), ("mermaid", true));
+            assert_eq!(parts.base.as_deref(), Some(dir.path()));
+        }
+        std::fs::write(&md, "# No diagram\n\n```js\nx\n```\n").unwrap();
+        assert!(!document_parts(&md, false).unwrap().with_mermaid);
     }
 
     #[test]

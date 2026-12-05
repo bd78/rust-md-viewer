@@ -193,7 +193,8 @@ pub fn render_markdown(text: &str) -> (String, String) {
     (body, toc)
 }
 
-fn mermaid_block(source: &str) -> String {
+/// Wraps mermaid source in the element mermaid.js looks for (markdown_render.py).
+pub fn mermaid_block(source: &str) -> String {
     let escaped = html::escape(source.trim());
     format!(
         r#"<div class="mermaid-figure"><pre class="mermaid" data-src="{}">{}</pre></div>"#,

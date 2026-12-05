@@ -19,6 +19,9 @@ pub const ORIGIN: &str = if cfg!(windows) {
     "mdview://localhost"
 };
 
+/// Where the protocol serves the verified local mermaid.min.js (page.py used its `file:` URL).
+pub const MERMAID_PATH: &str = "/asset/mermaid.min.js";
+
 const PAGE_PREFIX: &str = "/page/";
 const FILE_PREFIX: &str = "/file/";
 

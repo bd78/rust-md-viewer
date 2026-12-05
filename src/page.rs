@@ -9,9 +9,10 @@ use std::path::Path;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
+use crate::config::MERMAID_CDN;
 use crate::config::{font_label, style_label, APP_NAME, FONTS, STYLES, ZOOM_STEPS};
 use crate::html::escape;
-use crate::security::{csp, file_url};
+use crate::security::{csp, file_url, MERMAID_PATH, ORIGIN};
 use crate::sidebar::{DocNode, FsNode};
 use crate::viewer::DocParts;
 
@@ -289,6 +290,25 @@ pub fn token(bytes: usize) -> Option<String> {
     Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf))
 }
 
+/// The scripts that load mermaid.js and then render (page.py): the verified local copy through
+/// our protocol when there is one, else the pinned CDN URL with its SRI hash. Both carry the
+/// nonce, so the CSP stays nonce-only, as page.py's does. The second script runs once the first
+/// has loaded or failed.
+fn mermaid_tag(nonce: &str, local: bool) -> String {
+    let (src, integrity) = if local {
+        (format!("{ORIGIN}{MERMAID_PATH}"), String::new())
+    } else {
+        let integrity = crate::assets::mermaid_integrity().map_or_else(String::new, |i| {
+            format!(r#" integrity="{i}" crossorigin="anonymous""#)
+        });
+        (MERMAID_CDN.to_string(), integrity)
+    };
+    format!(
+        r#"<script nonce="{nonce}" src="{}"{integrity}></script><script nonce="{nonce}">__mdv_mermaidReady()</script>"#,
+        escape(&src)
+    )
+}
+
 /// Assembles a complete page for the webview (page.py's `build_page`).
 pub fn build_page(parts: &DocParts, title: &str, view: &View) -> String {
     let style = if STYLES.contains(&view.style) {
@@ -335,6 +355,11 @@ pub fn build_page(parts: &DocParts, title: &str, view: &View) -> String {
     let nonce = token(16);
     let csp = csp(nonce.as_deref());
     let nonce = nonce.unwrap_or_default();
+    let mermaid = if parts.with_mermaid {
+        mermaid_tag(&nonce, crate::assets::mermaid_script().is_some())
+    } else {
+        String::new()
+    };
     let body_class = format!(
         "mode-{mode}{}{}{}",
         if single { " single-tab" } else { "" },
@@ -379,7 +404,7 @@ pub fn build_page(parts: &DocParts, title: &str, view: &View) -> String {
 <div id="toast"></div>
 <script nonce="{nonce}">window.__MDV__ = {cfg_json};</script>
 <script nonce="{nonce}">{VIEWER_JS}</script>
-
+{mermaid}
 </body>
 </html>
 "#
@@ -411,6 +436,7 @@ fn blank(body: String) -> DocParts {
         vector: false,
         view_box: None,
         csv: false,
+        with_mermaid: false,
     }
 }
 
@@ -479,6 +505,7 @@ mod tests {
             vector: false,
             view_box: None,
             csv: false,
+            with_mermaid: false,
         }
     }
 
@@ -575,6 +602,60 @@ mod tests {
             !page("github").contains(nonce),
             "every page gets a fresh nonce"
         );
+    }
+
+    #[test]
+    fn mermaid_loads_from_our_protocol_or_the_pinned_cdn_with_the_nonce() {
+        let local = mermaid_tag("N", true);
+        assert_eq!(
+            local,
+            format!(
+                r#"<script nonce="N" src="{ORIGIN}/asset/mermaid.min.js"></script><script nonce="N">__mdv_mermaidReady()</script>"#
+            )
+        );
+        let cdn = mermaid_tag("N", false);
+        assert!(cdn.starts_with(&format!(
+            r#"<script nonce="N" src="{MERMAID_CDN}" integrity="sha256-"#
+        )));
+        assert!(cdn.contains(
+            r#"crossorigin="anonymous"></script><script nonce="N">__mdv_mermaidReady()</script>"#
+        ));
+    }
+
+    #[test]
+    fn only_a_page_with_a_diagram_loads_mermaid_and_the_csp_never_changes() {
+        let sidebar = Sidebar::default();
+        let view = View {
+            style: "github",
+            font: "system",
+            zoom: 1.0,
+            fit: false,
+            scroll: 0.0,
+            can_go_back: false,
+            tabs: &[],
+            active_tab: 0,
+            sidebar: &sidebar,
+            csv_align: false,
+            find_query: "",
+        };
+        let plain = build_page(&doc("<p>x</p>"), "t", &view);
+        assert!(!plain.contains("__mdv_mermaidReady()</script>"));
+        let parts = DocParts {
+            with_mermaid: true,
+            ..doc(
+                r#"<div class="mermaid-figure"><pre class="mermaid" data-src="graph TD">graph TD</pre></div>"#,
+            )
+        };
+        let html = build_page(&parts, "t", &view);
+        let start = html.find("script-src 'nonce-").unwrap() + "script-src 'nonce-".len();
+        let nonce = html[start..].split('\'').next().unwrap();
+        // Whichever source is used, page.py's nonce-only policy covers it: no CDN origin.
+        assert!(html.contains(&format!(r#"content="{}""#, csp(Some(nonce)))));
+        assert!(!csp(Some(nonce)).contains("jsdelivr"));
+        assert!(html.contains(&format!(
+            r#"<script nonce="{nonce}">__mdv_mermaidReady()</script>"#
+        )));
+        assert_eq!(html.matches(&format!(r#"nonce="{nonce}""#)).count(), 4);
     }
 
     #[test]
