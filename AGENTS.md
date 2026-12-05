@@ -58,7 +58,9 @@ These apply to every agent and every session in this repository. A later section
 
 Dependencies and assets use SPDX identifiers. This list is allowed:
 `ISC`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `Apache-2.0`, `OFL-1.1`, `Ubuntu-font-1.0`, `Bitstream-Vera`,
-`CC0-1.0`, `CC-BY-4.0`, `CC-BY-SA-4.0`, `LicenseRef-Public-Domain`, `Unicode-3.0`. An `AND` expression is allowed
+`CC0-1.0`, `CC-BY-4.0`, `CC-BY-SA-4.0`, `LicenseRef-Public-Domain`, `Unicode-3.0`, `Zlib`, `CDLA-Permissive-2.0`,
+`MPL-2.0` (MPL-2.0 is file-level copyleft: allowed for unmodified dependencies, such as the CSS crates wry pulls in;
+never copy MPL code into this repository). An `AND` expression is allowed
 when every identifier is in the list; an `OR` expression when at least one choice is (we take that one, as with
 `Unlicense OR MIT`). Check a crate and everything it pulls in before committing it: add it to `Cargo.toml`, then
 read the `license` of every package `cargo metadata --format-version 1 --all-features` lists. A package with a null `license` and a

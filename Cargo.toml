@@ -2,7 +2,7 @@
 name = "rust-md-viewer"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "Read-only desktop viewer for Markdown, Mermaid, CSV, SVG and images (Rust port of md-view)"
 
 [lib]
@@ -28,7 +28,6 @@ base64 = "0.22"
 wry = "0.49"
 tao = "0.31"
 rfd = "0.15"
-image = "0.25"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 
 [dev-dependencies]
@@ -39,3 +38,6 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"

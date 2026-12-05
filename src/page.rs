@@ -590,7 +590,7 @@ mod tests {
 
     #[test]
     fn highlighted_code_gets_colour_rules_in_every_style() {
-        let (body, _) = crate::markdown_render::render_markdown(
+        let body = crate::markdown_render::render_markdown(
             "```rust\n// note\nfn main() { let s = \"x\"; }\n```\n",
         );
         assert!(body.contains(r#"<span class="string quoted double rust">"#));
@@ -750,7 +750,12 @@ mod tests {
     fn find_query_and_paths_cannot_close_the_config_script() {
         let hostile = "/home/me/</script><meta http-equiv=refresh content=0;url=x>&/notes.md";
         let sidebar = Sidebar {
-            docs: build_doc_tree(&[PathBuf::from(hostile)], 0, &HashSet::new()),
+            docs: build_doc_tree(
+                &[PathBuf::from(hostile)],
+                0,
+                &HashSet::new(),
+                &HashSet::new(),
+            ),
             ..Sidebar::default()
         };
         for query in ["</script><b>x</b>", "<!--<script></script>"] {
