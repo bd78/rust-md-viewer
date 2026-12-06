@@ -742,12 +742,8 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(!seen.contains(&'Q'));
         unblock.send(()).unwrap();
-        loop {
-            let letter = late.recv_timeout(Duration::from_secs(5)).unwrap();
-            seen.push(letter);
-            if letter == 'Q' {
-                break;
-            }
+        while !(seen.contains(&'C') && seen.contains(&'Q')) {
+            seen.push(late.recv_timeout(Duration::from_secs(5)).unwrap());
         }
         seen.sort_unstable();
         assert_eq!(seen, ['C', 'Q']);
