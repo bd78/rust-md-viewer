@@ -266,7 +266,8 @@ fn preprocess(
         if fence.is_none() && !blank {
             if list_item.is_some() {
                 in_list = true;
-            } else if after_blank && dedent(line).is_none() {
+            } else if (after_blank && dedent(line).is_none()) || lists::is_atx_heading(line) {
+                // A heading ends the list even with no blank line (as in `lists`).
                 in_list = false;
             }
         }
@@ -1786,5 +1787,13 @@ Content
         assert!(body.contains("<summary>Details</summary>"));
         assert!(body.contains("<kbd>Ctrl</kbd>"));
         assert!(body.contains(r#"width="100""#));
+    }
+
+    #[test]
+    fn a_heading_that_ends_a_list_ends_it_for_admonitions_too() {
+        // Python-Markdown: the heading ends the list, so the indented note is a code block.
+        let body = render_markdown("- item\n# Heading\n\n    !!! note\n        body\n");
+        assert!(!body.contains("admonition"), "{body}");
+        assert!(body.contains("!!! note"), "{body}");
     }
 }

@@ -640,7 +640,8 @@ Recorded when #52 merged. Each is a finding from the CodeRabbit CLI review that 
 - [ ] `~//a.md` (`src/cli.rs`): repeated separators after `~` drop the home directory. Strip leading separators before joining.
 - [x] Heading inline code id: `## Use `code`{.x}` gets id `use`, not `use-code`.
 - [ ] Heading ids with attribute lists in edge cases (`src/markdown_render.rs`, `heading_names`): names come from the events after attr_list, so a list split across a soft line break (`{.x` newline `.y}`) is read as one list; a heading with raw HTML inside a quoted attribute value (`{.x title="<b>"}`) keeps the wrong id; a heading's names do not follow attr_list's run rules after an element that starts a run inside emphasis.
-- [ ] A heading after a list item without a blank line does not end the list before an indented `!!! note` (`src/markdown_render.rs`).
+- [x] A heading after a list item without a blank line does not end the list before an indented `!!! note` (`src/markdown_render.rs`).
+- [ ] `#Heading` (no space after the hashes) is a heading in Python-Markdown but a paragraph in pulldown-cmark, so it does not end a list and an indented `!!! note` after it becomes an admonition inside the item (`src/markdown_render.rs`, `lists::is_atx_heading`). Matching it means rewriting such lines outside fences, which also changes `#word` lines in general.
 - [ ] Footnote marker `///Footnotes Go Here///` is not replaced by the footnote section.
 - [ ] `markdown="block"` on `address` is ignored; a `markdown="0"` subtree is not kept raw; `-->` comments are not skipped when finding the closing tag (`src/markdown_render/md_in_html.rs`).
 - [ ] `tag_end` runs on every `<` in a marked block and can be quadratic on a line of many `<` (`src/markdown_render/md_in_html.rs`).

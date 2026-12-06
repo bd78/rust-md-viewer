@@ -20,7 +20,7 @@ pub(super) fn python_indents(text: &str) -> Cow<'_, str> {
 }
 
 /// A heading cannot continue a list item's paragraph, so it always ends the list.
-fn is_atx_heading(line: &str) -> bool {
+pub(super) fn is_atx_heading(line: &str) -> bool {
     let hashes = line.bytes().take_while(|&b| b == b'#').count();
     (1..=6).contains(&hashes)
         && line
