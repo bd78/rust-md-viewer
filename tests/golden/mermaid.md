@@ -10,3 +10,13 @@ flowchart LR
     ```
 
 After the diagram.
+
+~~~ { .mermaid }
+pie
+    "Oak" : 3
+~~~
+
+```{.mermaid}
+graph TD
+    Root --> Leaf
+```

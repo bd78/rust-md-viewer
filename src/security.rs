@@ -33,12 +33,16 @@ pub const MAX_SERVED_BYTES: u64 = 64 << 20;
 /// carrying this page's nonce run: a document's own `<script>` or `onerror=` would otherwise
 /// reach the host API. Without a nonce no script runs at all: a fixed one would be a nonce a
 /// document could copy.
+///
+/// `base-uri` is ours, not page.py's, and is defence in depth: HTML uses the first `<base>`,
+/// which is the page's own, so a document's `<base>` in the body is already ignored; this
+/// keeps it so if a page ever has none. `'none'` would refuse the page's own `<base>` too.
 pub fn csp(nonce: Option<&str>) -> String {
     let scripts = nonce.map_or_else(|| "'none'".to_string(), |n| format!("'nonce-{n}'"));
     format!(
         "default-src 'self' file: data: blob: https:; script-src {scripts}; \
          style-src 'unsafe-inline' file: {ORIGIN}; img-src file: data: blob: https: {ORIGIN}; \
-         object-src 'none'; frame-src 'none'; form-action 'none';"
+         object-src 'none'; frame-src 'none'; form-action 'none'; base-uri {ORIGIN};"
     )
 }
 
@@ -252,6 +256,25 @@ pub fn read_capped(file: File, cap: u64) -> Result<Vec<u8>, Refusal> {
     Ok(bytes)
 }
 
+/// The bytes the protocol sends for a served file: the file, at most `cap`, and a `.svgz` is
+/// gzip inflated to at most `cap` too, so a small bomb cannot make the response unbounded.
+/// The engine inflated it itself when py-md-view loaded it from a `file:` URL.
+pub fn read_served(path: &Path, file: File, cap: u64) -> Result<Vec<u8>, Refusal> {
+    let bytes = read_capped(file, cap)?;
+    if crate::documents::suffix(path) != ".svgz" {
+        return Ok(bytes);
+    }
+    let mut svg = Vec::new();
+    flate2::read::MultiGzDecoder::new(bytes.as_slice())
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut svg)
+        .map_err(|_| Refusal::NotFound)?;
+    if svg.len() as u64 > cap {
+        return Err(Refusal::TooLarge);
+    }
+    Ok(svg)
+}
+
 /// The Content-Type for a served file, by extension; unknown types are opaque bytes.
 pub fn content_type(path: &Path) -> &'static str {
     match crate::documents::suffix(path).as_str() {
@@ -262,7 +285,7 @@ pub fn content_type(path: &Path) -> &'static str {
         ".bmp" => "image/bmp",
         ".ico" => "image/x-icon",
         ".avif" => "image/avif",
-        ".svg" => "image/svg+xml",
+        ".svg" | ".svgz" => "image/svg+xml",
         ".css" => "text/css; charset=utf-8",
         _ => "application/octet-stream",
     }
@@ -279,10 +302,99 @@ mod tests {
             format!(
                 "default-src 'self' file: data: blob: https:; script-src 'nonce-N'; \
                  style-src 'unsafe-inline' file: {ORIGIN}; img-src file: data: blob: https: {ORIGIN}; \
-                 object-src 'none'; frame-src 'none'; form-action 'none';"
+                 object-src 'none'; frame-src 'none'; form-action 'none'; base-uri {ORIGIN};"
             )
         );
         assert!(!csp(Some("N")).contains("unsafe-eval"));
+    }
+
+    /// The sources a directive allows; a missing directive falls back to `default-src`.
+    fn directive(policy: &str, name: &str) -> Vec<String> {
+        let find = |name: &str| {
+            policy
+                .split(';')
+                .map(str::trim)
+                .find_map(|d| d.strip_prefix(name)?.strip_prefix(' '))
+                .map(|s| s.split_whitespace().map(String::from).collect::<Vec<_>>())
+        };
+        find(name).or_else(|| find("default-src")).unwrap()
+    }
+
+    /// T1.4: each hostile snippet is either removed or made inert by the sanitiser, or blocked by
+    /// the CSP. py-md-view relies on the same CSP plus its meta and `name=` rewrites.
+    #[test]
+    fn hostile_document_html_is_neutralised() {
+        let policy = csp(Some("N"));
+        let scripts = directive(&policy, "script-src");
+        // Inline handlers, `javascript:` URLs, unnonced and remote scripts: only the nonce runs.
+        assert_eq!(scripts, ["'nonce-N'"]);
+        let render = crate::markdown_render::render_markdown;
+        for snippet in [
+            r#"<img src=x onerror="evil()">"#,
+            r#"<a href="javascript:evil()">x</a>"#,
+            r#"<svg onload="evil()"><circle r="1"/></svg>"#,
+            r#"<script src="https://example.com/x.js">"#,
+            r#"<div onclick="evil()" onmouseover=evil()>x</div>"#,
+        ] {
+            // Left in the page as py-md-view leaves it (the CSP stops it), or removed (T1.4).
+            let html = render(snippet);
+            assert!(
+                html.contains(snippet)
+                    || (!html.contains("evil()") && !html.contains("example.com")),
+                "{snippet}: {html}"
+            );
+        }
+        // A closed <script>, also inside SVG, is removed outright.
+        for snippet in [
+            "<script>evil()</script>",
+            "<SCRIPT type=module>\nevil()\n</SCRIPT>",
+            "<svg><script>evil()</script></svg>",
+        ] {
+            let html = render(snippet);
+            assert!(!html.contains("evil"), "{snippet}: {html}");
+        }
+        // <meta http-equiv>: CSP cannot stop a refresh, so the pragma is emptied (first copy wins).
+        let html = render(r#"<meta http-equiv="refresh" content="0;url=https://example.com">"#);
+        assert!(
+            html.contains(r#"<meta http-equiv="" http-equiv="refresh""#),
+            "{html}"
+        );
+        let html = render("<div>\n<META/HTTP-EQUIV=refresh content=0>\n</div>");
+        assert!(html.contains(r#"<meta http-equiv=""/HTTP-EQUIV"#), "{html}");
+        // Plugins, frames and form posts are refused outright.
+        assert_eq!(directive(&policy, "object-src"), ["'none'"]);
+        assert_eq!(directive(&policy, "frame-src"), ["'none'"]);
+        assert_eq!(directive(&policy, "form-action"), ["'none'"]);
+        // <base>: only one of ours (the page's own comes first anyway, see page.rs).
+        assert_eq!(directive(&policy, "base-uri"), [ORIGIN]);
+        // Named <img>/<form>/<embed>/<iframe>/<object> cannot replace document methods.
+        for tag in ["img", "form", "embed", "iframe", "object"] {
+            let html = render(&format!(r#"<{tag} name="getElementById">"#));
+            assert!(html.contains("data-mdv-name="), "{tag}: {html}");
+        }
+        assert!(render(r#"<object id="body">"#).contains("data-mdv-id="));
+        // Styles: inline only; a remote stylesheet is refused. `url()` in a style loads as an
+        // image, which, as in page.py, may come from https: (a remote picture, never a script).
+        let styles = directive(&policy, "style-src");
+        assert!(
+            !styles.iter().any(|s| s == "https:" || s == "*"),
+            "{styles:?}"
+        );
+        assert!(directive(&policy, "img-src").contains(&"https:".to_string()));
+        // Navigation away from our pages is refused by the webview host.
+        assert!(!is_our_page("javascript:evil()"));
+        // Legitimate README HTML passes through unchanged.
+        for snippet in [
+            r#"<p align="center"><img src="logo.png" width="120" alt="logo"></p>"#,
+            "<details><summary>More</summary>\n\nText\n\n</details>",
+            "<kbd>Ctrl</kbd>+<kbd>C</kbd><br><sup>1</sup>",
+            r#"<svg width="10" height="10"><rect width="10" height="10"/></svg>"#,
+            "<table><tr><td>x</td></tr></table>",
+        ] {
+            let html = render(snippet);
+            let first = snippet.lines().next().unwrap();
+            assert!(html.contains(first), "{snippet}: {html}");
+        }
     }
 
     #[test]
@@ -371,6 +483,47 @@ mod tests {
         assert_eq!(content_type(&file), "image/png");
         assert_eq!(content_type(Path::new("a.SVG")), "image/svg+xml");
         assert_eq!(content_type(Path::new("a.exe")), "application/octet-stream");
+        assert_eq!(content_type(Path::new("a.svgz")), "image/svg+xml");
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gz.write_all(bytes).unwrap();
+        gz.finish().unwrap()
+    }
+
+    #[test]
+    fn svgz_is_served_inflated_and_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.SVGZ");
+        let svg = b"<svg viewBox='0 0 4 2'></svg>";
+        std::fs::write(&file, gzip(svg)).unwrap();
+        let open = || File::open(&file).unwrap();
+        assert_eq!(read_served(&file, open(), 1 << 20), Ok(svg.to_vec()));
+        // Each gzip member is inflated: a declaration in one member and the element in the next.
+        let mut members = gzip(b"<?xml version='1.0'?>");
+        members.extend(gzip(svg));
+        std::fs::write(&file, members).unwrap();
+        let joined = b"<?xml version='1.0'?><svg viewBox='0 0 4 2'></svg>";
+        assert_eq!(read_served(&file, open(), 1 << 20), Ok(joined.to_vec()));
+        // A bomb: 4 MiB of zeros in a few KiB is cut at the cap, not inflated whole.
+        std::fs::write(&file, gzip(&vec![0u8; 4 << 20])).unwrap();
+        assert!(open().metadata().unwrap().len() < 64 << 10);
+        assert_eq!(read_served(&file, open(), 1 << 20), Err(Refusal::TooLarge));
+        // Truncated, empty or not gzip at all: refused, never a panic.
+        let whole = gzip(svg);
+        for bad in [&whole[..whole.len() / 2], b"", b"<svg/>"] {
+            std::fs::write(&file, bad).unwrap();
+            assert_eq!(read_served(&file, open(), 1 << 20), Err(Refusal::NotFound));
+        }
+        // Other files pass through untouched, gzip or not.
+        let png = dir.path().join("x.png");
+        std::fs::write(&png, &whole).unwrap();
+        assert_eq!(
+            read_served(&png, File::open(&png).unwrap(), 1 << 20),
+            Ok(whole)
+        );
     }
 
     #[cfg(windows)]

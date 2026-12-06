@@ -12,8 +12,9 @@
     clippy::unreachable
 )]
 
+use md_view::assets::{fetch_mermaid, FETCH_TIMEOUT};
 use md_view::association::{register_command, unregister_command, Outcome};
-use md_view::cli::{not_implemented, parse_args};
+use md_view::cli::{parse_args, resolve_paths, HELP};
 use md_view::config::{data_dir, APP_NAME};
 use md_view::host::run_host;
 use md_view::instance::{launch, Launch};
@@ -93,13 +94,7 @@ fn main() -> ExitCode {
     };
 
     if parsed.help {
-        report(
-            &format!(
-                "md-view {} — read-only document viewer\nUsage: md-view [OPTIONS] [FILES...]",
-                env!("CARGO_PKG_VERSION")
-            ),
-            false,
-        );
+        report(HELP, false);
         return ExitCode::SUCCESS;
     }
 
@@ -121,31 +116,43 @@ fn main() -> ExitCode {
         return ExitCode::from(code);
     }
 
-    let missing = not_implemented(&parsed);
-    // Like Python, only the first command runs; one message, not one box per option.
-    if let Some((option, _)) = missing.iter().find(|(_, stops)| *stops) {
-        report(&format!("{option}: not implemented yet"), true);
-        return ExitCode::FAILURE;
-    }
-    for (option, _) in missing {
-        // A warning only, never a message box: what the option asks for already happens.
-        write_line(
-            &mut io::stderr(),
-            &format!("{option}: not implemented yet, ignored"),
-        );
+    if parsed.fetch_assets {
+        // cli.py prints each line as it goes; without a console they are shown together.
+        let mut held = Vec::new();
+        let ok = fetch_mermaid(parsed.force, FETCH_TIMEOUT, &mut |line| {
+            if target(true, streams()) == Target::Dialog {
+                held.push(line.to_string());
+            } else {
+                report(line, true);
+            }
+        });
+        if !held.is_empty() {
+            show_dialog(
+                &held.join(
+                    "
+",
+                ),
+                !ok,
+            );
+        }
+        return if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
     }
 
     let mut parsed = parsed;
-    // Another process may open these: resolve them against this one's folder.
-    parsed.paths = parsed
-        .paths
-        .iter()
-        .map(|p| {
-            dunce::canonicalize(p)
-                .or_else(|_| std::path::absolute(p))
-                .unwrap_or_else(|_| p.clone())
-        })
-        .collect();
+    parsed.paths = match resolve_paths(&parsed.paths) {
+        Ok(paths) => paths,
+        Err(missing) => {
+            report(
+                &format!("{APP_NAME}: no such file: {}", missing.display()),
+                true,
+            );
+            return ExitCode::FAILURE;
+        }
+    };
     let mut gone = |p: &std::path::Path| {
         report(&format!("{APP_NAME}: no such file: {}", p.display()), true);
     };

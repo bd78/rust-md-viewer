@@ -6,8 +6,9 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
-use std::time::SystemTime;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::cache::Lru;
 use crate::config::is_viewable_ext;
@@ -143,11 +144,63 @@ fn root_key(path: &Path) -> String {
     }
 }
 
+/// The deepest folder holding every document (trees.py's `documents_anchor`, `commonpath` of
+/// their folders), or the first one's folder when they share none (different drives). A
+/// document without a folder (a missing relative path keeps its spelling) is left out.
+pub fn documents_anchor(docs: &[PathBuf]) -> Option<PathBuf> {
+    let parents: Vec<&Path> = docs
+        .iter()
+        .filter_map(|d| d.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    let first = *parents.first()?;
+    let common = first
+        .ancestors()
+        .find(|a| parents.iter().all(|p| is_under(p, a)));
+    Some(common.unwrap_or(first).to_path_buf())
+}
+
+/// Drive letters that exist, each probed on its own thread: trees.py asks GetLogicalDrives,
+/// which needs `unsafe` here, and probing a disconnected network drive blocks for the SMB
+/// timeout. Letters answering within `wait` are returned; slower ones arrive on the receiver.
+pub fn probe_drives(
+    probe: impl Fn(&Path) -> bool + Send + Sync + 'static,
+    wait: Duration,
+) -> (Vec<char>, Receiver<char>) {
+    let (found, arrivals) = channel();
+    let (done, finished) = channel::<()>();
+    let probe = Arc::new(probe);
+    let mut started = 0;
+    for letter in 'A'..='Z' {
+        let (probe, found, done) = (Arc::clone(&probe), found.clone(), done.clone());
+        let spawned = std::thread::Builder::new()
+            .name(format!("mdview-drive-{letter}"))
+            .spawn(move || {
+                if probe(&PathBuf::from(format!("{letter}:\\"))) {
+                    let _ = found.send(letter);
+                }
+                let _ = done.send(());
+            });
+        // A thread the OS refuses only loses that letter.
+        started += usize::from(spawned.is_ok());
+    }
+    let begun = Instant::now();
+    for _ in 0..started {
+        let left = wait.saturating_sub(begun.elapsed());
+        if finished.recv_timeout(left).is_err() {
+            break;
+        }
+    }
+    let mut drives: Vec<char> = arrivals.try_iter().collect();
+    drives.sort_unstable();
+    (drives, arrivals)
+}
+
 /// Starting points for the computer tree, as trees.py's `filesystem_roots`: the folder of the
-/// documents opened at launch, Home and its usual folders, then every drive. Built from fixed
-/// places, not the working directory, so the tree is never empty. The caller builds it once
-/// per session: the anchor must not follow the documents around.
-pub fn filesystem_roots(anchor: Option<&Path>) -> Vec<FsNode> {
+/// documents opened at launch, Home and its usual folders, then `drives` (Windows) or `/`.
+/// Built from fixed places, not the working directory, so the tree is never empty. The caller
+/// builds it once per session: the anchor must not follow the documents around.
+pub fn filesystem_roots(anchor: Option<&Path>, drives: &[char]) -> Vec<FsNode> {
     let mut roots: Vec<FsNode> = Vec::new();
     let mut seen = HashSet::new();
     // `resolve` folds a symlinked or oddly spelled folder into the one it points at. Off for the
@@ -188,14 +241,10 @@ pub fn filesystem_roots(anchor: Option<&Path>) -> Vec<FsNode> {
         }
     }
     if cfg!(windows) {
-        // shortcut: probing each letter can stall on a disconnected network drive, as
-        // py-md-view's fallback does; use GetLogicalDrives if that is ever hit.
-        for letter in 'A'..='Z' {
+        for letter in drives {
             let p = PathBuf::from(format!("{letter}:\\"));
-            if p.is_dir() {
-                let id = format!("drive-{}", letter.to_ascii_lowercase());
-                add(&id, format!("{letter}:\\"), p, false);
-            }
+            let id = format!("drive-{}", letter.to_ascii_lowercase());
+            add(&id, format!("{letter}:\\"), p, false);
         }
     } else {
         add("root", "/".to_string(), PathBuf::from("/"), false);
@@ -511,7 +560,7 @@ mod tests {
         let sub = tmp.path().join("sub");
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(sub.join("a.md"), b"x").unwrap();
-        let roots = filesystem_roots(Some(tmp.path()));
+        let roots = filesystem_roots(Some(tmp.path()), &[]);
         let anchor = &roots[0];
         assert_eq!(anchor.root.as_deref(), Some("anchor"));
         let mut expanded = HashSet::new();
@@ -629,20 +678,105 @@ mod tests {
     #[test]
     fn roots_start_with_the_anchor_and_never_repeat() {
         let tmp = tempfile::tempdir().unwrap();
-        let roots = filesystem_roots(Some(tmp.path()));
+        let roots = filesystem_roots(Some(tmp.path()), &[]);
         assert!(roots[0].name.ends_with("(documents)"));
         assert_eq!(roots[0].root.as_deref(), Some("anchor"));
         let key = roots[0].key.as_deref().unwrap();
         assert_eq!(key, node_key("anchor", &roots[0].path));
         assert!(roots.len() > 1, "home or drives are always listed");
-        let again = filesystem_roots(Some(&crate::config::home()));
+        let again = filesystem_roots(Some(&crate::config::home()), &[]);
         let homes = again.iter().filter(|r| r.path == again[0].path).count();
         assert_eq!(homes, 1);
         // Another spelling of Home (a symlink, say) is still one root; skipped when there is no Home.
         if let Ok(home) = dunce::canonicalize(crate::config::home()) {
-            let spelled = filesystem_roots(Some(&home.join(".")));
+            let spelled = filesystem_roots(Some(&home.join(".")), &[]);
             let same = |r: &FsNode| dunce::canonicalize(&r.path).ok().as_ref() == Some(&home);
             assert_eq!(spelled.iter().filter(|r| same(r)).count(), 1);
         }
+    }
+
+    #[test]
+    fn the_anchor_is_the_common_folder_of_the_documents_like_trees_py() {
+        let p = |s: &str| PathBuf::from(s.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let docs = |list: &[&str]| list.iter().map(|s| p(s)).collect::<Vec<_>>();
+        for (given, anchor) in [
+            (&[][..], None),
+            (&["/w/a/x.md"][..], Some("/w/a")),
+            (&["/w/a/x.md", "/w/b/y.md"], Some("/w")),
+            (&["/w/a/x.md", "/w/a/b/y.md"], Some("/w/a")),
+            // By whole folder names, not by text: /w/ab is not inside /w/a.
+            (&["/w/ab/x.md", "/w/a/y.md"], Some("/w")),
+            (&["/x.md", "/w/y.md"], Some("/")),
+            // A document without a folder is left out.
+            (&["x.md", "/w/y.md"], Some("/w")),
+            (&["x.md"], None),
+        ] {
+            assert_eq!(documents_anchor(&docs(given)), anchor.map(p), "{given:?}");
+        }
+        if cfg!(windows) {
+            // Different drives share no folder: the first document's folder, as trees.py.
+            let split = docs(&[r"C:\a\x.md", r"D:\b\y.md"]);
+            assert_eq!(documents_anchor(&split), Some(p(r"C:\a")));
+            // Case does not matter on Windows; the first spelling is kept.
+            let cased = docs(&[r"C:\A\x.md", r"c:\a\b\y.md"]);
+            assert_eq!(documents_anchor(&cased), Some(p(r"C:\A")));
+        }
+    }
+
+    #[test]
+    fn drives_are_probed_off_the_calling_thread_and_slow_ones_arrive_later() {
+        let caller = std::thread::current().id();
+        let (unblock, blocked) = std::sync::mpsc::channel::<()>();
+        let blocked = Mutex::new(blocked);
+        let probe = move |p: &Path| {
+            assert_ne!(std::thread::current().id(), caller, "probed on the caller");
+            match p.to_string_lossy().as_ref() {
+                "C:\\" => true,
+                // A disconnected network drive: answers only when the test lets it.
+                "Q:\\" => blocked.lock().unwrap().recv().is_ok(),
+                _ => false,
+            }
+        };
+        let started = Instant::now();
+        let (mut seen, late) = probe_drives(probe, Duration::from_millis(200));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!seen.contains(&'Q'));
+        unblock.send(()).unwrap();
+        loop {
+            let letter = late.recv_timeout(Duration::from_secs(5)).unwrap();
+            seen.push(letter);
+            if letter == 'Q' {
+                break;
+            }
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, ['C', 'Q']);
+    }
+
+    #[test]
+    fn a_maximal_wait_does_not_overflow_the_deadline() {
+        let (drives, _late) = probe_drives(|_| false, Duration::MAX);
+        assert!(drives.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drives_are_listed_without_touching_them() {
+        // Q: is never probed here: it comes from the list, as trees.py's GetLogicalDrives.
+        let roots = filesystem_roots(None, &['Q']);
+        let q: Vec<_> = roots.iter().filter(|r| r.path == "Q:\\").collect();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].root.as_deref(), Some("drive-q"));
+        // A local drive that is both the anchor's and in the list is one root.
+        let temp = std::env::temp_dir();
+        let local = temp
+            .to_string_lossy()
+            .chars()
+            .next()
+            .unwrap_or('C')
+            .to_ascii_uppercase();
+        let root = format!("{local}:\\");
+        let roots = filesystem_roots(Some(&temp), &[local]);
+        assert_eq!(roots.iter().filter(|r| r.path == root).count(), 1);
     }
 }

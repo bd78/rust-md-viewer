@@ -1,7 +1,7 @@
 //! Command-line argument parsing matching py-md-view (T6.1).
 
 use crate::config::STYLES;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
@@ -121,7 +121,7 @@ where
                 return Err(format!("unknown option: {other}"));
             }
             other => {
-                paths.push(PathBuf::from(other));
+                paths.push(expand_user(other, &crate::config::home()));
             }
         }
     }
@@ -148,22 +148,87 @@ where
     })
 }
 
-/// Options that parse but have no effect yet, each with whether it stops the program.
+/// `~` and `~/rest` (or `~\rest`) relative to `home`, as Python's `Path.expanduser`; anything
+/// else, or an unknown home, is left as given.
 ///
-/// `--fetch-assets` is a whole command that would otherwise open a window instead, so it stops.
-/// `--no-mermaid` asks for what is harmless to ignore (diagrams still render), so it only warns.
-/// `--force` only means something with
-/// `--fetch-assets`, as in Python.
-pub fn not_implemented(args: &Args) -> Vec<(&'static str, bool)> {
-    [
-        (args.fetch_assets, "--fetch-assets", true),
-        (args.no_mermaid, "--no-mermaid", false),
-    ]
-    .into_iter()
-    .filter(|(set, _, _)| *set)
-    .map(|(_, name, stops)| (name, stops))
-    .collect()
+/// shortcut: `~user` is not expanded (Python guesses a sibling of the home folder), add it if asked.
+pub fn expand_user(arg: &str, home: &Path) -> PathBuf {
+    if home.as_os_str().is_empty() {
+        return PathBuf::from(arg);
+    }
+    let Some(rest) = arg.strip_prefix('~') else {
+        return PathBuf::from(arg);
+    };
+    if rest.is_empty() {
+        return home.to_path_buf();
+    }
+    match rest
+        .strip_prefix('/')
+        .or_else(|| rest.strip_prefix(std::path::MAIN_SEPARATOR))
+    {
+        Some(tail) => home.join(tail),
+        None => PathBuf::from(arg),
+    }
 }
+
+/// Absolute paths (another process may open them), or the first one that does not exist: Python
+/// stops with "no such file" before anything else (`cli.py` `main`). A folder is allowed.
+pub fn resolve_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, PathBuf> {
+    paths
+        .iter()
+        .map(|p| {
+            let path = dunce::canonicalize(p)
+                .or_else(|_| std::path::absolute(p))
+                .unwrap_or_else(|_| p.clone());
+            if path.exists() {
+                Ok(path)
+            } else {
+                Err(path)
+            }
+        })
+        .collect()
+}
+
+/// `--help`, as Python's argparse prints it (`cli.py` `build_parser`).
+pub const HELP: &str = "usage: md-view [-h] [--zoom F]
+               [--style {light,dark,github,github-ext} | --dark | --light | --github | --github-ext]
+               [--font {system,sans,serif,mono}] [--no-watch] [--no-mermaid]
+               [--register] [--unregister] [--fetch-assets] [--force]
+               [--new-window] [--debug] [--version]
+               [file ...]
+
+Lightweight native viewer for Markdown, Mermaid, SVG and images.
+
+positional arguments:
+  file                  documents, sketches or images to display
+
+options:
+  -h, --help            show this help message and exit
+  --zoom F              initial zoom factor, e.g. 1.25
+  --style {light,dark,github,github-ext}
+                        presentation style (default: remembered, else
+                        github-ext)
+  --dark                shorthand for --style dark
+  --light               shorthand for --style light
+  --github              shorthand for --style github
+  --github-ext          shorthand for --style github-ext
+  --font {system,sans,serif,mono}
+                        body typeface (default: remembered, else the style's
+                        own)
+  --no-watch            do not reload when the file changes on disk
+  --no-mermaid          skip mermaid rendering
+  --register            associate .md/.mmd with this viewer and add a
+                        right-click verb (Windows)
+  --unregister          undo --register
+  --fetch-assets        download mermaid.js into the user cache for offline
+                        use
+  --force               with --fetch-assets, re-download
+  --new-window          always start a separate window instead of adding a tab
+                        to the running viewer
+  --debug               open devtools and print tracebacks
+  --version             show program's version number and exit
+
+Shortcuts: Ctrl++/Ctrl+- zoom, Ctrl+0 reset, F fit, W wide, F5 reload, Ctrl+F find, Ctrl+O open, Ctrl+B sidebar, Ctrl+D cycles style (or 1-4), [ back, F11 fullscreen.";
 
 #[cfg(test)]
 mod tests {
@@ -239,24 +304,59 @@ mod tests {
     }
 
     #[test]
-    fn reports_options_that_do_nothing_yet() {
-        let none = parse_args(["a.md", "--dark", "--debug"]).unwrap();
-        assert!(not_implemented(&none).is_empty());
-        for (flag, stops) in [("--fetch-assets", true), ("--no-mermaid", false)] {
-            let args = parse_args([flag]).unwrap();
-            assert_eq!(not_implemented(&args), vec![(flag, stops)], "{flag}");
+    fn expands_a_leading_tilde_like_python() {
+        let home = Path::new("home");
+        assert_eq!(expand_user("~", home), home);
+        assert_eq!(expand_user("~/a.md", home), home.join("a.md"));
+        #[cfg(windows)]
+        assert_eq!(expand_user("~\\a.md", home), home.join("a.md"));
+        for kept in ["a~.md", "~a.md", "docs/~/a.md"] {
+            assert_eq!(expand_user(kept, home), PathBuf::from(kept));
         }
-        let both = parse_args(["--no-mermaid", "--fetch-assets"]).unwrap();
         assert_eq!(
-            not_implemented(&both),
-            vec![("--fetch-assets", true), ("--no-mermaid", false)]
+            expand_user("~/a.md", Path::new("")),
+            PathBuf::from("~/a.md")
         );
-        // Implemented now: no warning.
-        for flag in ["--register", "--unregister", "--new-window", "--no-watch"] {
-            assert!(
-                not_implemented(&parse_args([flag]).unwrap()).is_empty(),
-                "{flag}"
-            );
+    }
+
+    #[test]
+    fn a_missing_path_stops_before_anything_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.md");
+        std::fs::write(&file, "# a").unwrap();
+        let missing = dir.path().join("gone.md");
+        let ok = resolve_paths(&[file.clone(), dir.path().to_path_buf()]).unwrap();
+        assert!(ok.iter().all(|p| p.is_absolute() && p.exists()));
+        let err = resolve_paths(&[file, missing.clone()]).unwrap_err();
+        assert_eq!(err.file_name(), missing.file_name());
+    }
+
+    #[test]
+    fn help_lists_every_option_and_the_shortcuts() {
+        for option in [
+            "-h, --help",
+            "--zoom F",
+            "--style {light,dark,github,github-ext}",
+            "--dark",
+            "--light",
+            "--github ",
+            "--github-ext",
+            "--font {system,sans,serif,mono}",
+            "--no-watch",
+            "--no-mermaid",
+            "--register",
+            "--unregister",
+            "--fetch-assets",
+            "--force",
+            "--new-window",
+            "--debug",
+            "--version",
+        ] {
+            assert!(HELP.contains(option), "{option}");
         }
+        // The lists come from the same constants the parser checks.
+        assert!(HELP.contains(&format!("{{{}}}", STYLES.join(","))));
+        assert!(HELP.contains(&format!("{{{}}}", crate::config::FONTS.join(","))));
+        assert!(HELP.ends_with("[ back, F11 fullscreen."));
     }
 }
