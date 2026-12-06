@@ -1607,7 +1607,13 @@ pub fn run_host(args: Args, mut owner: Option<Owner>) -> Result<(), Box<dyn std:
                 let _ = webview.evaluate_script(&script);
             }
             Event::UserEvent(UiEvent::Load { page_no, .. })
-                if !newer_page(&mut last_page, page_no) => {}
+                if !newer_page(&mut last_page, page_no) =>
+            {
+                // Superseded before it loaded: its pending state goes back as a failed load's does.
+                if let Some(mut s) = lock_unless_modal(&state) {
+                    s.load_failed(page_no);
+                }
+            }
             Event::UserEvent(UiEvent::Load {
                 url,
                 title,
@@ -2136,6 +2142,23 @@ graph TD
         // A page that loads makes its record the shown one.
         loaded(&mut s);
         assert!(poll(&s.watched(), FileState::inspect, || {}).is_empty());
+    }
+
+    #[test]
+    fn a_superseded_page_that_never_loaded_gives_the_screen_back() {
+        let (_dir, p) = files(&["a.md"]);
+        let mut s = state();
+        s.open_tab(&p[0]);
+        loaded(&mut s);
+        let on_screen = s.key.clone();
+        let two = built(Some(s.paint()));
+        let three = built(Some(s.paint()));
+        // Page 3 fails first; page 2 is still waiting, so its key is the one left.
+        s.load_failed(three);
+        assert_ne!(s.key, on_screen);
+        // Page 2 is superseded and never loads: settled as a failure, the page on screen returns.
+        s.load_failed(two);
+        assert_eq!(s.key, on_screen);
     }
 
     #[test]
