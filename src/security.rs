@@ -317,7 +317,7 @@ mod tests {
                 .find_map(|d| d.strip_prefix(name)?.strip_prefix(' '))
                 .map(|s| s.split_whitespace().map(String::from).collect::<Vec<_>>())
         };
-        find(name).or_else(|| find("default-src")).unwrap()
+        find(name).unwrap_or_else(|| panic!("no {name} directive in {policy}"))
     }
 
     /// T1.4: each hostile snippet is either removed or made inert by the sanitiser, or blocked by
