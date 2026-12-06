@@ -88,13 +88,14 @@ pub fn render_markdown(text: &str) -> String {
     let text = text.as_ref();
 
     let mut parsed: Vec<Event> = Parser::new_ext(text, options).collect();
+    let before = parsed.clone();
     // Explicit ids, which generated heading ids never take.
     let mut used_ids = attr_list::apply(&mut parsed);
+    let mut names = heading_names(&parsed, &before).into_iter();
 
     let mut events = Vec::new();
     let mut id_counters = HashMap::new();
     let mut heading: Option<OpenHeading> = None;
-    let mut image_depth = 0u32;
 
     let mut iter = parsed.into_iter();
     while let Some(event) = iter.next() {
@@ -106,9 +107,8 @@ pub fn render_markdown(text: &str) -> String {
                         classes,
                         attrs,
                         inner,
-                        name,
                     } = std::mem::take(open);
-                    let name = collapse_whitespace(&name);
+                    let name = collapse_whitespace(&names.next().unwrap_or_default());
                     // An explicit `{#id}` wins and is kept as written, as toc.py does.
                     let id = match id {
                         Some(explicit) => explicit.to_string(),
@@ -128,24 +128,8 @@ pub fn render_markdown(text: &str) -> String {
                     events.push(Event::InlineHtml(permalink.into()));
                     events.push(Event::End(TagEnd::Heading(level)));
                     heading = None;
-                    image_depth = 0;
                 }
-                other => {
-                    // Raw HTML tags, footnote references and image alt text are not
-                    // part of the name (toc.py strips tags and removes footnote refs).
-                    match &other {
-                        Event::Text(t) | Event::Code(t) if image_depth == 0 => {
-                            open.name.push_str(t)
-                        }
-                        Event::SoftBreak | Event::HardBreak => open.name.push(' '),
-                        Event::Start(Tag::Image { .. }) => {
-                            image_depth = image_depth.saturating_add(1)
-                        }
-                        Event::End(TagEnd::Image) => image_depth = image_depth.saturating_sub(1),
-                        _ => {}
-                    }
-                    open.inner.push(other);
-                }
+                other => open.inner.push(other),
             }
             continue;
         }
@@ -677,14 +661,54 @@ impl Abbreviations {
     }
 }
 
-/// A heading being read: its start-tag attributes, inner events and plain text.
+/// The plain text of each heading, in order, as toc.py reads it: text and code, not tags,
+/// footnote references or image alt text. `events` are after attr_list, which removes the
+/// attribute lists and turns a code span with attributes into HTML; `before` is the same
+/// stream before it ran, which still has that code text.
+fn heading_names(events: &[Event], before: &[Event]) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut current: Option<String> = None;
+    let mut image_depth = 0u32;
+    for (event, original) in events.iter().zip(before) {
+        match event {
+            Event::Start(Tag::Heading { .. }) => {
+                current = Some(String::new());
+                image_depth = 0;
+            }
+            Event::End(TagEnd::Heading(_)) => names.extend(current.take()),
+            _ => {
+                let Some(name) = current.as_mut() else {
+                    continue;
+                };
+                match (event, original) {
+                    (Event::Text(t), _) if image_depth == 0 => name.push_str(t),
+                    (Event::Code(t), _) | (Event::InlineHtml(_), Event::Code(t))
+                        if image_depth == 0 =>
+                    {
+                        name.push_str(t);
+                    }
+                    (Event::SoftBreak | Event::HardBreak, _) => name.push(' '),
+                    (Event::Start(Tag::Image { .. }), _) => {
+                        image_depth = image_depth.saturating_add(1);
+                    }
+                    (Event::End(TagEnd::Image), _) => {
+                        image_depth = image_depth.saturating_sub(1);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    names
+}
+
+/// A heading being read: its start-tag attributes and inner events.
 #[derive(Default)]
 struct OpenHeading<'a> {
     id: Option<CowStr<'a>>,
     classes: Vec<CowStr<'a>>,
     attrs: Vec<(CowStr<'a>, Option<CowStr<'a>>)>,
     inner: Vec<Event<'a>>,
-    name: String,
 }
 
 /// Python's `str.isspace` for the characters that matter here (it adds U+001C..U+001F).
@@ -1623,6 +1647,12 @@ mod tests {
         let body = render_markdown(&format!("- a\n{blanks}text\n"));
         assert!(body.contains("<li>a</li>"), "{body}");
         assert!(body.trim_end().ends_with("<p>text</p>"), "{body}");
+    }
+
+    #[test]
+    fn a_heading_id_keeps_inline_code_that_has_attributes() {
+        let body = render_markdown("## Use `code`{.x}\n\n## Use `code {.x}`\n");
+        assert_eq!(heading_ids(&body), ["use-code", "use-code-x"], "{body}");
     }
 
     #[test]
