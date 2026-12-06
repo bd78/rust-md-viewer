@@ -1,3 +1,8 @@
+mod attr_list;
+mod footnotes;
+mod lists;
+mod md_in_html;
+
 use crate::html;
 use pulldown_cmark::{
     html as cmark_html, BrokenLink, CodeBlockKind, CowStr, Event, Options, Parser, RefDefs, Tag,
@@ -32,11 +37,19 @@ static SCRIPT_TAG: LazyLock<Option<Regex>> =
 static ADMONITION: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"^!!! ?([\w\-]+(?: +[\w\-]+)*)(?: +"(.*?)")? *$"#).ok());
 
+/// markdown_render.py's `MERMAID_FENCE`, on the info string: `mermaid`, `{.mermaid}`, `{ mermaid }`…
+static MERMAID_INFO: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)^(?:\{ *\.?)?mermaid\b").ok());
+
 /// abbr.py's `AbbrBlockprocessor.RE`, for one line (the title may be on the next line).
 static ABBR_DEF: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^\*\[([^\\]*?)\] ?: *(.*)$").ok());
 
-/// Admonitions nested deeper than this stay text.
+/// A list item's marker and the space after it.
+static LIST_ITEM: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^ {0,3}(?:[-*+]|[0-9]{1,9}[.)])(?:[ \t]+|$)").ok());
+
+/// Admonitions, block quotes and list items nested deeper than this stay text.
 const MAX_ADMONITION_DEPTH: usize = 16;
 
 fn options() -> Options {
@@ -45,12 +58,13 @@ fn options() -> Options {
     Options::ENABLE_TABLES
         .union(Options::ENABLE_FOOTNOTES)
         .union(Options::ENABLE_DEFINITION_LIST)
-        .union(Options::ENABLE_HEADING_ATTRIBUTES)
+    // Heading attributes are attr_list's, with the rest of the document (attr_list.rs).
 }
 
 pub fn render_markdown(text: &str) -> String {
     let options = options();
-
+    let text = md_in_html::apply(text);
+    let text = text.as_ref();
     // Admonitions and abbreviation definitions are rewritten in the source. Abbreviations
     // apply document-wide (also in admonition titles), so a first pass collects them.
     let (text, abbreviations) = if text.contains("!!!") || text.contains("*[") {
@@ -67,24 +81,19 @@ pub fn render_markdown(text: &str) -> String {
         (std::borrow::Cow::Borrowed(text), Abbreviations::default())
     };
     let text = text.as_ref();
+    let text = lists::python_indents(text);
+    let text = text.as_ref();
 
-    // First pass: collect explicit heading IDs so generated ones never collide.
-    let reserved_ids: HashSet<String> = Parser::new_ext(text, options)
-        .filter_map(|ev| match ev {
-            Event::Start(Tag::Heading { id, .. }) => id.map(|s| s.to_string()),
-            _ => None,
-        })
-        .collect();
-
-    let parser = Parser::new_ext(text, options);
+    let mut parsed: Vec<Event> = Parser::new_ext(text, options).collect();
+    // Explicit ids, which generated heading ids never take.
+    let mut used_ids = attr_list::apply(&mut parsed);
 
     let mut events = Vec::new();
-    let mut used_ids = reserved_ids;
     let mut id_counters = HashMap::new();
     let mut heading: Option<OpenHeading> = None;
     let mut image_depth = 0u32;
 
-    let mut iter = parser.into_iter();
+    let mut iter = parsed.into_iter();
     while let Some(event) = iter.next() {
         if let Some(open) = heading.as_mut() {
             match event {
@@ -107,12 +116,11 @@ pub fn render_markdown(text: &str) -> String {
                         r##"<a class="headerlink" href="#{}" title="Permanent link"></a>"##,
                         html::escape(&id)
                     );
-                    events.push(Event::Start(Tag::Heading {
-                        level,
-                        id: Some(id.into()),
-                        classes,
-                        attrs,
-                    }));
+                    let tag = level.to_string();
+                    let mut attrs = attr_list::heading_attrs(&id, classes, attrs);
+                    // toc.py reads it for its table of contents (unused here) and removes it.
+                    attrs.remove("data-toc-label");
+                    events.push(Event::Html(attr_list::start_tag(&tag, &attrs, ">").into()));
                     events.extend(inner);
                     events.push(Event::InlineHtml(permalink.into()));
                     events.push(Event::End(TagEnd::Heading(level)));
@@ -150,13 +158,12 @@ pub fn render_markdown(text: &str) -> String {
                 });
             }
             Event::Start(Tag::CodeBlock(ref kind)) => {
-                let lang_str = match kind {
-                    CodeBlockKind::Fenced(lang) => {
-                        let info = lang.as_ref();
-                        info.split_whitespace().next().unwrap_or("")
-                    }
+                let info = match kind {
+                    CodeBlockKind::Fenced(info) => info.as_ref(),
                     CodeBlockKind::Indented => "",
                 };
+                let lang_str = info.split_whitespace().next().unwrap_or("");
+                let mermaid = MERMAID_INFO.as_ref().is_some_and(|re| re.is_match(info));
                 let mut code = String::new();
                 for next_event in iter.by_ref() {
                     match next_event {
@@ -165,7 +172,7 @@ pub fn render_markdown(text: &str) -> String {
                         _ => {}
                     }
                 }
-                if lang_str == "mermaid" {
+                if mermaid {
                     events.push(Event::Html(mermaid_block(&code).into()));
                 } else if lang_str.is_empty()
                     || code.len() > 1_000_000
@@ -224,6 +231,7 @@ pub fn render_markdown(text: &str) -> String {
     }
 
     let mut body = String::new();
+    let events = footnotes::apply(events);
     cmark_html::push_html(&mut body, abbreviations.apply(events).into_iter());
 
     post_process(&body)
@@ -245,8 +253,9 @@ pub fn mermaid_block(source: &str) -> String {
 /// `None` in the pass that only collects definitions.
 /// Returns the text and the fence (character, length) still open at its end.
 ///
-/// shortcut: only blocks starting in column 0 (top level or inside another admonition) are
-/// found, not those inside lists or block quotes; upgrade if documents need them there.
+/// Block quotes and the blocks of a list item that follow a blank line (4-space indent, as
+/// Python-Markdown's ListIndentProcessor) are processed too, without their prefix.
+/// shortcut: the first block of a list item (`- !!! note`) is not; upgrade if documents need it.
 fn preprocess(
     text: &str,
     depth: usize,
@@ -256,12 +265,32 @@ fn preprocess(
     let lines: Vec<&str> = text.lines().collect();
     let mut out = String::with_capacity(text.len());
     let mut fence: Option<(char, usize)> = None;
+    // A fence opened in a list item may close at any indent.
+    let mut fence_in_list = false;
+    // Whether a list item is being read.
+    let mut in_list = false;
+    let mut after_blank = false;
     let mut html: Option<&[&str]> = None;
     let mut i = 0;
     while let Some(&line) = lines.get(i) {
         i += 1;
+        let blank = line.trim().is_empty();
+        let list_item = LIST_ITEM.as_ref().and_then(|re| re.find(line));
+        if fence.is_none() && !blank {
+            if list_item.is_some() {
+                in_list = true;
+            } else if after_blank && dedent(line).is_none() {
+                in_list = false;
+            }
+        }
+        after_blank = blank;
         if let Some((ch, len)) = fence {
-            if closes_fence(line, ch, len) {
+            let closing = if fence_in_list {
+                line.trim_start()
+            } else {
+                line
+            };
+            if closes_fence(closing, ch, len) {
                 fence = None;
             }
         } else if let Some(ends) = html {
@@ -270,6 +299,84 @@ fn preprocess(
             }
         } else if let Some(open) = opens_fence(line) {
             fence = Some(open);
+            fence_in_list = false;
+        } else if let Some(open) = in_list
+            .then(|| opens_fence(line.get(list_item.map_or(0, |m| m.end())..)?.trim_start()))
+            .flatten()
+        {
+            fence = Some(open);
+            fence_in_list = true;
+        } else if quote_content(line).is_some() && depth < MAX_ADMONITION_DEPTH {
+            let start = i - 1;
+            let mut inner = String::new();
+            while let Some(content) = lines.get(i - 1).and_then(|l| quote_content(l)) {
+                inner.push_str(content);
+                inner.push('\n');
+                i += 1;
+            }
+            i -= 1;
+            if inner.contains("!!!") || inner.contains("*[") {
+                let (body, _) = preprocess(&inner, depth + 1, titles, defs);
+                for l in body.trim_end_matches('\n').lines() {
+                    out.push('>');
+                    if !l.is_empty() {
+                        out.push(' ');
+                        out.push_str(l);
+                    }
+                    out.push('\n');
+                }
+            } else {
+                for l in lines.get(start..i).unwrap_or_default() {
+                    out.push_str(l);
+                    out.push('\n');
+                }
+            }
+            continue;
+        } else if in_list && blank && depth < MAX_ADMONITION_DEPTH {
+            // The indented blocks after this blank line belong to the list item.
+            let first = i;
+            let mut end = i;
+            for (j, l) in lines.iter().enumerate().skip(i) {
+                if !l.trim().is_empty() && dedent(l).is_none() {
+                    break;
+                }
+                if !l.trim().is_empty() {
+                    end = j + 1;
+                }
+            }
+            let region = lines.get(i..end).unwrap_or_default();
+            if region.iter().any(|l| l.contains("!!!") || l.contains("*[")) {
+                let inner: String = region
+                    .iter()
+                    .map(|l| format!("{}\n", dedent(l).unwrap_or("")))
+                    .collect();
+                let (body, _) = preprocess(&inner, depth + 1, titles, defs);
+                out.push('\n');
+                for l in body.trim_end_matches('\n').lines() {
+                    if !l.is_empty() {
+                        // Python-Markdown's 4 spaces; `lists` maps them to the content column.
+                        out.push_str("    ");
+                        out.push_str(l);
+                    }
+                    out.push('\n');
+                }
+            } else {
+                // Copied whole, so the next blank line in it does not scan it again.
+                out.push('\n');
+                for l in region {
+                    out.push_str(l);
+                    out.push('\n');
+                }
+            }
+            i = end;
+            // Blank lines with nothing indented after them are copied here, one scan for the run.
+            if end == first {
+                while lines.get(i).is_some_and(|l| l.trim().is_empty()) {
+                    out.push('\n');
+                    i += 1;
+                }
+            }
+            continue;
         } else if let Some(ends) = opens_html_block(line) {
             if !ends_html_block(line, ends) {
                 html = Some(ends);
@@ -386,6 +493,18 @@ fn render_title(title: &str, abbreviations: &Abbreviations, refs: &RefDefs) -> S
     }
 }
 
+/// Where a list item's content starts, given its `LIST_ITEM` match. CommonMark: 1 to 4
+/// spaces after the marker, else the content starts one space after it.
+fn content_column(item: &str) -> usize {
+    let marker = item.trim_end().len();
+    let gap = item.len() - marker;
+    if (1..=4).contains(&gap) && !item.contains('\t') {
+        item.len()
+    } else {
+        marker + 1
+    }
+}
+
 /// The removed indent of an admonition body line: 4 columns, a tab counting to the next stop.
 fn dedent(line: &str) -> Option<&str> {
     let mut col = 0;
@@ -400,6 +519,15 @@ fn dedent(line: &str) -> Option<&str> {
         }
     }
     (col >= 4).then_some("")
+}
+
+/// A block quote line without its `>` and the one space after it.
+fn quote_content(line: &str) -> Option<&str> {
+    let rest = line.trim_start_matches(' ');
+    let rest = rest
+        .strip_prefix('>')
+        .filter(|_| line.len() - rest.len() <= 3)?;
+    Some(rest.strip_prefix(' ').unwrap_or(rest))
 }
 
 /// A CommonMark code fence opening: up to 3 spaces, then 3+ backticks or tildes.
@@ -1003,6 +1131,20 @@ mod tests {
         assert_eq!(body.trim_end(), want, "markdown {md:?}");
     }
 
+    /// As `assert_renders`, ignoring whitespace between tags (as tests/golden.rs does).
+    fn assert_renders_like(md: &str, want: &str) {
+        let squeeze = |s: &str| {
+            Regex::new(r">\s+<")
+                .map(|re| re.replace_all(s.trim(), "><").into_owned())
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            squeeze(&render_markdown(md)),
+            squeeze(want),
+            "markdown {md:?}"
+        );
+    }
+
     #[test]
     fn task_lists_match_python() {
         assert_renders(
@@ -1029,6 +1171,26 @@ mod tests {
         );
         // Raw `<LI>` is not a task item (the Python regex is case-sensitive).
         assert_renders("<LI>[ ] raw", "<LI>[ ] raw");
+    }
+
+    #[test]
+    fn mermaid_wrapper_forms_match_python() {
+        let fig = |s: &str| {
+            format!(
+                r#"<div class="mermaid-figure"><pre class="mermaid" data-src="{s}">{s}</pre></div>"#
+            )
+        };
+        for md in [
+            "~~~ { .mermaid }\nA--B\n~~~\n",
+            "```{.mermaid}\nA--B\n```\n",
+            "``` {mermaid}\nA--B\n```\n",
+            "```Mermaid\nA--B\n```\n",
+            "```mermaid-x\nA--B\n```\n",
+        ] {
+            assert_renders(md, &fig("A--B"));
+        }
+        // `\b`: a longer word is another language.
+        assert!(!render_markdown("```mermaidx\nA\n```\n").contains("mermaid-figure"));
     }
 
     #[test]
@@ -1094,6 +1256,306 @@ mod tests {
     }
 
     #[test]
+    fn admonitions_and_abbreviations_in_lists_and_quotes_match_python() {
+        let cases = [
+            (
+                "- item\n\n    !!! note \"In a list\"\n        body\n",
+                "<ul>\n<li>\n<p>item</p>\n<div class=\"admonition note\">\n<p class=\"admonition-title\">In a list</p>\n<p>body</p>\n</div>\n</li>\n</ul>",
+            ),
+            (
+                "> !!! warning\n>     in a quote\n>\n> after\n",
+                "<blockquote>\n<div class=\"admonition warning\">\n<p class=\"admonition-title\">Warning</p>\n<p>in a quote</p>\n</div>\n<p>after</p>\n</blockquote>",
+            ),
+            (
+                "> *[QQ]: quoted\n>\n> QQ text\n",
+                "<blockquote>\n<p><abbr title=\"quoted\">QQ</abbr> text</p>\n</blockquote>",
+            ),
+            (
+                "1. num\n\n    *[NUM]: Number\n\n    NUM here\n",
+                "<ol>\n<li>\n<p>num</p>\n<p><abbr title=\"Number\">NUM</abbr> here</p>\n</li>\n</ol>",
+            ),
+            (
+                "- outer\n\n    - inner\n\n        !!! note\n            deep\n",
+                "<ul>\n<li>\n<p>outer</p>\n<ul>\n<li>\n<p>inner</p>\n<div class=\"admonition note\">\n<p class=\"admonition-title\">Note</p>\n<p>deep</p>\n</div>\n</li>\n</ul>\n</li>\n</ul>",
+            ),
+            (
+                "> > !!! danger\n> >     two\n",
+                "<blockquote>\n<blockquote>\n<div class=\"admonition danger\">\n<p class=\"admonition-title\">Danger</p>\n<p>two</p>\n</div>\n</blockquote>\n</blockquote>",
+            ),
+            (
+                "- a\n\n    > !!! tip \"Q\"\n    >     q\n",
+                "<ul>\n<li>\n<p>a</p>\n<blockquote>\n<div class=\"admonition tip\">\n<p class=\"admonition-title\">Q</p>\n<p>q</p>\n</div>\n</blockquote>\n</li>\n</ul>",
+            ),
+            (
+                "> plain quote\n> HTML\n\n*[HTML]: H\n",
+                "<blockquote>\n<p>plain quote\n<abbr title=\"H\">HTML</abbr></p>\n</blockquote>",
+            ),
+        ];
+        for (md, want) in cases {
+            assert_renders_like(md, want);
+        }
+        // An indented code block in a list item, and a fence opened in one, stay code.
+        for md in [
+            "1. code\n\n        !!! note\n            x\n",
+            "- f\n\n    ```\n    !!! note\n        x\n    ```\n",
+        ] {
+            assert!(!render_markdown(md).contains("admonition"), "{md:?}");
+        }
+        // Deeply nested quotes and lists are bounded.
+        let deep = format!("{}!!! note\n", "> ".repeat(500));
+        assert!(!render_markdown(&deep).is_empty());
+        let deep: String = (0..300)
+            .map(|d| format!("{}- x\n\n", "    ".repeat(d)))
+            .collect();
+        assert!(!render_markdown(&format!("{deep}*[x]: y\n")).is_empty());
+    }
+
+    #[test]
+    fn attr_lists_match_python() {
+        let cases = [
+            (
+                "para\n{: .cls #pid }\n",
+                "<p class=\"cls\" id=\"pid\">para</p>",
+            ),
+            (
+                "para\n{ .cls }\n",
+                "<p class=\"cls\">para</p>",
+            ),
+            (
+                "para {: .inline }\n",
+                "<p>para {: .inline }</p>",
+            ),
+            (
+                "## Head {: .h #hid }\n",
+                "<h2 class=\"h\" id=\"hid\">Head<a class=\"headerlink\" href=\"#hid\" title=\"Permanent link\"></a></h2>",
+            ),
+            (
+                "## Head {.h data-x=1}\n",
+                "<h2 class=\"h\" data-x=\"1\" id=\"head\">Head<a class=\"headerlink\" href=\"#head\" title=\"Permanent link\"></a></h2>",
+            ),
+            (
+                "## Head ## {: .x }\n",
+                "<h2 class=\"x\" id=\"head\">Head<a class=\"headerlink\" href=\"#head\" title=\"Permanent link\"></a></h2>",
+            ),
+            (
+                "## Head {: .x } }\n",
+                "<h2 id=\"head-x\">Head {: .x } }<a class=\"headerlink\" href=\"#head-x\" title=\"Permanent link\"></a></h2>",
+            ),
+            (
+                "- item\n{: .li }\n",
+                "<ul>\n<li class=\"li\">item</li>\n</ul>",
+            ),
+            (
+                "![img](a.png){: width=100 height=\"50\" }\n",
+                "<p><img alt=\"img\" height=\"50\" src=\"a.png\" width=\"100\" /></p>",
+            ),
+            (
+                "[link](u){: .btn target=_blank }\n",
+                "<p><a class=\"btn\" href=\"u\" target=\"_blank\">link</a></p>",
+            ),
+            (
+                "*em*{: .e } and {x}\n",
+                "<p><em class=\"e\">em</em>} and {x</p>",
+            ),
+            (
+                "x `c`{:#cid} y\n",
+                "<p>x <code id=\"cid\">c</code> y</p>",
+            ),
+            (
+                "para\n{: .a .b #x #y }\n",
+                "<p class=\"a b\" id=\"y\">para</p>",
+            ),
+            (
+                "> quote\n> {: .q }\n",
+                "<blockquote>\n<p class=\"q\">quote</p>\n</blockquote>",
+            ),
+            (
+                "| h {: .x } |\n|---|\n| b |\n",
+                "<table>\n<thead>\n<tr>\n<th class=\"x\">h</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>b</td>\n</tr>\n</tbody>\n</table>",
+            ),
+            (
+                "Term {: .t }\n:   def\n{: .dd }\n",
+                "<dl>\n<dt class=\"t\">Term</dt>\n<dd class=\"dd\">def</dd>\n</dl>",
+            ),
+            (
+                "para\n{: key Checked disabled }\n",
+                "<p Checked=\"Checked\" disabled=\"disabled\" key>para</p>",
+            ),
+            (
+                "para\n{: \"quoted\" aé=1 b😀=2 }\n",
+                "<p _quoted_ aé=\"1\" b_=\"2\">para</p>",
+            ),
+            (
+                "text {: .x } more\n",
+                "<p>text {: .x } more</p>",
+            ),
+            (
+                "Para\n{: #second }\n\n## Second\n",
+                "<p id=\"second\">Para</p>\n<h2 id=\"second_1\">Second<a class=\"headerlink\" href=\"#second_1\" title=\"Permanent link\"></a></h2>",
+            ),
+            (
+                "![x](y){: name=getElementById }\n",
+                "<p><img alt=\"x\" data-mdv-name=\"getElementById\" src=\"y\" /></p>",
+            ),
+            (
+                "B\n{ data-n=\"&lt;\" title='a&b<' }\n",
+                "<p data-n=\"&lt;\" title=\"a&amp;b&lt;\">B</p>",
+            ),
+        ];
+        for (md, want) in cases {
+            assert_renders_like(md, want);
+        }
+        // toc.py drops `data-toc-label` from every heading; the id still comes from the text.
+        assert_renders(
+            "##### Real title {: data-toc-label=\"Short\" .c }
+",
+            "<h5 class=\"c\" id=\"real-title\">Real title<a class=\"headerlink\" href=\"#real-title\" title=\"Permanent link\"></a></h5>",
+        );
+        // Python keeps `<` raw in the id; escaped here, the same value for the browser.
+        assert_renders(
+            "## x {#a'b\"c<d>}
+",
+            "<h2 id=\"a'b&quot;c&lt;d&gt;\">x<a class=\"headerlink\" href=\"#a&#x27;b&quot;c&lt;d&gt;\" title=\"Permanent link\"></a></h2>",
+        );
+    }
+
+    #[test]
+    fn footnotes_match_python() {
+        let cases = [
+            (
+                "Twice[^a] and again[^a].\n\n[^a]: Same note.\n",
+                "<p>Twice<sup id=\"fnref:a\"><a class=\"footnote-ref\" href=\"#fn:a\">1</a></sup> and again<sup id=\"fnref2:a\"><a class=\"footnote-ref\" href=\"#fn:a\">1</a></sup>.</p>\n<div class=\"footnote\">\n<hr />\n<ol>\n<li id=\"fn:a\">\n<p>Same note.&#160;<a class=\"footnote-backref\" href=\"#fnref:a\" title=\"Jump back to footnote 1 in the text\">&#8617;</a><a class=\"footnote-backref\" href=\"#fnref2:a\" title=\"Jump back to footnote 1 in the text\">&#8617;</a></p>\n</li>\n</ol>\n</div>",
+            ),
+            (
+                "Ref[^b] first then[^a] and[^none].\n\n[^a]: A.\n[^b]: B.\n",
+                "<p>Ref<sup id=\"fnref:b\"><a class=\"footnote-ref\" href=\"#fn:b\">2</a></sup> first then<sup id=\"fnref:a\"><a class=\"footnote-ref\" href=\"#fn:a\">1</a></sup> and[^none].</p>\n<div class=\"footnote\">\n<hr />\n<ol>\n<li id=\"fn:a\">\n<p>A.&#160;<a class=\"footnote-backref\" href=\"#fnref:a\" title=\"Jump back to footnote 1 in the text\">&#8617;</a></p>\n</li>\n<li id=\"fn:b\">\n<p>B.&#160;<a class=\"footnote-backref\" href=\"#fnref:b\" title=\"Jump back to footnote 2 in the text\">&#8617;</a></p>\n</li>\n</ol>\n</div>",
+            ),
+            (
+                "Multi[^m].\n\n[^m]: First para.\n\n    - list\n",
+                "<p>Multi<sup id=\"fnref:m\"><a class=\"footnote-ref\" href=\"#fn:m\">1</a></sup>.</p>\n<div class=\"footnote\">\n<hr />\n<ol>\n<li id=\"fn:m\">\n<p>First para.</p>\n<ul>\n<li>list</li>\n</ul>\n<p><a class=\"footnote-backref\" href=\"#fnref:m\" title=\"Jump back to footnote 1 in the text\">&#8617;</a></p>\n</li>\n</ol>\n</div>",
+            ),
+            (
+                "Weird [^<x>].\n\n[^<x>]: angle\n",
+                "<p>Weird <sup id=\"fnref:&lt;x&gt;\"><a class=\"footnote-ref\" href=\"#fn:&lt;x&gt;\">1</a></sup>.</p>\n<div class=\"footnote\">\n<hr />\n<ol>\n<li id=\"fn:&lt;x&gt;\">\n<p>angle&#160;<a class=\"footnote-backref\" href=\"#fnref:&lt;x&gt;\" title=\"Jump back to footnote 1 in the text\">&#8617;</a></p>\n</li>\n</ol>\n</div>",
+            ),
+        ];
+        for (md, want) in cases {
+            assert_renders_like(md, want);
+        }
+    }
+
+    #[test]
+    fn list_indentation_follows_python_markdown() {
+        // Nested blocks need 4 spaces: less makes a sibling item or ends the list.
+        let cases = [
+            ("- a\n  - b\n", "<ul>\n<li>a</li>\n<li>b</li>\n</ul>"),
+            ("- a\n   - b\n", "<ul>\n<li>a</li>\n<li>b</li>\n</ul>"),
+            ("1. a\n   1. b\n", "<ol>\n<li>a</li>\n<li>b</li>\n</ol>"),
+            ("- a\n\n  para\n", "<ul>\n<li>a</li>\n</ul>\n<p>para</p>"),
+            (
+                "- a\n\n - b\n",
+                "<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n<p>b</p>\n</li>\n</ul>",
+            ),
+            (
+                "- a\n\n    - b\n      - c\n",
+                "<ul>\n<li>\n<p>a</p>\n<ul>\n<li>b</li>\n<li>c</li>\n</ul>\n</li>\n</ul>",
+            ),
+            (
+                "10. a\n\n    para\n",
+                "<ol start=\"10\">\n<li>\n<p>a</p>\n<p>para</p>\n</li>\n</ol>",
+            ),
+            (
+                "- a\n\n    para\n\n   after\n",
+                "<ul>\n<li>\n<p>a</p>\n<p>para</p>\n</li>\n</ul>\n<p>after</p>",
+            ),
+            (
+                "```\n- a\n  - b\n```\n",
+                "<div class=\"codehilite\"><pre><span></span><code>- a\n  - b\n</code></pre></div>",
+            ),
+        ];
+        for (md, want) in cases {
+            assert_renders_like(md, want);
+        }
+        // Deep nesting is bounded and stays linear.
+        let deep: String = (0..300)
+            .map(|d| {
+                format!(
+                    "{}- x
+",
+                    "    ".repeat(d)
+                )
+            })
+            .collect();
+        assert!(render_markdown(&deep).contains("<li>x"));
+    }
+
+    #[test]
+    fn markdown_in_html_blocks_matches_python() {
+        let cases = [
+            (
+                "<div markdown=\"1\">\n*md* inside\n</div>\n",
+                "<div>\n<p><em>md</em> inside</p>\n</div>",
+            ),
+            (
+                "<div markdown=\"1\" class=\"x\">\n# Head\n\n- a\n- b\n</div>\n\nafter\n",
+                "<div class=\"x\">\n<h1 id=\"head\">Head<a class=\"headerlink\" href=\"#head\" title=\"Permanent link\"></a></h1>\n<ul>\n<li>a</li>\n<li>b</li>\n</ul>\n</div>\n<p>after</p>",
+            ),
+            (
+                "<div markdown=\"1\">*one line*</div>\n",
+                "<div>\n<p><em>one line</em></p>\n</div>",
+            ),
+            (
+                "<DIV MARKDOWN=\"block\" id=\"z\">\n*up*\n</DIV>\n",
+                "<div id=\"z\">\n<p><em>up</em></p>\n</div>",
+            ),
+            (
+                "<div markdown=1>\n*u*\n</div>\n",
+                "<div>\n<p><em>u</em></p>\n</div>",
+            ),
+            (
+                "<div markdown=\"0\">\n*z*\n</div>\n",
+                "<div markdown=\"0\">\n*z*\n</div>",
+            ),
+            (
+                "<section markdown=\"1\">\n<div markdown=\"1\">\n*nested*\n</div>\n</section>\n",
+                "<section>\n<div>\n<p><em>nested</em></p>\n</div>\n</section>",
+            ),
+            (
+                "<div markdown=\"1\">\n<div>\n*inner raw*\n</div>\n</div>\n",
+                "<div>\n<div>\n*inner raw*\n</div>\n</div>",
+            ),
+            (
+                "<div markdown=\"1\">\n```\ncode </div>\n```\n</div>\n",
+                "<div>\n<div class=\"codehilite\"><pre><span></span><code>code &lt;/div&gt;\n</code></pre></div>\n\n</div>",
+            ),
+            (
+                "<div markdown=\"1\">\nunclosed *x*\n",
+                "<div>\n<p>unclosed <em>x</em></p>\n</div>",
+            ),
+            (
+                "<div markdown=\"1\">\n!!! note\n    inside\n</div>\n",
+                "<div>\n<div class=\"admonition note\">\n<p class=\"admonition-title\">Note</p>\n<p>inside</p>\n</div>\n</div>",
+            ),
+            (
+                "<span markdown=\"1\">*inl*</span>\n",
+                "<p><span markdown=\"1\"><em>inl</em></span></p>",
+            ),
+        ];
+        for (md, want) in cases {
+            assert_renders_like(md, want);
+        }
+        // Deep nesting is bounded.
+        let deep = "<div markdown=\"1\">
+"
+        .repeat(500);
+        assert!(!render_markdown(&format!(
+            "{deep}x
+"
+        ))
+        .is_empty());
+    }
+
+    #[test]
     fn admonition_markers_in_fenced_code_stay_code() {
         assert_renders(
             "```\n!!! note\n    x\n*[A]: y\n```\n\nA\n",
@@ -1146,6 +1608,37 @@ mod tests {
             "!!! note \"See [x] and [y][]\"\n    [y]: /b \"T\"\n\n[x]: /a\n",
             "<div class=\"admonition note\">\n<p class=\"admonition-title\">See <a href=\"/a\">x</a> and <a href=\"/b\" title=\"T\">y</a></p>\n</div>",
         );
+    }
+
+    #[test]
+    fn a_long_run_of_blank_lines_after_a_list_item_renders_in_one_pass() {
+        let blanks = "\n".repeat(100_000);
+        let body = render_markdown(&format!("- a\n{blanks}text\n"));
+        assert!(body.contains("<li>a</li>"), "{body}");
+        assert!(body.trim_end().ends_with("<p>text</p>"), "{body}");
+    }
+
+    #[test]
+    fn a_heading_ends_a_list_item_without_a_blank_line() {
+        let body = render_markdown("- item\n# Heading\n\n    code\n");
+        assert!(body.contains("<code>code\n</code>"), "{body}");
+        assert!(!body.contains("<p>code"), "{body}");
+    }
+
+    #[test]
+    fn a_back_link_exists_for_a_reference_made_in_a_later_footnote() {
+        let body = render_markdown("A[^a] and B[^b].\n\n[^a]: one\n\n[^b]: two uses it[^a].\n");
+        assert!(
+            body.contains("class=\"footnote-backref\" href=\"#fnref2:a\""),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn an_attribute_list_name_on_an_image_is_renamed_like_a_raw_one() {
+        let body = render_markdown("![Logo](logo.png){name=preview}");
+        assert!(body.contains("data-mdv-name=\"preview\""), "{body}");
+        assert!(!body.contains(" name=\"preview\""), "{body}");
     }
 
     #[test]

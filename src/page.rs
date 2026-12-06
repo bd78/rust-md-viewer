@@ -825,7 +825,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let parts = DocParts {
             base: Some(dir.path().to_path_buf()),
-            ..doc("<p>x</p>")
+            ..doc(r#"<p>x</p><base href="https://example.com/">"#)
         };
         let sidebar = Sidebar::default();
         let view = View {
@@ -843,7 +843,11 @@ mod tests {
         };
         let html = render_document(&dir.path().join("a.md"), &parts, &view);
         let href = format!("{}/", file_url(dir.path()));
-        assert!(html.contains(&format!(r#"<base href="{}">"#, escape(&href))));
+        let ours = html
+            .find(&format!(r#"<base href="{}">"#, escape(&href)))
+            .unwrap();
+        // HTML uses the first <base>: a document's own, in the body, comes after ours.
+        assert!(ours < html.find(r#"<base href="https:"#).unwrap());
         let cfg = config(&html);
         // Fit only applies to images.
         assert_eq!(

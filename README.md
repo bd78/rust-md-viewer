@@ -18,10 +18,11 @@ Open files are watched: a change reloads the tab on screen and puts a dot on a b
 this off.
 
 Diagrams use `mermaid.min.js` from a hash-checked copy next to the program or in the user cache
-(`%LOCALAPPDATA%\md-view\assets\` on Windows), else from the pinned CDN URL. `--fetch-assets` is not implemented
-yet: it prints a message and exits with an error. `--no-mermaid` is accepted with a warning and has no effect yet.
-Offline and without a local copy, each diagram is replaced by a notice and its source; the notice suggests
-`--fetch-assets`, which does not work yet.
+(`%LOCALAPPDATA%\md-view\assets\` on Windows), else from the pinned CDN URL. `md-view --fetch-assets` downloads it
+into the user cache for offline use (`--force` downloads it again); the download is checked against the pinned
+SHA-256 before it is kept. When a document with a diagram is opened at launch and there is no local copy, it is
+downloaded in the background, and a page the CDN failed is repainted when it lands. Offline and without a local copy,
+each diagram is replaced by a notice and its source. `--no-mermaid` leaves the diagrams' source as text.
 
 ### Tabs and single instance
 
@@ -57,7 +58,6 @@ macOS both options print a message and exit with status 2.
 - Footnotes use pulldown-cmark's markup; attr_list (`{: .cls }`) and `markdown="1"` are not supported.
 - Admonitions and abbreviation definitions are recognised only at the start of a line, not inside lists or quotes.
 - `.svgz` files are not shown, and image dimensions are not read.
-- `--help` prints a short usage line only.
 
 ## Running Tests & Checks
 

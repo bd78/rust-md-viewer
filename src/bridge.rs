@@ -11,7 +11,8 @@
 //! - `close_tab` — index (number, -1 = active; optional) → null
 //! - `go_back`, `go_forward` — none → null
 //! - `list_dir` — folder path (string) → `{path, entries: [{name, path, dir}], more, denied}`
-//! - `mermaid_missing` — none → *not implemented yet* (mermaid.js is T3.3)
+//! - `mermaid_missing` — none → null; repaints once when a verified mermaid.js exists, now or
+//!   when the launch download lands
 //! - `new_tab` — none → first chosen path (string) or null
 //! - `next_tab`, `prev_tab` — none → null
 //! - `open_external` — URL (string; http, https, ftp or mailto only) → null

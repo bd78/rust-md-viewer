@@ -21,6 +21,7 @@ use tao::{
 use wry::http::{header, Request, Response};
 use wry::{RequestAsyncResponder, WebViewBuilder};
 
+use crate::assets::{fetch_mermaid, BACKGROUND_FETCH_TIMEOUT};
 use crate::bridge::{key_matches, parse_message, pywebview_shim_script, reply_script, IpcMessage};
 use crate::cache::Lru;
 use crate::cli::Args;
@@ -28,17 +29,17 @@ use crate::config::{
     data_dir, is_viewable_ext, load_prefs, prefs_path, resolve_csv_aligned, resolve_font,
     resolve_style, save_prefs, style_bg, Prefs, APP_NAME, DEFAULT_STYLE, FONTS, STYLES, ZOOM_STEPS,
 };
-use crate::documents::suffix;
+use crate::documents::{classify, read_text, suffix, Kind};
 use crate::instance::{InstanceServer, Owner};
 use crate::links::is_network_path;
 use crate::page::{render_document, render_error, render_welcome, token, Sidebar, TabInfo, View};
 use crate::security::{
     content_type, is_our_page, local_path_from_href, page_number, page_url, path_from_request,
-    read_capped, served_file_in, Refusal, MAX_SERVED_BYTES, MERMAID_PATH, SCHEME,
+    read_served, served_file_in, Refusal, MAX_SERVED_BYTES, MERMAID_PATH, SCHEME,
 };
 use crate::sidebar::{
-    build_doc_tree, build_fs_tree, dir_entries, filesystem_roots, is_under, node_key, same_path,
-    FsNode, KEY_SEP,
+    build_doc_tree, build_fs_tree, dir_entries, documents_anchor, filesystem_roots, is_under,
+    node_key, probe_drives, same_path, FsNode, KEY_SEP,
 };
 use crate::tabs::History;
 use crate::viewer::{document_parts, DocParts};
@@ -59,8 +60,6 @@ pub enum UiEvent {
     ToggleFullscreen,
     /// Bring the window forward for files handed off by another launch.
     Raise,
-    /// The watcher saw this open file change and hold still (`State::file_changed`).
-    FileChanged(PathBuf, FileState),
     Quit,
 }
 
@@ -119,6 +118,14 @@ struct State {
     pending: VecDeque<Pending>,
     /// Watch changes made since the last page was built; the next page carries them.
     unpainted: Vec<WatchMod>,
+    /// Diagrams are drawn (`--no-mermaid` clears it; app.py's `mermaid_enabled`).
+    mermaid: bool,
+    /// A page found no mermaid.js and waits for the download (app.py's `_mermaid_missing`).
+    mermaid_missing: bool,
+    /// The one repaint for mermaid.js has happened (app.py's `_mermaid_repainted`).
+    mermaid_repainted: bool,
+    /// Whether a verified local mermaid.js exists; fixed in tests.
+    has_mermaid: fn() -> bool,
 }
 
 /// A change to the watcher's records (`shown_state`, `stale`).
@@ -268,6 +275,10 @@ impl State {
             checkpoint: Checkpoint::default(),
             pending: VecDeque::new(),
             unpainted: Vec::new(),
+            mermaid: true,
+            mermaid_missing: false,
+            mermaid_repainted: false,
+            has_mermaid: || crate::assets::mermaid_script().is_some(),
         }
     }
 
@@ -449,6 +460,10 @@ impl State {
         };
         match loaded {
             None => render_welcome(&view),
+            // As app.py: the diagrams' source stays on the page as text.
+            Some((path, Ok(parts))) if !self.mermaid => {
+                render_document(&path, &parts, &view).replace("__mdv_mermaidReady()", "void 0")
+            }
             Some((path, Ok(parts))) => render_document(&path, &parts, &view),
             Some((_, Err((title, message)))) => render_error(title, &message, &view),
         }
@@ -494,6 +509,31 @@ impl State {
             background: hex_rgba(style_bg(&self.style)),
             page_no: self.page_no,
         }
+    }
+
+    /// The page found no mermaid.js (app.py's `mermaid_missing`): repaint once if a local
+    /// copy exists now, else wait for `mermaid_arrived`.
+    fn mermaid_missing(&mut self) -> Option<UiEvent> {
+        if self.mermaid_repainted {
+            return None;
+        }
+        if !(self.has_mermaid)() {
+            self.mermaid_missing = true;
+            return None;
+        }
+        self.mermaid_repainted = true;
+        Some(self.paint())
+    }
+
+    /// The background download finished (app.py's `mermaid_arrived`): repaint only a page
+    /// that needed it, and only once.
+    fn mermaid_arrived(&mut self) -> Option<UiEvent> {
+        if !self.mermaid_missing || self.mermaid_repainted || !(self.has_mermaid)() {
+            return None;
+        }
+        self.mermaid_missing = false;
+        self.mermaid_repainted = true;
+        Some(self.paint())
     }
 
     /// Changes the watcher's records now; the next page built carries the change.
@@ -579,45 +619,14 @@ impl State {
         }
     }
 
-    /// Opens a link target: viewable files in the window, anything else via the OS after
-    /// asking (app.py's `open_path`).
-    fn open_path(&mut self, href: &str) -> (bool, Option<UiEvent>) {
+    /// The local path a link points at, resolved against the active document's folder, or
+    /// `None` for what is not a local path (`open_link` does the rest).
+    fn link_path(&self, href: &str) -> Option<PathBuf> {
         let base = match self.current().and_then(|p| p.parent()) {
             Some(dir) => dir.to_path_buf(),
             None => std::env::current_dir().unwrap_or_default(),
         };
-        let Some(path) = local_path_from_href(href, &base) else {
-            return (false, None);
-        };
-        // Before any access: a document must not make this PC sign in to another computer
-        // just because the reader clicked a link.
-        if is_network_path(&path)
-            && !(self.ask)(&format!(
-                "This link reads from another computer on the network.\n\
-                 Windows may send your sign-in to it.\n\n{}\n\nOpen it?",
-                path.display()
-            ))
-        {
-            return (false, None);
-        }
-        let ext = suffix(&path);
-        // On macOS a folder with an extension may be a bundle (.app) that `open` launches.
-        if path.is_dir() && !(cfg!(target_os = "macos") && !ext.is_empty()) {
-            let _ = crate::links::open_path(&path);
-            return (false, None);
-        }
-        if is_viewable_ext(&ext) {
-            return (true, Some(self.show(&path)));
-        }
-        // Asked every time, as a browser does for a download: the link may be a program.
-        if (self.ask)(&format!(
-            "md-view cannot show {}.\n\nOpen it with its default app?\n\n{}",
-            file_name(&path),
-            path.display()
-        )) {
-            let _ = crate::links::open_path(&path);
-        }
-        (false, None)
+        local_path_from_href(href, &base)
     }
 
     /// Expands the computer tree down to the active document under every root holding it.
@@ -692,18 +701,14 @@ impl State {
         self.select_tab(i64::try_from(next).ok()?)
     }
 
-    fn pick_file(&mut self, new_tab: bool) -> (Value, Option<UiEvent>) {
-        let start = self
-            .current()
-            .and_then(|p| p.parent())
-            .map(Path::to_path_buf);
-        let chosen = (self.pick)(start.as_deref());
+    /// Opens the files chosen in the file dialog (app.py's `pick_file`).
+    fn picked(&mut self, chosen: &[PathBuf], new_tab: bool) -> (Value, Option<UiEvent>) {
         let Some(first) = chosen.first().cloned() else {
             return (Value::Null, None);
         };
         let event = if new_tab || chosen.len() > 1 || self.current().is_some() {
             // Only the last page is ever seen: one paint, not one per file.
-            for path in &chosen {
+            for path in chosen {
                 self.insert_tab(path);
             }
             self.paint()
@@ -802,7 +807,7 @@ fn handle_call(
     let none = |value: Value| Ok((value, None));
     match method {
         "go_back" | "go_forward" => Ok((Value::Null, s.go(method == "go_back"))),
-        "mermaid_missing" => Err(format!("{method}: not implemented yet")),
+        "mermaid_missing" => Ok((Value::Null, s.mermaid_missing())),
         "refresh" => {
             // Rebuilt from disk, as app.py's `refresh`: the cache key can miss an edit that
             // kept the time and the length.
@@ -820,10 +825,6 @@ fn handle_call(
             }
             none(json!(true))
         }
-        "open_path" => {
-            let (opened, event) = s.open_path(text(method, args, 0)?);
-            Ok((json!(opened), event))
-        }
         "open_external" => {
             let url = text(method, args, 0)?;
             let scheme = url.split_once(':').map(|(s, _)| s.to_ascii_lowercase());
@@ -835,8 +836,6 @@ fn handle_call(
         "select_tab" => Ok((Value::Null, s.select_tab(int(method, args, 0, None)?))),
         "close_tab" => Ok((Value::Null, s.close_tab(int(method, args, 0, Some(-1))?))),
         "next_tab" | "prev_tab" => Ok((Value::Null, s.step_tab(method == "next_tab"))),
-        "new_tab" => Ok(s.pick_file(true)),
-        "pick_file" => Ok(s.pick_file(false)),
         "list_dir" => none(State::list_dir(text(method, args, 0)?)),
         "set_expanded" => {
             s.expanded = texts(method, args, 0)?
@@ -992,7 +991,7 @@ fn initial_zoom(zoom: Option<f64>, prefs: &Prefs) -> f64 {
 }
 
 /// Registers the command-line files as documents and returns the folder the explorer starts at:
-/// the first directory given, else the first document's folder.
+/// the first directory given, else the folder common to the documents (app.py's `fs_anchor`).
 fn register_startup_paths(state: &mut State, paths: &[PathBuf]) -> Option<PathBuf> {
     let mut first_dir = None;
     for p in paths {
@@ -1002,32 +1001,106 @@ fn register_startup_paths(state: &mut State, paths: &[PathBuf]) -> Option<PathBu
             state.register(p);
         }
     }
-    // shortcut: anchors on the first document's folder, not the common folder of all of them.
-    // A missing relative document keeps its spelling, so its parent can be "": no anchor then.
-    first_dir.or_else(|| {
-        let parent = state.docs.first()?.parent()?;
-        (!parent.as_os_str().is_empty()).then(|| parent.to_path_buf())
-    })
+    first_dir.or_else(|| documents_anchor(&state.docs))
 }
 
 /// Runs a call from the page. Calls from a page other than the one on screen (a stale key,
 /// or none) are refused, as py-md-view's `dispatch` does.
 fn answer(state: &Mutex<State>, msg: &IpcMessage) -> (Result<Value, String>, Option<UiEvent>) {
-    // A dialog on this thread holds the state while it pumps messages: waiting would deadlock.
-    // Anything else (a protocol worker copying the page) holds it only briefly: wait for it.
+    // A dialog shown on this thread while the state is held pumps messages: waiting would
+    // deadlock. Dialogs run in `dialog_call` without the state, so this is a backstop. Anything
+    // else (a protocol worker copying the page) holds the state only briefly: wait for it.
     if IN_MODAL.with(Cell::get) {
         return (Err("busy".to_string()), None);
     }
-    match state.lock() {
-        Ok(mut s) if key_matches(&msg.key, &s.key) => {
-            match handle_call(&mut s, &msg.method, &msg.args) {
-                Ok((value, event)) => (Ok(value), event),
-                Err(e) => (Err(e), None),
+    // The guard is dropped at the end of this statement, before any dialog.
+    let done = match state.lock() {
+        Ok(mut s) if key_matches(&msg.key, &s.key) => match msg.method.as_str() {
+            "open_path" | "pick_file" | "new_tab" => None,
+            _ => Some(handle_call(&mut s, &msg.method, &msg.args)),
+        },
+        Ok(_) => return (Err("stale page".to_string()), None),
+        Err(_) => return (Err("state poisoned".to_string()), None),
+    };
+    match done.unwrap_or_else(|| dialog_call(state, &msg.method, &msg.args)) {
+        Ok((value, event)) => (Ok(value), event),
+        Err(e) => (Err(e), None),
+    }
+}
+
+/// The calls that may show a dialog. The state is not held while one is up, so the watcher,
+/// the protocol and other launches keep going (app.py shows them from pywebview's call
+/// thread, not the UI thread). What the answer leads to acts on the state as it is then.
+fn dialog_call(
+    state: &Mutex<State>,
+    method: &str,
+    args: &[Value],
+) -> Result<(Value, Option<UiEvent>), String> {
+    let lock = || state.lock().map_err(|_| "state poisoned".to_string());
+    match method {
+        "open_path" => {
+            let href = text(method, args, 0)?;
+            let (path, ask) = {
+                let s = lock()?;
+                (s.link_path(href), s.ask)
+            };
+            match path {
+                Some(path) => open_link(&path, ask, |p| Ok(lock()?.show(p))),
+                None => Ok((json!(false), None)),
             }
         }
-        Ok(_) => (Err("stale page".to_string()), None),
-        Err(_) => (Err("state poisoned".to_string()), None),
+        "pick_file" | "new_tab" => {
+            let (start, pick) = {
+                let s = lock()?;
+                let start = s.current().and_then(|p| p.parent()).map(Path::to_path_buf);
+                (start, s.pick)
+            };
+            let chosen = pick(start.as_deref());
+            if chosen.is_empty() {
+                return Ok((Value::Null, None));
+            }
+            Ok(lock()?.picked(&chosen, method == "new_tab"))
+        }
+        other => Err(format!("unknown method {other}")),
     }
+}
+
+/// Opens a link target: viewable files in the window (`show`), anything else via the OS after
+/// asking (app.py's `open_path`).
+fn open_link(
+    path: &Path,
+    ask: fn(&str) -> bool,
+    show: impl FnOnce(&Path) -> Result<UiEvent, String>,
+) -> Result<(Value, Option<UiEvent>), String> {
+    // Before any access: a document must not make this PC sign in to another computer just
+    // because the reader clicked a link.
+    if is_network_path(path)
+        && !ask(&format!(
+            "This link reads from another computer on the network.\n\
+             Windows may send your sign-in to it.\n\n{}\n\nOpen it?",
+            path.display()
+        ))
+    {
+        return Ok((json!(false), None));
+    }
+    let ext = suffix(path);
+    // On macOS a folder with an extension may be a bundle (.app) that `open` launches.
+    if path.is_dir() && !(cfg!(target_os = "macos") && !ext.is_empty()) {
+        let _ = crate::links::open_path(path);
+        return Ok((json!(false), None));
+    }
+    if is_viewable_ext(&ext) {
+        return Ok((json!(true), Some(show(path)?)));
+    }
+    // Asked every time, as a browser does for a download: the link may be a program.
+    if ask(&format!(
+        "md-view cannot show {}.\n\nOpen it with its default app?\n\n{}",
+        file_name(path),
+        path.display()
+    )) {
+        let _ = crate::links::open_path(path);
+    }
+    Ok((json!(false), None))
 }
 
 thread_local! {
@@ -1119,8 +1192,12 @@ fn serve(state: &Mutex<State>, request_path: &str) -> Response<Cow<'static, [u8]
             }
         }
     }
-    let file = served_file_in(&requested, &roots)
-        .and_then(|(real, f)| Ok((read_capped(f, MAX_SERVED_BYTES)?, content_type(&real))));
+    let file = served_file_in(&requested, &roots).and_then(|(real, f)| {
+        Ok((
+            read_served(&real, f, MAX_SERVED_BYTES)?,
+            content_type(&real),
+        ))
+    });
     match file {
         Ok((bytes, mime)) => respond(200, mime, bytes),
         Err(r) => refused(r),
@@ -1133,6 +1210,21 @@ fn serve(state: &Mutex<State>, request_path: &str) -> Response<Cow<'static, [u8]
 const FILE_WORKERS: usize = 4;
 const FILE_QUEUE: usize = 256;
 const PAGE_QUEUE: usize = 8;
+/// Calls from the page waiting for the call thread; beyond that one is answered "busy".
+const CALL_QUEUE: usize = 64;
+/// How long start-up waits for the drive letters; slower drives are added when they answer.
+const DRIVE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Whether the page numbered `page` is newer than `last`, the last one loaded, and so becomes
+/// it. Pages are built on several threads (calls, watcher, other launches), so their loads can
+/// arrive out of order; an older one is no longer served and must not replace a newer one.
+fn newer_page(last: &mut u64, page: u64) -> bool {
+    let newer = page > *last;
+    if newer {
+        *last = page;
+    }
+    newer
+}
 
 /// Starts `workers` threads that run `work` on each job sent to the returned queue, which
 /// holds at most `bound` waiting jobs. A thread the OS refuses is an error, not a panic.
@@ -1163,9 +1255,9 @@ fn spawn_workers<J: Send + 'static>(
     Ok(queue)
 }
 
-/// Starts the thread that polls the open files every POLL and reports each change that held
-/// still to the event loop (app.py's `_watch_loop`). It stops when the returned sender sends
-/// or is dropped, or when the event loop is gone.
+/// Starts the thread that polls the open files every POLL and applies each change that held
+/// still (app.py's `_watch_loop`), here rather than on the UI thread: a repaint may render.
+/// It stops when the returned sender sends or is dropped, or when the event loop is gone.
 fn spawn_watcher(
     state: Arc<Mutex<State>>,
     proxy: EventLoopProxy<UiEvent>,
@@ -1182,13 +1274,55 @@ fn spawn_watcher(
                 };
                 for (path, now) in poll(&watched, FileState::inspect, || std::thread::sleep(SETTLE))
                 {
-                    if proxy.send_event(UiEvent::FileChanged(path, now)).is_err() {
+                    let event = match state.lock() {
+                        Ok(mut s) => s.file_changed(&path, now),
+                        Err(_) => return,
+                    };
+                    if event.is_some_and(|e| proxy.send_event(e).is_err()) {
                         return;
                     }
                 }
             }
         })?;
     Ok(stop)
+}
+
+/// Whether a document asks for mermaid.js (cli.py's `wants_mermaid`).
+fn wants_mermaid(path: &Path) -> bool {
+    match classify(path) {
+        Kind::Mermaid => true,
+        // Only a regular file is read: opening a FIFO waits for a writer.
+        Kind::Markdown => {
+            path.is_file() && read_text(path).is_ok_and(|t| t.to_lowercase().contains("mermaid"))
+        }
+        _ => false,
+    }
+}
+
+/// When a start-up document wants mermaid.js and no verified copy exists, downloads it
+/// quietly, then repaints a page that found none (cli.py's `fetch_then_repaint`). This launch
+/// meanwhile loads the CDN copy, so a network that drops the CDN never holds the window back.
+fn spawn_mermaid_fetch(
+    state: Arc<Mutex<State>>,
+    proxy: EventLoopProxy<UiEvent>,
+    paths: Vec<PathBuf>,
+) {
+    let fetch = move || {
+        if crate::assets::mermaid_script().is_some() || !paths.iter().any(|p| wants_mermaid(p)) {
+            return;
+        }
+        if !fetch_mermaid(false, BACKGROUND_FETCH_TIMEOUT, &mut |_| {}) {
+            return;
+        }
+        // Waits while a dialog holds the state, as the single-instance listener does.
+        if let Some(load) = state.lock().ok().and_then(|mut s| s.mermaid_arrived()) {
+            let _ = proxy.send_event(load);
+        }
+    };
+    // No thread, no download: this launch keeps the CDN copy.
+    let _ = std::thread::Builder::new()
+        .name("mdview-mermaid".into())
+        .spawn(fetch);
 }
 
 /// Whether a refused link goes to the system browser: web pages only, never file: or script URLs.
@@ -1274,8 +1408,15 @@ pub fn run_host(args: Args, mut owner: Option<Owner>) -> Result<(), Box<dyn std:
     state.zoom = initial_zoom(args.zoom, &state.prefs);
     state.ask = ask_yes_no;
     state.pick = pick_files;
+    state.mermaid = !args.no_mermaid;
     let anchor = register_startup_paths(&mut state, &args.paths);
-    state.roots = filesystem_roots(anchor.as_deref());
+    let (drives, late_drives) = if cfg!(windows) {
+        let (drives, late) = probe_drives(|p| p.is_dir(), DRIVE_WAIT);
+        (drives, Some(late))
+    } else {
+        (Vec::new(), None)
+    };
+    state.roots = filesystem_roots(anchor.as_deref(), &drives);
     // Start where the documents live.
     if let Some(key) = state
         .roots
@@ -1285,11 +1426,13 @@ pub fn run_host(args: Args, mut owner: Option<Owner>) -> Result<(), Box<dyn std:
     {
         state.expanded.insert(key);
     }
+    // shortcut: the first page is rendered here, before the window exists; a huge document
+    // delays the window. Render it on the call thread if that is ever noticed.
     let UiEvent::Load {
+        page_no: mut last_page,
         url,
         title,
         background,
-        ..
     } = state.paint()
     else {
         return Err("no start page".into());
@@ -1297,16 +1440,42 @@ pub fn run_host(args: Args, mut owner: Option<Owner>) -> Result<(), Box<dyn std:
     // The webview is built on this page: if it cannot load, the window never opens.
     state.load_succeeded(state.page_no);
     let state = Arc::new(Mutex::new(state));
+    if let Some(late) = late_drives {
+        let (state, mut drives) = (Arc::clone(&state), drives);
+        // shortcut: a slow drive shows from the next page on, not at once; a repaint just for
+        // it would reload the page under the reader.
+        let _ = std::thread::Builder::new()
+            .name("mdview-drives".into())
+            .spawn(move || {
+                for letter in late {
+                    drives.push(letter);
+                    drives.sort_unstable();
+                    let roots = filesystem_roots(anchor.as_deref(), &drives);
+                    match state.lock() {
+                        Ok(mut s) => s.roots = roots,
+                        Err(_) => return,
+                    }
+                }
+            });
+    }
 
     let window = WindowBuilder::new()
         .with_title(&title)
         .with_inner_size(tao::dpi::LogicalSize::new(1100.0, 820.0))
         .with_min_inner_size(tao::dpi::LogicalSize::new(420.0, 320.0))
+        .with_window_icon(crate::window::window_icon())
         .build(&event_loop)?;
 
-    let ipc_state = Arc::clone(&state);
-    // Off the UI thread: a file read must not freeze the window, and the state lock may be
-    // held there by an open dialog.
+    // Calls from the page run in order on one thread, as pywebview's API calls run off the UI
+    // thread in app.py: rendering a new document or showing a dialog never freezes the window,
+    // and the page on screen stays until the next one is built.
+    let calls = {
+        let (state, proxy) = (Arc::clone(&state), proxy.clone());
+        spawn_workers("mdview-call", 1, CALL_QUEUE, move |body: String| {
+            dispatch(&state, &proxy, &body)
+        })?
+    };
+    // Off the UI thread: a file read must not freeze the window.
     let worker = |state: &Arc<Mutex<State>>| {
         let state = Arc::clone(state);
         move |(path, responder): (String, RequestAsyncResponder)| {
@@ -1316,7 +1485,9 @@ pub fn run_host(args: Args, mut owner: Option<Owner>) -> Result<(), Box<dyn std:
     let pages = spawn_workers("mdview-page", 1, PAGE_QUEUE, worker(&state))?;
     let files = spawn_workers("mdview-file", FILE_WORKERS, FILE_QUEUE, worker(&state))?;
     let ipc_proxy = proxy.clone();
-    let webview = WebViewBuilder::new()
+    let mut web_context = crate::window::web_context(&data_dir());
+    let builder = WebViewBuilder::with_web_context(&mut web_context);
+    let webview = crate::window::configure(builder, args.debug)
         .with_background_color(background)
         .with_devtools(args.debug)
         // The init script, and so the host API, runs in any page this webview loads: keep it on
@@ -1352,17 +1523,30 @@ pub fn run_host(args: Args, mut owner: Option<Owner>) -> Result<(), Box<dyn std:
             },
         )
         .with_ipc_handler(move |request: Request<String>| {
-            if is_our_page(&request.uri().to_string()) {
-                dispatch(&ipc_state, &ipc_proxy, request.body());
+            if !is_our_page(&request.uri().to_string()) {
+                return;
+            }
+            if let Err(full) = calls.try_send(request.body().clone()) {
+                let (TrySendError::Full(body) | TrySendError::Disconnected(body)) = full;
+                if let Some(msg) = parse_message(&body) {
+                    let busy = Err("busy".to_string());
+                    let reply = reply_script(&msg.key, msg.id, &busy);
+                    let _ = ipc_proxy.send_event(UiEvent::Eval(reply));
+                }
             }
         })
         .with_url(&url)
-        .build(&window)?;
+        .build(&window)
+        .map_err(|e| crate::window::webview_failed(&e))?;
     let watcher = if args.no_watch {
         None
     } else {
         Some(spawn_watcher(Arc::clone(&state), proxy.clone())?)
     };
+
+    if !args.no_mermaid {
+        spawn_mermaid_fetch(Arc::clone(&state), proxy.clone(), args.paths.clone());
+    }
 
     let open_state = Arc::clone(&state);
     let open_proxy = proxy.clone();
@@ -1376,6 +1560,8 @@ pub fn run_host(args: Args, mut owner: Option<Owner>) -> Result<(), Box<dyn std:
     });
 
     event_loop.run(move |event, _, control_flow| {
+        // wry: the context must outlive the web view.
+        let _ = &web_context;
         *control_flow = ControlFlow::Wait;
         match event {
             Event::LoopDestroyed => {
@@ -1416,6 +1602,8 @@ pub fn run_host(args: Args, mut owner: Option<Owner>) -> Result<(), Box<dyn std:
             Event::UserEvent(UiEvent::Eval(script)) => {
                 let _ = webview.evaluate_script(&script);
             }
+            Event::UserEvent(UiEvent::Load { page_no, .. })
+                if !newer_page(&mut last_page, page_no) => {}
             Event::UserEvent(UiEvent::Load {
                 url,
                 title,
@@ -1434,13 +1622,6 @@ pub fn run_host(args: Args, mut owner: Option<Owner>) -> Result<(), Box<dyn std:
                         Ok(()) => s.load_succeeded(page_no),
                         Err(_) => s.load_failed(page_no),
                     }
-                }
-            }
-            Event::UserEvent(UiEvent::FileChanged(path, now)) => {
-                // Not while a dialog holds the state: the next poll reports it again.
-                let event = lock_unless_modal(&state).and_then(|mut s| s.file_changed(&path, now));
-                if let Some(event) = event {
-                    let _ = proxy.send_event(event);
                 }
             }
             Event::UserEvent(UiEvent::ToggleFullscreen) => {
@@ -1465,6 +1646,13 @@ mod tests {
 
     fn call(s: &mut State, method: &str, args: Value) -> Result<(Value, Option<UiEvent>), String> {
         let args = args.as_array().cloned().unwrap_or_default();
+        if matches!(method, "open_path" | "pick_file" | "new_tab") {
+            // As `answer` routes them: through the shared state, released during the dialog.
+            let shared = Mutex::new(std::mem::replace(s, state()));
+            let result = dialog_call(&shared, method, &args);
+            *s = shared.into_inner().unwrap();
+            return result;
+        }
         handle_call(s, method, &args)
     }
 
@@ -1513,11 +1701,83 @@ mod tests {
     }
 
     #[test]
-    fn features_not_ported_yet_reject_without_breaking_anything() {
+    fn a_page_without_mermaid_is_repainted_once_when_the_copy_arrives_like_app_py() {
+        let (_dir, paths) = files(&["a.md"]);
         let mut s = state();
-        let err = call(&mut s, "mermaid_missing", json!([])).unwrap_err();
-        assert!(err.ends_with("not implemented yet"), "{err}");
-        assert_eq!(s.page_no, 0);
+        s.register(&paths[0]);
+        s.has_mermaid = || false;
+        s.paint();
+        // Nothing yet: the page keeps its notice and waits.
+        assert_eq!(
+            call(&mut s, "mermaid_missing", json!([])).unwrap(),
+            (Value::Null, None)
+        );
+        assert!(s.mermaid_missing);
+        // A failed download (no copy) repaints nothing.
+        assert_eq!(s.mermaid_arrived(), None);
+        s.has_mermaid = || true;
+        assert!(matches!(s.mermaid_arrived(), Some(UiEvent::Load { .. })));
+        assert_eq!(s.page_no, 2);
+        // Once only: a later report or arrival does not repaint again.
+        assert_eq!(
+            call(&mut s, "mermaid_missing", json!([])).unwrap(),
+            (Value::Null, None)
+        );
+        assert_eq!(s.mermaid_arrived(), None);
+        assert_eq!(s.page_no, 2);
+    }
+
+    #[test]
+    fn a_page_that_reports_mermaid_missing_after_the_download_is_repainted_at_once() {
+        let mut s = state();
+        s.has_mermaid = || true;
+        // No page asked: an arrival alone repaints nothing.
+        assert_eq!(s.mermaid_arrived(), None);
+        let (value, event) = call(&mut s, "mermaid_missing", json!([])).unwrap();
+        assert_eq!(value, Value::Null);
+        assert!(matches!(event, Some(UiEvent::Load { .. })));
+        assert_eq!(
+            call(&mut s, "mermaid_missing", json!([])).unwrap(),
+            (Value::Null, None)
+        );
+        assert_eq!(s.page_no, 1);
+    }
+
+    #[test]
+    fn no_mermaid_leaves_the_diagram_source_as_text_like_app_py() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dunce::canonicalize(dir.path()).unwrap().join("d.mmd");
+        std::fs::write(&path, "graph TD; A-->B").unwrap();
+        let mut s = state();
+        s.register(&path);
+        s.paint();
+        assert!(s.page.contains("__mdv_mermaidReady()</script>"));
+        s.mermaid = false;
+        s.paint();
+        assert!(!s.page.contains("__mdv_mermaidReady()"));
+        assert!(s.page.contains("void 0</script>"));
+        assert!(s.page.contains(r#"<pre class="mermaid""#));
+    }
+
+    #[test]
+    fn mermaid_is_fetched_only_for_documents_with_a_diagram_like_cli_py() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, text).unwrap();
+            p
+        };
+        assert!(wants_mermaid(&file("a.mmd", "")));
+        assert!(wants_mermaid(&file(
+            "b.md",
+            "```Mermaid
+graph TD
+```"
+        )));
+        assert!(!wants_mermaid(&file("c.md", "# plain")));
+        assert!(!wants_mermaid(&file("d.csv", "mermaid,1")));
+        assert!(!wants_mermaid(dir.path()));
+        assert!(!wants_mermaid(&dir.path().join("gone.md")));
     }
 
     #[test]
@@ -1533,8 +1793,8 @@ mod tests {
         assert!(s.page.contains(r#"id="backBtn" title="Back ([)" disabled"#));
         // A link to a missing document shows the error page, and Back returns.
         let gone = p[0].with_file_name("gone.md");
-        let (opened, _) = s.open_path("gone.md");
-        assert!(opened);
+        let (opened, _) = call(&mut s, "open_path", json!(["gone.md"])).unwrap();
+        assert_eq!(opened, json!(true));
         assert_eq!(s.current(), Some(&gone));
         assert!(s.page.contains("File not found"));
         assert!(s.page.contains(r#"id="backBtn" title="Back ([)">"#));
@@ -2297,7 +2557,7 @@ mod tests {
         std::fs::create_dir_all(&deep).unwrap();
         std::fs::write(deep.join("d.md"), "# d").unwrap();
         let mut s = state();
-        s.roots = filesystem_roots(Some(&root));
+        s.roots = filesystem_roots(Some(&root), &[]);
         assert_eq!(
             call(&mut s, "reveal_active", json!([])).unwrap(),
             (json!(false), None)
@@ -2492,6 +2752,72 @@ mod tests {
         // A valid partial update still applies.
         call(&mut s, "save_view_prefs", json!([{"zoom": 2}])).unwrap();
         assert_eq!((s.zoom, s.style.clone(), s.fit), (2.0, before.1, before.2));
+    }
+
+    #[test]
+    fn dialogs_do_not_hold_the_state_while_they_are_up() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::OnceLock;
+        // `ask` and `pick` are plain functions: they reach the state through these statics.
+        static SHARED: OnceLock<Mutex<State>> = OnceLock::new();
+        static FREE: AtomicUsize = AtomicUsize::new(0);
+        fn free() -> bool {
+            // From another thread, as the watcher or the protocol would during the dialog.
+            let shared = SHARED.get().unwrap();
+            let got = std::thread::scope(|t| t.spawn(|| shared.try_lock().is_ok()).join());
+            if got.unwrap() {
+                FREE.fetch_add(1, Ordering::SeqCst);
+            }
+            false
+        }
+        let (_dir, p) = files(&["a.md"]);
+        let mut s = state();
+        s.open_tab(&p[0]);
+        s.pick = |_| {
+            free();
+            Vec::new()
+        };
+        s.ask = |_| free();
+        let shared = SHARED.get_or_init(|| Mutex::new(s));
+        let key = shared.lock().unwrap().key.clone();
+        let msg = |method: &str, args: Vec<Value>| IpcMessage {
+            id: 1,
+            key: key.clone(),
+            method: method.into(),
+            args,
+        };
+        assert_eq!(answer(shared, &msg("pick_file", vec![])).0, Ok(Value::Null));
+        assert_eq!(answer(shared, &msg("new_tab", vec![])).0, Ok(Value::Null));
+        // A file it cannot show is asked about; the answer is no.
+        std::fs::write(p[0].with_file_name("x.exe"), b"MZ").unwrap();
+        let link = msg("open_path", vec![json!("x.exe")]);
+        assert_eq!(answer(shared, &link).0, Ok(json!(false)));
+        assert_eq!(FREE.load(Ordering::SeqCst), 3);
+        // A stale page still gets no dialog.
+        assert!(answer(
+            shared,
+            &IpcMessage {
+                key: "old".into(),
+                ..link
+            }
+        )
+        .0
+        .is_err());
+        assert_eq!(FREE.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_load_older_than_the_page_shown_is_dropped() {
+        let mut last = 1;
+        let shown: Vec<bool> = [2, 4, 3, 4, 5].map(|n| newer_page(&mut last, n)).to_vec();
+        assert_eq!(shown, [true, true, false, false, true]);
+        assert_eq!(last, 5);
+        // Every paint numbers its page, so the event loop can tell the order.
+        let mut s = state();
+        let Some(UiEvent::Load { page_no, url, .. }) = Some(s.paint()) else {
+            panic!("paint loads")
+        };
+        assert_eq!((page_no, url), (s.page_no, page_url(s.page_no, &s.key)));
     }
 
     #[test]

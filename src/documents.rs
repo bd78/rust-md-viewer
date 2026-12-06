@@ -654,13 +654,18 @@ pub fn is_absolute_length(value: &str) -> bool {
 /// Zooming from that placeholder makes "100%" meaningless, so in that case the
 /// viewBox extent is the honest natural size. When width/height *are* given in
 /// absolute units, the author stated a size and the engine already has it right.
+///
+/// A `.svgz` is read through gzip, at most the same 16 KiB of SVG out of it.
 pub fn svg_dimensions(path: &Path) -> Option<(f64, f64)> {
+    let file = File::open(path).ok()?;
+    let reader: Box<dyn Read> = if suffix(path) == ".svgz" {
+        Box::new(flate2::read::GzDecoder::new(file))
+    } else {
+        Box::new(file)
+    };
     let mut head = Vec::new();
-    File::open(path)
-        .ok()?
-        .take(16384)
-        .read_to_end(&mut head)
-        .ok()?;
+    // A truncated stream still yields its start: what was read before the error is kept.
+    let _ = reader.take(16384).read_to_end(&mut head);
     let head = String::from_utf8_lossy(&head);
     let attrs = SVG_TAG.as_ref()?.find(&head)?.as_str();
 

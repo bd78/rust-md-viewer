@@ -1097,7 +1097,7 @@
         n.dataset.failed = "1";
         call("mermaid_missing");
         n.innerHTML = '<span class="mdv-nomermaid">Mermaid renderer unavailable - run ' +
-                      "<code>md-view.py --fetch-assets</code> while online to enable diagrams." +
+                      "<code>md-view --fetch-assets</code> while online to enable diagrams." +
                       "</span><br><br>" + escapeHtml(n.dataset.src || "");
       });
       return;

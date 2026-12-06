@@ -45,7 +45,7 @@ impl DocParts {
 pub fn document_parts(path: &Path, csv_align: bool) -> std::io::Result<DocParts> {
     let kind = classify(path);
     let ext = suffix(path);
-    if kind == Kind::Raster || (kind == Kind::Svg && ext != ".svgz") {
+    if kind == Kind::Raster || kind == Kind::Svg {
         let checker =
             [".png", ".gif", ".webp", ".svg", ".ico", ".apng", ".avif"].contains(&ext.as_str());
         let name = path
@@ -104,16 +104,8 @@ pub fn document_parts(path: &Path, csv_align: bool) -> std::io::Result<DocParts>
                 ..DocParts::doc(body, subtitle, path)
             }
         }
-        // shortcut: .svgz is gzip and needs decompressing first; shown as a notice until a gzip decoder is added.
-        Kind::Svg | Kind::Raster => DocParts::doc(
-            format!(
-                r#"<div class="csv-info">Preview of {} files is not implemented yet.</div>"#,
-                escape(&ext)
-            ),
-            note,
-            path,
-        ),
-        Kind::Text => DocParts::doc(
+        // Plain text, and anything else: shown verbatim (images returned above).
+        _ => DocParts::doc(
             format!("<pre><code>{}</code></pre>", escape(&text)),
             note,
             path,
@@ -197,14 +189,25 @@ mod tests {
     }
 
     #[test]
-    fn svgz_shows_a_notice_not_a_broken_image() {
+    fn svgz_is_a_vector_image_sized_from_its_inflated_view_box() {
+        use std::io::Write as _;
         let dir = tempfile::tempdir().unwrap();
         let svgz = dir.path().join("a.svgz");
-        std::fs::write(&svgz, b"\x1f\x8b\x08\x00").unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(br#"<svg viewBox="0 0 40 20"></svg>"#).unwrap();
+        let gz = gz.finish().unwrap();
+        std::fs::write(&svgz, &gz).unwrap();
         let parts = document_parts(&svgz, false).unwrap();
-        assert!(parts
-            .body
-            .contains("Preview of .svgz files is not implemented yet."));
-        assert!(!parts.body.contains("<img"));
+        assert_eq!(parts.mode, "image");
+        assert!(parts.vector && parts.view_box == Some((40.0, 20.0)));
+        assert!(parts.body.contains(&escape(&file_url(&svgz))));
+        assert!(!parts.body.contains("checker"), "{}", parts.body);
+        assert_eq!(parts.subtitle, human_size(gz.len() as u64));
+        // Truncated or not gzip: still an image (the engine reports it), with no view box.
+        for bad in [&gz[..12], b"<svg viewBox='0 0 1 1'/>".as_slice(), b""] {
+            std::fs::write(&svgz, bad).unwrap();
+            let parts = document_parts(&svgz, false).unwrap();
+            assert_eq!((parts.mode, parts.view_box), ("image", None));
+        }
     }
 }

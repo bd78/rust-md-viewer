@@ -10,13 +10,12 @@ The fixture texts are original to this repository.
 These match py-md-view exactly; their `.html` is the output of py-md-view's `render_markdown` (Python-Markdown
 3.11.3, Pygments 2.21.0):
 
-- `abbreviations`, `admonitions`, `headings`, `inline`, `mermaid`, `tasks`
+- `abbreviations`, `admonitions`, `attr-list`, `containers`, `footnotes`, `headings`, `inline`, `lists`, `md-in-html`, `mermaid`, `tasks`
 
 These are the port's own output, because it knowingly differs from py-md-view:
 
 - `code-highlight`: syntect's scope classes instead of Pygments' token classes.
 - `code-plain`: `"` inside code is escaped as `&quot;` (the browser shows the same text).
-- `footnotes`: pulldown-cmark's footnote markup, not Python-Markdown's `div.footnote` list with back links.
 - `raw-html`: a raw `<meta>` line is not wrapped in `<p>` as Python-Markdown does.
 - `tables`: `style="text-align: left"` without Python-Markdown's trailing `;`.
 
