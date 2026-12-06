@@ -12,8 +12,11 @@
     clippy::unreachable
 )]
 
+use md_view::association::{register_command, unregister_command, Outcome};
 use md_view::cli::{not_implemented, parse_args};
+use md_view::config::{data_dir, APP_NAME};
 use md_view::host::run_host;
+use md_view::instance::{launch, Launch};
 use std::io::{self, Write};
 use std::process::ExitCode;
 
@@ -105,6 +108,19 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    // Like Python, these commands run instead of the window.
+    let command = if parsed.register {
+        Some(register_command())
+    } else if parsed.unregister {
+        Some(unregister_command())
+    } else {
+        None
+    };
+    if let Some(Outcome { text, code }) = command {
+        report(&text, code != 0);
+        return ExitCode::from(code);
+    }
+
     let missing = not_implemented(&parsed);
     // Like Python, only the first command runs; one message, not one box per option.
     if let Some((option, _)) = missing.iter().find(|(_, stops)| *stops) {
@@ -119,7 +135,27 @@ fn main() -> ExitCode {
         );
     }
 
-    match run_host(parsed) {
+    let mut parsed = parsed;
+    // Another process may open these: resolve them against this one's folder.
+    parsed.paths = parsed
+        .paths
+        .iter()
+        .map(|p| {
+            dunce::canonicalize(p)
+                .or_else(|_| std::path::absolute(p))
+                .unwrap_or_else(|_| p.clone())
+        })
+        .collect();
+    let mut gone = |p: &std::path::Path| {
+        report(&format!("{APP_NAME}: no such file: {}", p.display()), true);
+    };
+    let owner = match launch(&data_dir(), &mut parsed.paths, parsed.new_window, &mut gone) {
+        Launch::HandedOff => return ExitCode::SUCCESS,
+        Launch::NothingLeft => return ExitCode::FAILURE,
+        Launch::Window(owner) => owner,
+    };
+
+    match run_host(parsed, owner) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             report(&format!("error: {e}"), true);

@@ -79,7 +79,7 @@ pub fn document_parts(path: &Path, csv_align: bool) -> std::io::Result<DocParts>
     let note = cut_note(path);
     Ok(match kind {
         Kind::Markdown => {
-            let body = render_markdown(&text).0;
+            let body = render_markdown(&text);
             DocParts {
                 with_mermaid: body.contains(r#"class="mermaid""#),
                 ..DocParts::doc(body, note, path)
