@@ -2,9 +2,10 @@
 //! with `markdown="1"` (or `"block"`) is Markdown. The opening tag loses the attribute and
 //! blank lines are put around the content, so pulldown-cmark reads it as Markdown blocks.
 //!
-//! shortcut: span mode (`markdown="span"`, or `markdown="1"` on `p`, `li`, `td`, headings…),
-//! `markdown="0"` (raw subtrees) and opening tags split over several lines are left as they
-//! are; upgrade if documents use them.
+//! The content of an element with `markdown="0"` stays raw HTML, nested elements included.
+//!
+//! shortcut: span mode (`markdown="span"`, or `markdown="1"` on `p`, `li`, `td`, headings…)
+//! and opening tags split over several lines are left as they are; upgrade if documents use them.
 
 use super::{closes_fence, opens_fence, MAX_ADMONITION_DEPTH};
 use regex::Regex;
@@ -79,63 +80,55 @@ fn rewrite(lines: &[&str], depth: usize, out: &mut String) {
             }
         } else if let Some(open) = opens_fence(line) {
             fence = Some(open);
-        } else if let Some((tag, attrs, first)) =
-            block_open(line).filter(|_| depth < MAX_ADMONITION_DEPTH)
+        } else if let Some((tag, attrs, first, raw)) =
+            element_open(line).filter(|_| depth < MAX_ADMONITION_DEPTH)
         {
-            // The content runs to the matching end tag, or to the end of the text.
-            let mut inner: Vec<String> = Vec::new();
-            let mut after: Option<String> = None;
-            let mut nesting = 1usize;
-            let mut in_element_comment = false;
-            let mut inner_fence: Option<(char, usize)> = None;
-            let mut candidates = std::iter::once(first.to_string())
-                .chain(lines.iter().skip(i).map(|l| l.to_string()));
-            let mut used = 0;
-            for candidate in candidates.by_ref() {
-                used += 1;
-                // Fences are not read inside a comment that began in the block.
-                if !in_element_comment {
-                    if let Some((ch, len)) = inner_fence {
-                        if closes_fence(&candidate, ch, len) {
-                            inner_fence = None;
-                        }
-                        inner.push(candidate);
-                        continue;
-                    }
-                    if let Some(open) = opens_fence(&candidate) {
-                        inner_fence = Some(open);
-                        inner.push(candidate);
-                        continue;
-                    }
-                }
-                let index = i - 1 + (used - 1);
-                match end_of(
-                    &candidate,
-                    &tag,
-                    &mut nesting,
-                    &mut in_element_comment,
-                    may_close(index),
-                ) {
-                    Some((before, rest)) => {
-                        inner.push(before.to_string());
-                        after = Some(rest.to_string());
-                        break;
-                    }
-                    None => inner.push(candidate),
-                }
-            }
+            let (inner, end, used) = element(first, lines.get(i..).unwrap_or(&[]), &tag, |n| {
+                may_close(i - 1 + n)
+            });
             i += used - 1;
-            let inner: Vec<&str> = inner.iter().map(String::as_str).collect();
-            out.push_str(&format!("<{tag}{attrs}>\n\n"));
-            rewrite(&inner, depth + 1, out);
-            // A blank line ends the raw HTML block, so the Markdown after it is not part of it.
-            out.push_str(&format!("\n</{tag}>\n\n"));
+            let after = end.as_ref().map(|(_, after)| after.as_str());
+            if raw {
+                // `markdown="0"`: the element stays raw HTML. Its blank lines become empty
+                // comments so pulldown-cmark reads it as one HTML block, and when it starts
+                // that block (not inside an enclosing raw one), a blank line after its end tag
+                // ends it. Python keeps the attribute at the top level only.
+                let starts_block = out
+                    .strip_suffix('\n')
+                    .is_none_or(|o| o.rsplit('\n').next().is_none_or(|l| l.trim().is_empty()));
+                let open = match depth {
+                    0 => line
+                        .get(..line.len().saturating_sub(first.len()))
+                        .unwrap_or(line)
+                        .to_string(),
+                    _ => format!("<{tag}{attrs}>"),
+                };
+                let end_tag = end.as_ref().map_or("", |(tag, _)| tag.as_str());
+                let whole = format!("{open}{}{end_tag}", inner.join("\n"));
+                for raw_line in whole.lines() {
+                    out.push_str(if raw_line.trim().is_empty() {
+                        "<!---->"
+                    } else {
+                        raw_line
+                    });
+                    out.push('\n');
+                }
+                if end.is_some() && starts_block {
+                    out.push('\n');
+                }
+            } else {
+                let inner: Vec<&str> = inner.iter().map(String::as_str).collect();
+                out.push_str(&format!("<{tag}{attrs}>\n\n"));
+                rewrite(&inner, depth + 1, out);
+                // A blank line ends the raw HTML block, so the Markdown after it is not part of it.
+                out.push_str(&format!("\n</{tag}>\n\n"));
+            }
             // Text after the end tag is a block of its own, as in Python.
             if let Some(after) = after.filter(|a| !a.trim().is_empty()) {
                 out.push('\n');
-                out.push_str(&after);
+                out.push_str(after);
                 out.push('\n');
-                in_comment = opens_comment(&after, may_close(i - 1));
+                in_comment = opens_comment(after, may_close(i - 1));
             }
             continue;
         }
@@ -212,18 +205,70 @@ fn block_tag(line: &str) -> Option<(String, &str, &str)> {
     ))
 }
 
-/// A block tag opening with `markdown="1"` or `"block"`: its name, the other attributes, and
-/// the text after `>`.
-fn block_open(line: &str) -> Option<(String, String, &str)> {
+/// A block tag opening with `markdown="1"` or `"block"` (block mode), or `"0"` (raw): its
+/// name, the other attributes, the text after `>`, and whether it is raw.
+fn element_open(line: &str) -> Option<(String, String, &str, bool)> {
     let (tag, attrs, rest) = block_tag(line)?;
     let (found, value) = markdown_attr(attrs)?;
+    let raw = value == "0";
     // py-md-view reads `1` as span mode on `address`; only `block` makes it block content.
     let block = value == "block" || (value == "1" && tag != "address");
-    if !block {
+    if !block && !raw {
         return None;
     }
     let kept = format!("{}{}", attrs.get(..found.start)?, attrs.get(found.end..)?);
-    Some((tag, kept.trim_end().to_string(), rest))
+    Some((tag, kept.trim_end().to_string(), rest, raw))
+}
+
+/// The content of the element whose opening tag ends with `first`, read from `first` then
+/// `lines` up to the matching end tag or the end of the text: its lines, the end tag and the
+/// text after it (when closed), and how many candidates (`first` included) were read.
+/// `may_close(n)` says a `-->` occurs after the `n`-th candidate's line.
+fn element(
+    first: &str,
+    lines: &[&str],
+    tag: &str,
+    may_close: impl Fn(usize) -> bool,
+) -> (Vec<String>, Option<(String, String)>, usize) {
+    let mut inner: Vec<String> = Vec::new();
+    let mut nesting = 1usize;
+    let mut in_element_comment = false;
+    let mut inner_fence: Option<(char, usize)> = None;
+    let candidates = std::iter::once(first).chain(lines.iter().copied());
+    let mut used = 0;
+    for candidate in candidates {
+        used += 1;
+        // Fences are not read inside a comment that began in the block.
+        if !in_element_comment {
+            if let Some((ch, len)) = inner_fence {
+                if closes_fence(candidate, ch, len) {
+                    inner_fence = None;
+                }
+                inner.push(candidate.to_string());
+                continue;
+            }
+            if let Some(open) = opens_fence(candidate) {
+                inner_fence = Some(open);
+                inner.push(candidate.to_string());
+                continue;
+            }
+        }
+        if let Some((before, rest)) = end_of(
+            candidate,
+            tag,
+            &mut nesting,
+            &mut in_element_comment,
+            may_close(used - 1),
+        ) {
+            let end_tag = candidate
+                .get(before.len()..candidate.len().saturating_sub(rest.len()))
+                .unwrap_or("");
+            inner.push(before.to_string());
+            return (inner, Some((end_tag.to_string(), rest.to_string())), used);
+        }
+        inner.push(candidate.to_string());
+    }
+    (inner, None, used)
 }
 
 /// The `markdown` attribute's range and value (quotes removed; no value means `1`). Only an
@@ -417,6 +462,48 @@ mod tests {
         assert!(out.starts_with("<div>\n\n"), "{out}");
         assert!(!out.contains("markdown"), "{out}");
         assert!(apply("<div markdown=\"0\">\n**x**\n</div>\n").contains("markdown=\"0\""));
+    }
+
+    #[test]
+    fn a_markdown_zero_element_keeps_its_blank_lines_in_one_raw_block() {
+        let out = apply("<div markdown=\"0\">\n**x**\n\n<b>y</b>\n</div>\n");
+        assert_eq!(
+            out,
+            "<div markdown=\"0\">\n**x**\n<!---->\n<b>y</b>\n</div>\n\n"
+        );
+    }
+
+    #[test]
+    fn a_markdown_zero_child_of_a_block_element_stays_raw() {
+        let text = "<div markdown=\"1\">\n<div markdown=\"0\">\n**raw**\n\n**also raw**\n</div>\n**md**\n</div>\n";
+        let out = apply(text);
+        assert!(
+            out.contains("<div>\n**raw**\n<!---->\n**also raw**\n</div>\n\n**md**\n"),
+            "{out}"
+        );
+        assert!(out.ends_with("\n</div>\n\n"), "{out}");
+        // A block-mode element inside a raw one is not rewritten.
+        let text = "<div markdown=\"0\">\n<div markdown=\"1\">\n**y**\n</div>\n</div>\n";
+        assert_eq!(apply(text), format!("{text}\n"));
+    }
+
+    #[test]
+    fn a_markdown_zero_child_of_a_plain_raw_block_does_not_end_it() {
+        // As in py-md-view: the enclosing `<div>` is raw HTML, so `**y**` stays in it.
+        let text = "<div>\n<div markdown=\"0\">\nx\n</div>\n**y**\n</div>\n";
+        assert_eq!(apply(text), text);
+    }
+
+    #[test]
+    fn an_unclosed_markdown_zero_element_runs_to_the_end() {
+        let out = apply("<div markdown=\"0\">\n**x**\n\nno close\n");
+        assert_eq!(out, "<div markdown=\"0\">\n**x**\n<!---->\nno close\n");
+    }
+
+    #[test]
+    fn a_markdown_zero_tag_in_a_fence_is_code() {
+        let text = "```\n<div markdown=\"0\">\n\nx\n```\n";
+        assert_eq!(apply(text), text);
     }
 
     #[test]

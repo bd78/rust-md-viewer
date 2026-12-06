@@ -1588,6 +1588,24 @@ mod tests {
     }
 
     #[test]
+    fn markdown_zero_content_stays_raw_html() {
+        let body = render_markdown("<div markdown=\"0\">\n**x**\n\n<b>y</b>\n</div>\n");
+        assert!(body.contains("**x**"), "{body}");
+        assert!(!body.contains("<strong>"), "{body}");
+        let body = render_markdown(
+            "<div markdown=\"1\">\n<div markdown=\"0\">\n**raw**\n\n**also raw**\n</div>\n**md**\n</div>\n",
+        );
+        assert!(body.contains("**raw**"), "{body}");
+        assert!(body.contains("**also raw**"), "{body}");
+        assert!(body.contains("<strong>md</strong>"), "{body}");
+        assert!(
+            !body.contains("<strong>raw") && !body.contains("<strong>also"),
+            "{body}"
+        );
+        assert!(body.trim_end().ends_with("</div>"), "{body}");
+    }
+
+    #[test]
     fn admonition_markers_in_fenced_code_stay_code() {
         assert_renders(
             "```\n!!! note\n    x\n*[A]: y\n```\n\nA\n",
