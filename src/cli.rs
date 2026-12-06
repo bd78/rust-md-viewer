@@ -166,7 +166,7 @@ pub fn expand_user(arg: &str, home: &Path) -> PathBuf {
         .strip_prefix('/')
         .or_else(|| rest.strip_prefix(std::path::MAIN_SEPARATOR))
     {
-        Some(tail) => home.join(tail),
+        Some(tail) => home.join(tail.trim_start_matches(['/', std::path::MAIN_SEPARATOR])),
         None => PathBuf::from(arg),
     }
 }
@@ -308,6 +308,7 @@ mod tests {
         let home = Path::new("home");
         assert_eq!(expand_user("~", home), home);
         assert_eq!(expand_user("~/a.md", home), home.join("a.md"));
+        assert_eq!(expand_user("~//a.md", home), home.join("a.md"));
         #[cfg(windows)]
         assert_eq!(expand_user("~\\a.md", home), home.join("a.md"));
         for kept in ["a~.md", "~a.md", "docs/~/a.md"] {
