@@ -33,6 +33,9 @@ static TASK_ITEM: LazyLock<Option<Regex>> =
 static SCRIPT_TAG: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?si)<script[^>]*>.*?</script>").ok());
 
+/// An opening `<script` left without its end tag would swallow the page's own configuration script.
+static SCRIPT_OPEN: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?i)<script").ok());
+
 /// admonition.py's `RE`, for one line.
 static ADMONITION: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"^!!! ?([\w\-]+(?: +[\w\-]+)*)(?: +"(.*?)")? *$"#).ok());
@@ -764,6 +767,10 @@ fn post_process(html: &str) -> String {
     let html = SCRIPT_TAG
         .as_ref()
         .map(|re| re.replace_all(&html, "").into_owned())
+        .unwrap_or(html);
+    let html = SCRIPT_OPEN
+        .as_ref()
+        .map(|re| re.replace_all(&html, "&lt;script").into_owned())
         .unwrap_or(html);
 
     // RAW_META lookahead replacement logic
