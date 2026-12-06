@@ -97,12 +97,15 @@ pub(super) fn apply(events: Vec<Event<'_>>) -> Vec<Event<'_>> {
     place_section(out, tail)
 }
 
-/// The section replaces a paragraph holding only `///Footnotes Go Here///`, else ends the document.
+/// The section replaces a paragraph, or a tight list item, holding only
+/// `///Footnotes Go Here///`, else ends the document. footnotes.py replaces the element whose
+/// text holds the marker, so a tight item goes and the section sits straight in the list.
 fn place_section<'a>(mut out: Vec<Event<'a>>, tail: Vec<Event<'a>>) -> Vec<Event<'a>> {
     let marker = out.windows(3).position(|w| {
         matches!(
             w,
             [Event::Start(Tag::Paragraph), Event::Text(t), Event::End(TagEnd::Paragraph)]
+                | [Event::Start(Tag::Item), Event::Text(t), Event::End(TagEnd::Item)]
                 if t.as_ref() == "///Footnotes Go Here///"
         )
     });

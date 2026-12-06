@@ -1683,6 +1683,25 @@ mod tests {
     }
 
     #[test]
+    fn a_footnote_marker_list_item_is_replaced_like_python() {
+        let section = "<div class=\"footnote\">\n<hr />\n<ol>\n<li id=\"fn:a\">\n<p>one&#160;<a class=\"footnote-backref\" href=\"#fnref:a\" title=\"Jump back to footnote 1 in the text\">&#8617;</a></p>\n</li>\n</ol>\n</div>";
+        let reference =
+            "<p>A<sup id=\"fnref:a\"><a class=\"footnote-ref\" href=\"#fn:a\">1</a></sup></p>";
+        // Tight: footnotes.py replaces the `<li>` itself, leaving the div straight in the `<ul>`.
+        assert_renders_like(
+            "A[^a]\n\n- item\n- ///Footnotes Go Here///\n- last\n\n[^a]: one\n",
+            &format!("{reference}<ul><li>item</li>{section}<li>last</li></ul>"),
+        );
+        // Loose: the item's paragraph is replaced, inside the `<li>`.
+        assert_renders_like(
+            "A[^a]\n\n- item\n\n- ///Footnotes Go Here///\n\n- last\n\n[^a]: one\n",
+            &format!(
+                "{reference}<ul><li><p>item</p></li><li>{section}</li><li><p>last</p></li></ul>"
+            ),
+        );
+    }
+
+    #[test]
     fn an_attribute_list_name_on_an_image_is_renamed_like_a_raw_one() {
         let body = render_markdown("![Logo](logo.png){name=preview}");
         assert!(body.contains("data-mdv-name=\"preview\""), "{body}");
