@@ -2,17 +2,21 @@
 //! with `markdown="1"` (or `"block"`) is Markdown. The opening tag loses the attribute and
 //! blank lines are put around the content, so pulldown-cmark reads it as Markdown blocks.
 //!
-//! shortcut: span mode (`markdown="span"`, or `markdown="1"` on `p`, `li`, `td`, headings…)
-//! and opening tags split over several lines are left raw; upgrade if documents use them.
+//! shortcut: span mode (`markdown="span"`, or `markdown="1"` on `p`, `li`, `td`, headings…),
+//! `markdown="0"` (raw subtrees) and opening tags split over several lines are left as they
+//! are; upgrade if documents use them.
 
 use super::{closes_fence, opens_fence, MAX_ADMONITION_DEPTH};
 use regex::Regex;
 use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::LazyLock;
 
 /// md_in_html's block-level tags that take block content (not its span or raw tags).
 const BLOCK_TAGS: &[&str] = &[
+    "address",
     "article",
     "aside",
     "blockquote",
@@ -39,6 +43,7 @@ static OPEN: LazyLock<Option<Regex>> = LazyLock::new(|| {
 static ATTR: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"\s+([^\s>"'=]+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s>"']+))?"#).ok());
 
+/// Rewrites `text`, putting blank lines around the content of each block-mode element.
 pub(super) fn apply(text: &str) -> Cow<'_, str> {
     if !text.to_ascii_lowercase().contains("markdown") {
         return Cow::Borrowed(text);
@@ -51,10 +56,24 @@ pub(super) fn apply(text: &str) -> Cow<'_, str> {
 
 fn rewrite(lines: &[&str], depth: usize, out: &mut String) {
     let mut fence: Option<(char, usize)> = None;
+    // The last line with a `-->`: a comment opened on a line can close only on a later one.
+    let last_close = lines.iter().rposition(|l| l.contains("-->"));
+    let may_close = |index: usize| last_close.is_some_and(|c| c > index);
+    // Inside an HTML comment that began on an earlier line, no tag is read.
+    let mut in_comment = false;
     let mut i = 0;
     while let Some(&line) = lines.get(i) {
         i += 1;
-        if let Some((ch, len)) = fence {
+        if in_comment {
+            // A comment's text is not a fence, nor a tag; after its closer the line is read again.
+            in_comment = match line.find("-->") {
+                Some(end) => opens_comment_from(line, end + 3, may_close(i - 1)),
+                None => true,
+            };
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        } else if let Some((ch, len)) = fence {
             if closes_fence(line, ch, len) {
                 fence = None;
             }
@@ -67,25 +86,36 @@ fn rewrite(lines: &[&str], depth: usize, out: &mut String) {
             let mut inner: Vec<String> = Vec::new();
             let mut after: Option<String> = None;
             let mut nesting = 1usize;
+            let mut in_element_comment = false;
             let mut inner_fence: Option<(char, usize)> = None;
             let mut candidates = std::iter::once(first.to_string())
                 .chain(lines.iter().skip(i).map(|l| l.to_string()));
             let mut used = 0;
             for candidate in candidates.by_ref() {
                 used += 1;
-                if let Some((ch, len)) = inner_fence {
-                    if closes_fence(&candidate, ch, len) {
-                        inner_fence = None;
+                // Fences are not read inside a comment that began in the block.
+                if !in_element_comment {
+                    if let Some((ch, len)) = inner_fence {
+                        if closes_fence(&candidate, ch, len) {
+                            inner_fence = None;
+                        }
+                        inner.push(candidate);
+                        continue;
                     }
-                    inner.push(candidate);
-                    continue;
+                    if let Some(open) = opens_fence(&candidate) {
+                        inner_fence = Some(open);
+                        inner.push(candidate);
+                        continue;
+                    }
                 }
-                if let Some(open) = opens_fence(&candidate) {
-                    inner_fence = Some(open);
-                    inner.push(candidate);
-                    continue;
-                }
-                match end_of(&candidate, &tag, &mut nesting) {
+                let index = i - 1 + (used - 1);
+                match end_of(
+                    &candidate,
+                    &tag,
+                    &mut nesting,
+                    &mut in_element_comment,
+                    may_close(index),
+                ) {
                     Some((before, rest)) => {
                         inner.push(before.to_string());
                         after = Some(rest.to_string());
@@ -105,35 +135,100 @@ fn rewrite(lines: &[&str], depth: usize, out: &mut String) {
                 out.push('\n');
                 out.push_str(&after);
                 out.push('\n');
+                in_comment = opens_comment(&after, may_close(i - 1));
             }
             continue;
         }
         out.push_str(line);
         out.push('\n');
+        if fence.is_none() {
+            in_comment = opens_comment(line, may_close(i - 1));
+        }
     }
 }
 
-/// A block tag opening with `markdown="1"`: its lower-case name, the other attributes, and
+/// Whether `line` ends inside an HTML comment: a `<!--` with no `-->` after it on the line,
+/// when a `-->` occurs later in the text (`may_close`). Tags are skipped whole, so a `<!--`
+/// inside a quoted attribute is not one; without a later `-->` the `<!--` is text. A tag that
+/// never ends on the line stops the scan, which keeps it linear.
+fn opens_comment(line: &str, may_close: bool) -> bool {
+    opens_comment_from(line, 0, may_close)
+}
+
+/// `opens_comment` for the text of `line` from byte `from` on.
+fn opens_comment_from(line: &str, from: usize, may_close: bool) -> bool {
+    if !may_close {
+        return false;
+    }
+    let mut code = code_from(line, from);
+    let mut pos = from;
+    while let Some(found) = line.get(pos..).and_then(|rest| rest.find('<')) {
+        let at = pos + found;
+        let rest = line.get(at..).unwrap_or("");
+        // Inside a code span a `<` is text: a comment opener there, or a tag-like `<a`.
+        if in_code_span(&code, at) {
+            pos = at + 1;
+            continue;
+        }
+        if rest.starts_with("<!--") {
+            match rest.get(4..).and_then(|after| after.find("-->")) {
+                None => return true,
+                Some(end) => {
+                    pos = at + 4 + end + 3;
+                    code = code_from(line, pos);
+                    continue;
+                }
+            }
+        }
+        let starts_tag = rest
+            .as_bytes()
+            .get(1)
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'/');
+        if !starts_tag {
+            pos = at + 1;
+            continue;
+        }
+        match tag_end(line, at) {
+            Some(end) => pos = end,
+            // A tag that never ends on the line stops the scan.
+            None => return false,
+        }
+    }
+    false
+}
+
+/// A block-level tag opening at the start of `line`: its lower-case name, its attributes, and
 /// the text after `>`.
-fn block_open(line: &str) -> Option<(String, String, &str)> {
+fn block_tag(line: &str) -> Option<(String, &str, &str)> {
     let caps = OPEN.as_ref()?.captures(line)?;
     let tag = caps.get(1)?.as_str().to_ascii_lowercase();
     if !BLOCK_TAGS.contains(&tag.as_str()) {
         return None;
     }
-    let attrs = caps.get(2).map_or("", |m| m.as_str());
-    let found = markdown_attr(attrs)?;
-    let kept = format!("{}{}", attrs.get(..found.start)?, attrs.get(found.end..)?);
     Some((
         tag,
-        kept.trim_end().to_string(),
+        caps.get(2).map_or("", |m| m.as_str()),
         caps.get(3).map_or("", |m| m.as_str()),
     ))
 }
 
-/// The `markdown` attribute when it asks for block content (`1`, `block`, or no value).
-/// Only an attribute name counts, so the text of another attribute's value never does.
-fn markdown_attr(attrs: &str) -> Option<Range<usize>> {
+/// A block tag opening with `markdown="1"` or `"block"`: its name, the other attributes, and
+/// the text after `>`.
+fn block_open(line: &str) -> Option<(String, String, &str)> {
+    let (tag, attrs, rest) = block_tag(line)?;
+    let (found, value) = markdown_attr(attrs)?;
+    // py-md-view reads `1` as span mode on `address`; only `block` makes it block content.
+    let block = value == "block" || (value == "1" && tag != "address");
+    if !block {
+        return None;
+    }
+    let kept = format!("{}{}", attrs.get(..found.start)?, attrs.get(found.end..)?);
+    Some((tag, kept.trim_end().to_string(), rest))
+}
+
+/// The `markdown` attribute's range and value (quotes removed; no value means `1`). Only an
+/// attribute name counts, so the text of another attribute's value never does.
+fn markdown_attr(attrs: &str) -> Option<(Range<usize>, &str)> {
     let re = ATTR.as_ref()?;
     for caps in re.captures_iter(attrs) {
         if !caps[1].eq_ignore_ascii_case("markdown") {
@@ -142,24 +237,56 @@ fn markdown_attr(attrs: &str) -> Option<Range<usize>> {
         let value = caps
             .get(2)
             .map_or("1", |v| v.as_str().trim_matches(|c| c == '"' || c == '\''));
-        return matches!(value, "1" | "block")
-            .then(|| caps.get(0).map(|m| m.range()))
-            .flatten();
+        return caps.get(0).map(|m| (m.range(), value));
     }
     None
 }
 
 /// Counts `<tag` and `</tag>` in `line` from `nesting`; at the end tag that closes the
 /// element, the text before and after it. Other tags are skipped whole, so text inside their
-/// quoted attributes is never read as a tag.
-fn end_of<'a>(line: &'a str, tag: &str, nesting: &mut usize) -> Option<(&'a str, &'a str)> {
+/// quoted attributes is never read as a tag, and comments are skipped too (`in_comment` carries
+/// one that runs past the line). A `<!--` in a code span is text, though end tags there still
+/// count, as in py-md-view's md_in_html. `may_close` says a `-->` occurs on a later line.
+fn end_of<'a>(
+    line: &'a str,
+    tag: &str,
+    nesting: &mut usize,
+    in_comment: &mut bool,
+    may_close: bool,
+) -> Option<(&'a str, &'a str)> {
     let lower = line.to_ascii_lowercase();
     let open = format!("<{tag}");
     let close = format!("</{tag}");
     let mut pos = 0;
+    if *in_comment {
+        let end = lower.find("-->")?;
+        pos = end + 3;
+        *in_comment = false;
+    }
+    // Code spans are found from `pos` on, so a backtick in a comment that just closed is not
+    // a span start.
+    let mut code = code_from(line, pos);
     while let Some(found) = lower.get(pos..).and_then(|rest| rest.find('<')) {
         let at = pos + found;
         let rest = lower.get(at..).unwrap_or("");
+        if rest.starts_with("<!--") {
+            if in_code_span(&code, at) {
+                pos = at + 1;
+                continue;
+            }
+            let Some(end) = lower.get(at + 4..).and_then(|r| r.find("-->")) else {
+                if may_close {
+                    *in_comment = true;
+                    return None;
+                }
+                // Never closed, so the `<!--` is text.
+                pos = at + 1;
+                continue;
+            };
+            pos = at + 4 + end + 3;
+            code = code_from(line, pos);
+            continue;
+        }
         let boundary = |n: usize| {
             rest.get(n..)
                 .and_then(|r| r.chars().next())
@@ -178,12 +305,91 @@ fn end_of<'a>(line: &'a str, tag: &str, nesting: &mut usize) -> Option<(&'a str,
             .as_bytes()
             .get(1)
             .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'/' || *b == b'!');
-        pos = match (starts_tag, tag_end(line, at)) {
-            (true, Some(end)) => end,
-            _ => at + 1,
+        pos = match starts_tag.then(|| tag_end(line, at)).flatten() {
+            Some(end) => end,
+            None => at + 1,
         };
     }
     None
+}
+
+/// Byte ranges of the code spans on `line`, in order: a backtick run and the next run of the
+/// same length. shortcut: a span that closes on a later line is not found; upgrade if documents need it.
+fn code_spans(line: &str) -> Vec<Range<usize>> {
+    let bytes = line.as_bytes();
+    // The backtick runs as (start, length), in order.
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0;
+    while let Some(found) = bytes
+        .get(at..)
+        .and_then(|b| b.iter().position(|&c| c == b'`'))
+    {
+        let start = at + found;
+        let len = bytes
+            .get(start..)
+            .map_or(0, |b| b.iter().take_while(|&&c| c == b'`').count());
+        runs.push((start, len));
+        at = start + len;
+    }
+    // Each run's next run of the same length, found from the end of the line.
+    let mut next_same: Vec<Option<usize>> = vec![None; runs.len()];
+    let mut last: HashMap<usize, usize> = HashMap::new();
+    for (k, &(_, len)) in runs.iter().enumerate().rev() {
+        if let Some(slot) = next_same.get_mut(k) {
+            *slot = last.insert(len, k);
+        }
+    }
+    let mut spans = Vec::new();
+    let mut k = 0;
+    while let Some(&(start, _)) = runs.get(k) {
+        // An escaped backtick cannot open a span, though it can close one.
+        if escaped(bytes, start) {
+            k += 1;
+            continue;
+        }
+        let closer = next_same
+            .get(k)
+            .copied()
+            .flatten()
+            .and_then(|j| runs.get(j).map(|&(s, n)| (j, s + n)));
+        match closer {
+            Some((j, end)) => {
+                spans.push(start..end);
+                k = j + 1;
+            }
+            None => k += 1,
+        }
+    }
+    spans
+}
+
+/// Whether the byte at `at` follows an odd number of backslashes (so it is escaped).
+fn escaped(bytes: &[u8], at: usize) -> bool {
+    bytes
+        .get(..at)
+        .is_some_and(|before| before.iter().rev().take_while(|&&c| c == b'\\').count() % 2 == 1)
+}
+
+/// `code_spans` of `line` from byte `from` on, as byte ranges of `line`.
+fn code_from(line: &str, from: usize) -> Vec<Range<usize>> {
+    code_spans(line.get(from..).unwrap_or(""))
+        .into_iter()
+        .map(|span| span.start + from..span.end + from)
+        .collect()
+}
+
+/// Whether `at` lies in one of `code`'s spans, which are in order and do not overlap.
+fn in_code_span(code: &[Range<usize>], at: usize) -> bool {
+    code.binary_search_by(|span| {
+        if span.end <= at {
+            Ordering::Less
+        } else if span.start > at {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    })
+    .is_ok()
 }
 
 /// The byte after the `>` that closes the tag starting at `at`, skipping `>` inside quotes.
@@ -230,5 +436,123 @@ mod tests {
     fn a_heading_after_the_end_tag_is_not_raw_html() {
         let out = apply("<div markdown=\"1\">\nx\n</div>\n# Outside\n");
         assert!(out.contains("</div>\n\n# Outside"), "{out}");
+    }
+
+    #[test]
+    fn address_with_markdown_block_is_markdown() {
+        let out = apply("<address markdown=\"block\">\n**x**\n</address>\n");
+        assert!(out.starts_with("<address>\n\n"), "{out}");
+    }
+
+    #[test]
+    fn address_with_markdown_one_stays_span_mode() {
+        let text = "<address markdown=\"1\">\n# Contact\n</address>\n";
+        assert_eq!(apply(text), text);
+    }
+
+    #[test]
+    fn a_code_span_with_a_comment_opener_is_not_a_comment() {
+        let out = apply("<div markdown=\"1\">\n`<!--`\n</div>\n# Outside\n");
+        assert!(out.contains("`<!--`"), "{out}");
+        assert!(out.contains("</div>\n\n# Outside"), "{out}");
+    }
+
+    #[test]
+    fn an_end_tag_in_a_code_span_still_ends_the_block() {
+        // As in py-md-view: the end tag counts, so the heading after it is outside.
+        let out = apply("<div markdown=\"1\">\n`</div>`\n\n# Outside\n");
+        assert!(out.contains("</div>\n\n"), "{out}");
+    }
+
+    #[test]
+    fn an_end_tag_inside_a_comment_does_not_end_the_block() {
+        let text = "<div markdown=\"1\">\n<!-- </div> -->\n**x**\n</div>\n";
+        let out = apply(text);
+        assert!(out.contains("<!-- </div> -->\n**x**"), "{out}");
+        assert!(out.ends_with("\n</div>\n\n"), "{out}");
+        let text = "<div markdown=\"1\">\n<!--\n</div>\n-->\n**x**\n</div>\n";
+        let out = apply(text);
+        assert!(out.contains("<!--\n</div>\n-->\n**x**"), "{out}");
+        assert!(out.ends_with("\n</div>\n\n"), "{out}");
+    }
+
+    #[test]
+    fn a_comment_closed_on_its_line_does_not_make_a_later_opener_close() {
+        // The second `<!--` has no closer, so the `</div>` after it still ends the block.
+        let out = apply("<div markdown=\"1\">\n<!-- done --> <!-- unfinished\n</div>\n# Outside\n");
+        assert!(out.contains("</div>\n\n# Outside"), "{out}");
+    }
+
+    #[test]
+    fn a_comment_opener_in_a_top_level_code_span_is_text() {
+        let out = apply("`<!--`\n\n<div markdown=\"1\">\n**x**\n</div>\n\n-->\n");
+        assert!(out.contains("<div>\n\n"), "{out}");
+    }
+
+    #[test]
+    fn a_backtick_in_a_closed_comment_does_not_hide_a_later_comment_opener() {
+        let text = "<div markdown=\"1\">\n<!-- first\n` --> <!-- `\n</div>\n-->\n**inside**\n</div>\n# Outside\n";
+        let out = apply(text);
+        assert!(out.contains("</div>\n\n# Outside"), "{out}");
+    }
+
+    #[test]
+    fn a_comment_opened_after_the_closer_on_its_line_is_read_again() {
+        // The `<!--` after the closer opens a comment with no closer on its line, so the
+        // `<div>` inside it is not a block.
+        let text = "<!--\n` --> <!-- `\n<div markdown=\"1\">\nx\n</div>\n-->\n";
+        assert_eq!(apply(text), text);
+    }
+
+    #[test]
+    fn a_comment_opened_after_the_end_tag_is_not_a_block() {
+        let text =
+            "<div markdown=\"1\">\nx\n</div><!--\n<div markdown=\"1\">\n**y**\n</div>\n-->\n";
+        let out = apply(text);
+        assert!(out.starts_with("<div>\n\n"), "{out}");
+        assert!(
+            out.contains("<div markdown=\"1\">\n**y**\n</div>\n-->"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn an_escaped_backtick_does_not_open_a_code_span_over_a_comment() {
+        let out =
+            apply("<div markdown=\"1\">\n\\` <!-- ` </div> -->\n**inside**\n</div>\n# Outside\n");
+        assert!(out.contains("</div>\n\n# Outside"), "{out}");
+    }
+
+    #[test]
+    fn a_tag_like_code_span_does_not_stop_the_comment_scan() {
+        let text = "`<a` <!--\n<div markdown=\"1\">\n-->\n# Outside\n";
+        assert_eq!(apply(text), text);
+    }
+
+    #[test]
+    fn an_unclosed_comment_opener_is_text() {
+        let out = apply("<div markdown=\"1\">\nx <!-- unfinished\n</div>\n# Outside\n");
+        assert!(out.contains("</div>\n\n# Outside"), "{out}");
+    }
+
+    #[test]
+    fn a_fence_inside_a_block_comment_is_not_a_fence() {
+        let out = apply("<div markdown=\"1\">\n<!--\n```\n-->\n**x**\n</div>\n# Outside\n");
+        assert!(out.contains("\n</div>\n\n# Outside"), "{out}");
+    }
+
+    #[test]
+    fn comment_text_is_not_a_fence_or_a_tag_at_the_top_level() {
+        // A fence inside a top-level comment does not open a fence, so the div after it is read.
+        let out = apply("<!--\n```\n-->\n```text\n```\n\n<div markdown=\"1\">\n**x**\n</div>\n");
+        assert!(out.contains("\n</div>\n\n"), "{out}");
+        // Two comment openers on one line: the second one opens a comment that runs on.
+        let text = "<!-- a --> <!--\n<div markdown=\"1\">\n-->\n# Visible\n";
+        assert_eq!(apply(text), text);
+        // A `<!--` inside a quoted attribute is not a comment.
+        let out =
+            apply("<span title=\"<!--\">x</span>\n\n<div markdown=\"1\">\n**x**\n</div>\n\n-->\n");
+        assert!(out.contains("<div>\n\n"), "{out}");
+        assert!(out.contains("\n</div>\n\n"), "{out}");
     }
 }
