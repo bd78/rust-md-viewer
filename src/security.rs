@@ -333,7 +333,6 @@ mod tests {
             r#"<img src=x onerror="evil()">"#,
             r#"<a href="javascript:evil()">x</a>"#,
             r#"<svg onload="evil()"><circle r="1"/></svg>"#,
-            r#"<script src="https://example.com/x.js">"#,
             r#"<div onclick="evil()" onmouseover=evil()>x</div>"#,
         ] {
             // Left in the page as py-md-view leaves it (the CSP stops it), or removed (T1.4).
@@ -344,6 +343,10 @@ mod tests {
                 "{snippet}: {html}"
             );
         }
+        // An unclosed <script> is escaped: left open, it would swallow the page's configuration script.
+        let html = render(r#"<script src="https://example.com/x.js">"#);
+        assert!(!html.contains("<script"), "{html}");
+        assert!(html.contains("&lt;script"), "{html}");
         // A closed <script>, also inside SVG, is removed outright.
         for snippet in [
             "<script>evil()</script>",
