@@ -462,7 +462,11 @@ impl State {
             None => render_welcome(&view),
             // As app.py: the diagrams' source stays on the page as text.
             Some((path, Ok(parts))) if !self.mermaid => {
-                render_document(&path, &parts, &view).replace("__mdv_mermaidReady()", "void 0")
+                let parts = crate::viewer::DocParts {
+                    with_mermaid: false,
+                    ..(*parts).clone()
+                };
+                render_document(&path, &parts, &view)
             }
             Some((path, Ok(parts))) => render_document(&path, &parts, &view),
             Some((_, Err((title, message)))) => render_error(title, &message, &view),
@@ -1755,8 +1759,9 @@ mod tests {
         s.mermaid = false;
         s.paint();
         assert!(!s.page.contains("__mdv_mermaidReady()"));
-        assert!(s.page.contains("void 0</script>"));
+        assert!(s.page.contains(r#""mermaid":false"#));
         assert!(s.page.contains(r#"<pre class="mermaid""#));
+        assert!(s.page.contains("graph TD; A--&gt;B"));
     }
 
     #[test]

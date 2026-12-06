@@ -1089,6 +1089,7 @@
   /* ------------------------------------------------------------------ */
 
   function renderMermaid(styleName) {
+    if (!CFG.mermaid) return;
     var nodes = document.querySelectorAll("pre.mermaid");
     if (!nodes.length) return;
     if (typeof window.mermaid === "undefined") {
