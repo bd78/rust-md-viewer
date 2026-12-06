@@ -635,9 +635,9 @@ come from reading the code only: reproduce them before fixing. Tick a box when t
 Recorded when #52 merged. Each is a finding from the CodeRabbit CLI review that was not fixed in that pull request.
 
 ### Behaviour
-- [ ] `--no-mermaid` (`src/host.rs`, `render_document`): the callback text is replaced across the whole document, and `applyStyle` still calls `renderMermaid`, so diagrams are not fully disabled. Pass the setting into the page template and guard every Mermaid entry point.
+- [x] `--no-mermaid` (`src/host.rs`, `render_document`): the callback text is replaced across the whole document, and `applyStyle` still calls `renderMermaid`, so diagrams are not fully disabled. Pass the setting into the page template and guard every Mermaid entry point.
 - [ ] Newer page load discarded (`src/host.rs`, Load guard): a failed newer load does not settle the discarded older page, so its bridge calls fail with "stale page". Settle it through the pending-state path.
-- [ ] `~//a.md` (`src/cli.rs`): repeated separators after `~` drop the home directory. Strip leading separators before joining.
+- [x] `~//a.md` (`src/cli.rs`): repeated separators after `~` drop the home directory. Strip leading separators before joining.
 - [x] Heading inline code id: `## Use `code`{.x}` gets id `use`, not `use-code`.
 - [ ] Heading ids with attribute lists in edge cases (`src/markdown_render.rs`, `heading_names`): names come from the events after attr_list, so a list split across a soft line break (`{.x` newline `.y}`) is read as one list; a heading with raw HTML inside a quoted attribute value (`{.x title="<b>"}`) keeps the wrong id; a heading's names do not follow attr_list's run rules after an element that starts a run inside emphasis.
 - [x] A heading after a list item without a blank line does not end the list before an indented `!!! note` (`src/markdown_render.rs`).
