@@ -627,3 +627,30 @@ come from reading the code only: reproduce them before fixing. Tick a box when t
   delete all four; add `image` back when T3.4 reads dimensions.
   **Done on this branch:** all four deleted (the TOC also from `render_markdown`'s return value); nothing in `src/`,
   `tests/` or `assets/` used them. Add `image` back with T3.4.
+
+---
+
+## 11. Known gaps after PR #52 (CodeRabbit review of ab9bf78)
+
+Recorded when #52 merged. Each is a finding from the CodeRabbit CLI review that was not fixed in that pull request.
+
+### Behaviour
+- [ ] `--no-mermaid` (`src/host.rs`, `render_document`): the callback text is replaced across the whole document, and `applyStyle` still calls `renderMermaid`, so diagrams are not fully disabled. Pass the setting into the page template and guard every Mermaid entry point.
+- [ ] Newer page load discarded (`src/host.rs`, Load guard): a failed newer load does not settle the discarded older page, so its bridge calls fail with "stale page". Settle it through the pending-state path.
+- [ ] `~//a.md` (`src/cli.rs`): repeated separators after `~` drop the home directory. Strip leading separators before joining.
+- [ ] Heading inline code id: `## Use `code`{.x}` gets id `use`, not `use-code`.
+- [ ] A heading after a list item without a blank line does not end the list before an indented `!!! note` (`src/markdown_render.rs`).
+- [ ] Footnote marker `///Footnotes Go Here///` is not replaced by the footnote section.
+- [ ] `markdown="block"` on `address` is ignored; a `markdown="0"` subtree is not kept raw; `-->` comments are not skipped when finding the closing tag (`src/markdown_render/md_in_html.rs`).
+- [ ] `tag_end` runs on every `<` in a marked block and can be quadratic on a line of many `<` (`src/markdown_render/md_in_html.rs`).
+- [ ] Heading class order (`{: .first class=replace .last }`): pulldown-cmark separates shorthand classes from attributes, so this needs a reparse of the heading source.
+
+### Tests and docs
+- [ ] The hostile-document test accepts an unclosed `<script>` verbatim and does not check that `window.__MDV__` still initialises (`src/security.rs`).
+- [ ] The `directive` test helper falls back to `default-src` for `base-uri` and `form-action`.
+- [ ] Two Windows drive-probe test races (`src/sidebar.rs`); the deduplication test does not prove deduplication.
+- [ ] README limitations are out of date against PARITY.md.
+
+### Open questions
+- [ ] `.svgz` gzip header allocation (`src/documents.rs`): `read_capped` bounds the bytes read; flate2's header handling is not checked.
+- [ ] `base-uri` for `mdview://localhost` on non-Windows webviews: needs a WebKitGTK run.
