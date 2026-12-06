@@ -1452,6 +1452,35 @@ mod tests {
     }
 
     #[test]
+    fn heading_class_attribute_keeps_written_order() {
+        // `class=` replaces the classes before it; later `.x` append (Python-Markdown 3.11).
+        let cases = [
+            (
+                "# T {: .first class=replace .last }",
+                "class=\"replace last\"",
+                "t",
+            ),
+            ("# T {: .a #id .b}", "class=\"a b\"", "id"),
+            ("# T {: .first class=replace }", "class=\"replace\"", "t"),
+            ("# T {: .a class=\"\" .b }", "class=\"b\"", "t"),
+            ("# T {: .a class=\"\" }", "class=\"\"", "t"),
+            ("# T {: .a class }", "class", "t"),
+            ("# T {: class .b class=z .c }", "class=\"z c\"", "t"),
+            (
+                "T {: .first class=replace .last }\n=====",
+                "class=\"replace last\"",
+                "t",
+            ),
+        ];
+        for (md, class, id) in cases {
+            assert_renders_like(
+                md,
+                &format!("<h1 {class} id=\"{id}\">T<a class=\"headerlink\" href=\"#{id}\" title=\"Permanent link\"></a></h1>"),
+            );
+        }
+    }
+
+    #[test]
     fn footnotes_match_python() {
         let cases = [
             (
