@@ -346,12 +346,25 @@ fn block(
             ..
         }) => {
             // Kept raw in the tag; render_markdown escapes them when it writes the heading.
+            // `class=` replaces the classes before it and later `.x` append, as assign does:
+            // the class goes in `classes`, which heading_attrs assigns before `attrs`.
             for (key, value) in entries {
+                let key = if key == "." { key } else { sanitize_name(&key) };
                 match (key.as_str(), value) {
-                    (".", Some(v)) => classes.push(v.into()),
+                    (".", Some(v)) => {
+                        attrs.retain(|(k, _)| k.as_ref() != "class");
+                        classes.push(v.into());
+                    }
                     ("id", Some(v)) => *hid = Some(v.into()),
+                    ("class", Some(v)) => {
+                        attrs.retain(|(k, _)| k.as_ref() != "class");
+                        classes.clear();
+                        classes.push(v.into());
+                    }
                     (_, value) => {
-                        let key = sanitize_name(&key);
+                        if key == "class" {
+                            classes.clear();
+                        }
                         attrs.retain(|(k, _)| k.as_ref() != key);
                         attrs.push((key.into(), value.map(CowStr::from)));
                     }

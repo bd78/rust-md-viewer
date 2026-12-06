@@ -648,7 +648,7 @@ Recorded when #52 merged. Each is a finding from the CodeRabbit CLI review that 
 - [x] md_in_html: a `markdown="0"` subtree is not kept raw, so its blank lines are parsed as Markdown. Fixed: the element is found with the block-mode tag and nesting logic, its blank lines become `<!---->` so it stays one raw HTML block (nested block-mode elements included), and a blank line after its end tag lets Markdown resume only when the element starts its own block, so an enclosing plain raw block is not split (`src/markdown_render/md_in_html.rs`).
 - [ ] md_in_html: `markdown="0"` and `markdown="1"`/`"block"` on tags beyond `BLOCK_TAGS` (for example `p`, `table`, `ul`) are not read, and an opening tag split over several lines is not read (`src/markdown_render/md_in_html.rs`, `BLOCK_TAGS`, `OPEN`).
 - [ ] `tag_end` can be quadratic on a line of many unterminated `<a` tags, and the code spans are recounted after each comment on a line, so a line of many comments is quadratic too (`src/markdown_render/md_in_html.rs`, `end_of`, `opens_comment`).
-- [ ] Heading class order (`{: .first class=replace .last }`): pulldown-cmark separates shorthand classes from attributes, so this needs a reparse of the heading source.
+- [x] Heading class order (`{: .first class=replace .last }`): `class=` now replaces the classes before it and later `.x` append, as Python-Markdown does (`attr_list.rs`, `block`).
 
 ### Tests and docs
 - [ ] The hostile-document test accepts an unclosed `<script>` verbatim and does not check that `window.__MDV__` still initialises (`src/security.rs`).
