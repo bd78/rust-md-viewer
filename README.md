@@ -55,9 +55,10 @@ macOS both options print a message and exit with status 2.
 [PARITY.md](PARITY.md) lists every py-md-view feature with its state. The main differences today:
 
 - Code colours come from syntect themes that approximate Pygments' styles; token boundaries differ too.
-- Footnotes use pulldown-cmark's markup; attr_list (`{: .cls }`) and `markdown="1"` are not supported.
-- Admonitions and abbreviation definitions are recognised only at the start of a line, not inside lists or quotes.
-- `.svgz` files are not shown, and image dimensions are not read.
+- Admonitions are not recognised on a list item's first line (`- !!! note`).
+- `markdown="1"` in raw HTML applies only to block-level elements; span mode and opening tags split over several lines stay raw.
+- Raster image sizes and EXIF orientation come from the webview and are not yet checked in the running app.
+- `~user` is not expanded on the command line.
 
 ## Running Tests & Checks
 
