@@ -1642,6 +1642,16 @@ mod tests {
     }
 
     #[test]
+    fn the_footnote_marker_paragraph_is_replaced_by_the_section() {
+        let body = render_markdown("A[^a]\n\n///Footnotes Go Here///\n\nafter\n\n[^a]: one\n");
+        assert!(!body.contains("///Footnotes Go Here///"), "{body}");
+        assert!(
+            body.find("footnote").unwrap_or(usize::MAX) < body.find("after").unwrap_or(0),
+            "{body}"
+        );
+    }
+
+    #[test]
     fn an_attribute_list_name_on_an_image_is_renamed_like_a_raw_one() {
         let body = render_markdown("![Logo](logo.png){name=preview}");
         assert!(body.contains("data-mdv-name=\"preview\""), "{body}");
