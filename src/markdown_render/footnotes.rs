@@ -54,7 +54,7 @@ pub(super) fn apply(events: Vec<Event<'_>>) -> Vec<Event<'_>> {
         .map(|(i, l)| (l.as_str(), i + 1))
         .collect();
     let mut refs: HashMap<String, usize> = HashMap::new();
-    let mut out = references(body, &numbers, &mut refs);
+    let out = references(body, &numbers, &mut refs);
 
     // Every reference is counted before any back link is written, so each one gets its link.
     let mut rewritten = Vec::new();
@@ -94,7 +94,24 @@ pub(super) fn apply(events: Vec<Event<'_>>) -> Vec<Event<'_>> {
         tail.push(Event::Html("</li>\n".into()));
     }
     tail.push(Event::Html("</ol>\n</div>\n".into()));
-    out.extend(tail);
+    place_section(out, tail)
+}
+
+/// The section replaces a paragraph holding only `///Footnotes Go Here///`, else ends the document.
+fn place_section<'a>(mut out: Vec<Event<'a>>, tail: Vec<Event<'a>>) -> Vec<Event<'a>> {
+    let marker = out.windows(3).position(|w| {
+        matches!(
+            w,
+            [Event::Start(Tag::Paragraph), Event::Text(t), Event::End(TagEnd::Paragraph)]
+                if t.as_ref() == "///Footnotes Go Here///"
+        )
+    });
+    match marker {
+        Some(at) => {
+            out.splice(at..at + 3, tail);
+        }
+        None => out.extend(tail),
+    }
     out
 }
 
