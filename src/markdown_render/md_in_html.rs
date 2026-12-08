@@ -7,8 +7,8 @@
 //! Span mode (`markdown="span"`, or `markdown="1"` on `p`, `li`, `td`…): the content is inline
 //! Markdown, rendered here, and the element stays one raw HTML block.
 //!
-//! shortcut: span content with a fence, and an unclosed span element, are left as they are;
-//! upgrade if documents use them. A line that would start a block stays text.
+//! shortcut: an unclosed span element is left as it is; upgrade if documents use it. A line
+//! that would start a block stays text.
 
 use super::{closes_fence, opens_fence, MAX_ADMONITION_DEPTH};
 use pulldown_cmark::{html as cmark_html, Event, Parser, RefDefs, Tag};
@@ -322,11 +322,11 @@ fn rewrite<'r>(
                 may_close(i - 1 + n)
             });
             let span = match mode {
-                Mode::Span => match end
-                    .as_ref()
-                    .and_then(|_| span_content(&inner.join("\n"), refs()))
-                {
-                    Some(html) => Some(html),
+                Mode::Span => match end.as_ref().and_then(|_| {
+                    let (text, stash) = stash_fences(&inner)?;
+                    Some((span_content(&text, &stash, refs())?, text))
+                }) {
+                    Some(span) => Some(span),
                     // Not read as inline Markdown: the line stays as written.
                     None => {
                         out.push_str(line);
@@ -357,11 +357,9 @@ fn rewrite<'r>(
                 };
                 let end_tag = end.as_ref().map_or("", |(tag, _)| tag.as_str());
                 let (heading, permalink) = match &span {
-                    Some(_) if HEADING_TAGS.contains(&tag.as_str()) => {
+                    Some((_, text)) if HEADING_TAGS.contains(&tag.as_str()) => {
                         headings.push(SpanHeading {
-                            name: super::inline_name(
-                                span_events(&inner.join("\n"), refs()).unwrap_or_default(),
-                            ),
+                            name: super::inline_name(span_events(text, refs()).unwrap_or_default()),
                             id: find_attr(&attrs, "id")
                                 .and_then(|(_, id)| id)
                                 .map(String::from),
@@ -371,7 +369,7 @@ fn rewrite<'r>(
                     _ => ("", ""),
                 };
                 let spanned = span.is_some();
-                let content = span.unwrap_or_else(|| inner.join("\n"));
+                let content = span.map_or_else(|| inner.join("\n"), |(html, _)| html);
                 let whole = format!("{open}{heading}{content}{permalink}{end_tag}");
                 // Rendered span content keeps its blank lines, as Python's does: the element goes
                 // in comment markers, which make one HTML block, unless a `-->` would end it early.
@@ -630,15 +628,163 @@ fn element_open(line: &str) -> Option<(String, String, &str, Mode)> {
     Some((tag, kept.trim_end().to_string(), rest, mode))
 }
 
-/// A span-mode element's content (Python's element text) as inline Markdown, all its
-/// whitespace kept, as Python-Markdown does.
-fn span_content(content: &str, refs: &RefDefs) -> Option<String> {
+/// A span-mode element's content (Python's element text, from `stash_fences`) as inline
+/// Markdown, all its whitespace kept, as Python-Markdown does.
+fn span_content(content: &str, stash: &[String], refs: &RefDefs) -> Option<String> {
     if content.trim().is_empty() {
         return Some(content.to_string());
     }
     let mut html = String::with_capacity(content.len() + 16);
     cmark_html::push_html(&mut html, span_events(content, refs)?.into_iter());
-    Some(html)
+    Some(unstash(&html, stash))
+}
+
+/// The placeholder of a stashed code block is its index between these.
+const STASH_START: char = '\u{E000}';
+const STASH_END: char = '\u{E001}';
+
+/// fenced_code.py's `FENCED_BLOCK_RE` opening line: a fence at the very start of the line, then
+/// `{attrs}` or an optional language (and `hl_lines`, ignored).
+static PY_FENCE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r#"^(~{3,}|`{3,}) *(?:\{([^\n]*)\}|\.?([\w#.+-]*) *(?:hl_lines=(?:"[^"]*"|'[^']*') *)?)$"#,
+    )
+    .ok()
+});
+
+/// Span content lines as Python's element text: py-md-view's mermaid preprocessor and then
+/// Python-Markdown's fenced_code run before md_in_html, so a fenced block (from an opening line
+/// to the first line of the same fence and spaces) becomes a placeholder line between blank
+/// lines, and its code block's HTML is stashed. `None` when the lines hold a placeholder
+/// character.
+fn stash_fences(inner: &[String]) -> Option<(String, Vec<String>)> {
+    if inner.iter().any(|l| l.contains([STASH_START, STASH_END])) {
+        return None;
+    }
+    let re = PY_FENCE.as_ref()?;
+    let mut stash = Vec::new();
+    let inner = stash_mermaid(inner, &mut stash);
+    let inner = inner.as_slice();
+    // The lines that can close a fence, by fence: found once, so unclosed fences stay linear.
+    let mut closers: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (n, line) in inner.iter().enumerate() {
+        let fence = line.trim_end_matches(' ');
+        if fence.len() >= 3
+            && (fence.bytes().all(|b| b == b'`') || fence.bytes().all(|b| b == b'~'))
+        {
+            closers.entry(fence).or_default().push(n);
+        }
+    }
+    let mut lines: Vec<String> = Vec::with_capacity(inner.len());
+    let mut j = 0;
+    while let Some(line) = inner.get(j) {
+        // The first line follows the start tag, so it is not at the start of a line.
+        let fenced = re.captures(line).filter(|_| j > 0).and_then(|caps| {
+            let after = closers.get(caps.get(1)?.as_str())?;
+            let close = after.get(after.partition_point(|&n| n <= j))?;
+            Some((caps, *close))
+        });
+        let Some((caps, close)) = fenced else {
+            lines.push(line.clone());
+            j += 1;
+            continue;
+        };
+        // `{.lang …}` names the language with its first class.
+        let lang = match caps.get(2) {
+            Some(attrs) => attrs
+                .as_str()
+                .split_whitespace()
+                .find_map(|a| a.strip_prefix('.'))
+                .unwrap_or(""),
+            None => caps.get(3).map_or("", |m| m.as_str()),
+        };
+        let code: String = inner
+            .get(j + 1..close)
+            .unwrap_or(&[])
+            .iter()
+            .map(|l| format!("{l}\n"))
+            .collect();
+        // Python's code block HTML ends with a line end.
+        stash.push(format!("{}\n", super::code_block_html(lang, &code)));
+        lines.push(String::new());
+        lines.push(format!("{STASH_START}{}{STASH_END}", stash.len() - 1));
+        lines.push(String::new());
+        j = close + 1;
+    }
+    Some((lines.join("\n"), stash))
+}
+
+/// py-md-view's mermaid preprocessor on span content lines: a mermaid fence (up to 3 spaces in)
+/// up to its closing fence or the end becomes one placeholder line, its diagram stashed; other
+/// fences are skipped whole. shortcut: a fence inside a raw `<pre>` or a comment is read too,
+/// where py-md-view skips it; upgrade if documents need it.
+fn stash_mermaid(inner: &[String], stash: &mut Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(inner.len());
+    let mut lines = inner.iter().skip(1);
+    out.extend(inner.first().cloned());
+    while let Some(line) = lines.next() {
+        out.push(line.clone());
+        let Some((ch, len)) = super::opens_fence(line) else {
+            continue;
+        };
+        let text = line.trim_start_matches(' ');
+        let indent = line.len() - text.len();
+        let info = text.trim_start_matches(ch).trim_start_matches(' ');
+        if !super::MERMAID_INFO
+            .as_ref()
+            .is_some_and(|re| re.is_match(info))
+        {
+            for line in lines.by_ref() {
+                out.push(line.clone());
+                if closes_fence(line, ch, len) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.pop();
+        let mut body = Vec::new();
+        for line in lines.by_ref() {
+            if closes_fence(line, ch, len) {
+                break;
+            }
+            let dedented = line
+                .get(..indent)
+                .filter(|p| !p.is_empty() && p.chars().all(char::is_whitespace))
+                .and_then(|_| line.get(indent..));
+            body.push(dedented.unwrap_or(line));
+        }
+        stash.push(super::mermaid_block(&body.join("\n")));
+        out.push(format!("{STASH_START}{}{STASH_END}", stash.len() - 1));
+    }
+    out
+}
+
+/// `html` with each stashed block's placeholder replaced by the block, wherever it is, as
+/// Python's raw HTML postprocessor does.
+fn unstash(html: &str, stash: &[String]) -> String {
+    if stash.is_empty() {
+        return html.to_string();
+    }
+    let mut out = String::with_capacity(html.len() + stash.iter().map(String::len).sum::<usize>());
+    let mut parts = html.split(STASH_START);
+    out.push_str(parts.next().unwrap_or(""));
+    for part in parts {
+        let block = part
+            .split_once(STASH_END)
+            .and_then(|(index, after)| Some((stash.get(index.parse::<usize>().ok()?)?, after)));
+        match block {
+            Some((block, after)) => {
+                out.push_str(block);
+                out.push_str(after);
+            }
+            None => {
+                out.push(STASH_START);
+                out.push_str(part);
+            }
+        }
+    }
+    out
 }
 
 /// Line ends in span content while pulldown-cmark reads it: Unicode spaces that end no line, so
@@ -1724,6 +1870,63 @@ mod tests {
         for (md, want) in cases {
             assert_eq!(render_markdown(md), want, "{md}");
         }
+    }
+
+    #[test]
+    fn a_fence_in_span_content_is_a_code_block_like_python() {
+        // py-md-view output for each: fenced_code and the mermaid preprocessor run before
+        // md_in_html; emphasis runs across the block, which sits between blank lines.
+        let code = |text: &str| {
+            format!("<div class=\"codehilite\"><pre><span></span><code>{text}</code></pre></div>")
+        };
+        let cases = [
+            (
+                "<p markdown=\"1\">a\n```\nx *y*\n```\nb</p>\n".to_string(),
+                format!("<p>a\n\n{}\n\n\nb</p>\n", code("x *y*\n")),
+            ),
+            (
+                "<p markdown=\"1\">*a\n```\nx\n```\nb*</p>\n".to_string(),
+                format!("<p><em>a\n\n{}\n\n\nb</em></p>\n", code("x\n")),
+            ),
+            (
+                "<p markdown=\"1\">a\n~~~~\nx\n~~~\n~~~~  \nb</p>\n".to_string(),
+                format!("<p>a\n\n{}\n\n\nb</p>\n", code("x\n~~~\n")),
+            ),
+            // Not fences to Python: indented, a longer closing fence, words after the language.
+            (
+                "<p markdown=\"1\">a\n  ```\nx\n  ```\nb</p>\n".to_string(),
+                "<p>a\n  <code>x</code>\nb</p>\n".to_string(),
+            ),
+            (
+                "<p markdown=\"1\">a\n```\nx\n````\nb</p>\n".to_string(),
+                "<p>a\n```\nx\n````\nb</p>\n".to_string(),
+            ),
+            (
+                "<p markdown=\"1\">a\n``` python foo\nx\n```\nb</p>\n".to_string(),
+                "<p>a\n<code>python foo\nx</code>\nb</p>\n".to_string(),
+            ),
+            (
+                "<p markdown=\"1\">a\n```mermaid\ngraph TD; A-->B\n```\nb</p>\n".to_string(),
+                "<p>a\n<div class=\"mermaid-figure\"><pre class=\"mermaid\" data-src=\"graph TD; A--&gt;B\">graph TD; A--&gt;B</pre></div>\nb</p>\n".to_string(),
+            ),
+        ];
+        for (md, want) in cases {
+            assert_eq!(render_markdown(&md), want, "{md}");
+        }
+    }
+
+    #[test]
+    fn many_unclosed_fences_in_span_content_render_in_linear_time() {
+        // Each "```x" opens a Python fence no line closes; CommonMark's "````" closes it, so
+        // the element still ends at its end tag.
+        let text = format!(
+            "<p markdown=\"1\">a\n{}b</p>\n",
+            "```x\n````\n".repeat(20_000)
+        );
+        let start = std::time::Instant::now();
+        let out = render_markdown(&text);
+        assert!(out.starts_with("<p>a\n"), "{}", out.get(..40).unwrap_or(""));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
