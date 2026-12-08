@@ -1430,19 +1430,9 @@ pub fn run_host(args: Args, mut owner: Option<Owner>) -> Result<(), Box<dyn std:
     {
         state.expanded.insert(key);
     }
-    // shortcut: the first page is rendered here, before the window exists; a huge document
-    // delays the window. Render it on the call thread if that is ever noticed.
-    let UiEvent::Load {
-        page_no: mut last_page,
-        url,
-        title,
-        background,
-    } = state.paint()
-    else {
-        return Err("no start page".into());
-    };
-    // The webview is built on this page: if it cannot load, the window never opens.
-    state.load_succeeded(state.page_no);
+    // The window opens on the page's title and background; the page itself comes after.
+    let (title, background) = (state.title(), hex_rgba(style_bg(&state.style)));
+    let mut last_page = 0;
     let state = Arc::new(Mutex::new(state));
     if let Some(late) = late_drives {
         let (state, mut drives) = (Arc::clone(&state), drives);
@@ -1469,6 +1459,18 @@ pub fn run_host(args: Args, mut owner: Option<Owner>) -> Result<(), Box<dyn std:
         .with_min_inner_size(tao::dpi::LogicalSize::new(420.0, 320.0))
         .with_window_icon(crate::window::window_icon())
         .build(&event_loop)?;
+    // The first page is built off the UI thread and loaded like any later one, so a slow
+    // document does not hold the window back.
+    {
+        let (state, proxy) = (Arc::clone(&state), proxy.clone());
+        std::thread::Builder::new()
+            .name("mdview-first-page".into())
+            .spawn(move || {
+                if let Ok(load) = state.lock().map(|mut s| s.paint()) {
+                    let _ = proxy.send_event(load);
+                }
+            })?;
+    }
 
     // Calls from the page run in order on one thread, as pywebview's API calls run off the UI
     // thread in app.py: rendering a new document or showing a dialog never freezes the window,
@@ -1539,7 +1541,6 @@ pub fn run_host(args: Args, mut owner: Option<Owner>) -> Result<(), Box<dyn std:
                 }
             }
         })
-        .with_url(&url)
         .build(&window)
         .map_err(|e| crate::window::webview_failed(&e))?;
     let watcher = if args.no_watch {
@@ -2840,6 +2841,11 @@ graph TD
         let shown: Vec<bool> = [2, 4, 3, 4, 5].map(|n| newer_page(&mut last, n)).to_vec();
         assert_eq!(shown, [true, true, false, false, true]);
         assert_eq!(last, 5);
+        // The window opens on no page (0): the first page built is taken.
+        let UiEvent::Load { page_no, .. } = state().paint() else {
+            panic!("no page")
+        };
+        assert!(newer_page(&mut 0, page_no));
         // Every paint numbers its page, so the event loop can tell the order.
         let mut s = state();
         let Some(UiEvent::Load { page_no, url, .. }) = Some(s.paint()) else {
