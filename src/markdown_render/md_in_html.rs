@@ -11,7 +11,7 @@
 //! block stays text, block-level tags are read as md_in_html reads them, and an unclosed element
 //! runs to the end of the document.
 
-use super::{closes_fence, opens_fence, MAX_ADMONITION_DEPTH};
+use super::lines::{closes_fence, opens_fence, MAX_ADMONITION_DEPTH};
 use pulldown_cmark::{html as cmark_html, Event, Parser, RefDefs, Tag};
 use regex::Regex;
 use std::borrow::Cow;
@@ -247,7 +247,7 @@ impl ItemCode {
             }
         }
         if indent < 4
-            && super::LIST_ITEM
+            && super::lines::LIST_ITEM
                 .as_ref()
                 .is_some_and(|re| re.is_match(line))
         {
@@ -389,7 +389,9 @@ fn rewrite<'r>(
                 let (heading, permalink) = match &span {
                     Some((_, text)) if HEADING_TAGS.contains(&tag.as_str()) => {
                         headings.push(SpanHeading {
-                            name: super::inline_name(span_events(text, refs()).unwrap_or_default()),
+                            name: super::toc::inline_name(
+                                span_events(text, refs()).unwrap_or_default(),
+                            ),
                             id: find_attr(&attrs, "id")
                                 .and_then(|(_, id)| id)
                                 .map(String::from),
@@ -848,7 +850,7 @@ fn stash_fences(inner: &[String]) -> Option<(String, Vec<String>)> {
             .map(|l| format!("{l}\n"))
             .collect();
         // Python's code block HTML ends with a line end.
-        stash.push(format!("{}\n", super::code_block_html(lang, &code)));
+        stash.push(format!("{}\n", super::code::code_block_html(lang, &code)));
         lines.push(String::new());
         lines.push(format!("{STASH_START}{}{STASH_END}", stash.len() - 1));
         lines.push(String::new());
@@ -867,13 +869,13 @@ fn stash_mermaid(inner: &[String], stash: &mut Vec<String>) -> Vec<String> {
     out.extend(inner.first().cloned());
     while let Some(line) = lines.next() {
         out.push(line.clone());
-        let Some((ch, len)) = super::opens_fence(line) else {
+        let Some((ch, len)) = super::lines::opens_fence(line) else {
             continue;
         };
         let text = line.trim_start_matches(' ');
         let indent = line.len() - text.len();
         let info = text.trim_start_matches(ch).trim_start_matches(' ');
-        if !super::MERMAID_INFO
+        if !super::code::MERMAID_INFO
             .as_ref()
             .is_some_and(|re| re.is_match(info))
         {
@@ -897,7 +899,7 @@ fn stash_mermaid(inner: &[String], stash: &mut Vec<String>) -> Vec<String> {
                 .and_then(|_| line.get(indent..));
             body.push(dedented.unwrap_or(line));
         }
-        stash.push(super::mermaid_block(&body.join("\n")));
+        stash.push(super::code::mermaid_block(&body.join("\n")));
         out.push(format!("{STASH_START}{}{STASH_END}", stash.len() - 1));
     }
     out

@@ -4,7 +4,7 @@
 //! ends the list. Nested blocks are re-indented to the item's content column. After parsing,
 //! each item is made loose or tight on its own (`python_looseness`).
 
-use super::{
+use super::lines::{
     closes_fence, content_column, dedent, ends_html_block, opens_fence, opens_html_block,
     LIST_ITEM, MAX_ADMONITION_DEPTH,
 };
