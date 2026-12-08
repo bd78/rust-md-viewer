@@ -285,6 +285,15 @@ fn serve_one(mut stream: TcpStream, token: &str, open: &OpenPaths) -> io::Result
     }
 }
 
+/// Holds one of the `MAX_CONNECTIONS` slots and frees it on drop, unwinding included.
+struct SlotGuard(Arc<AtomicUsize>);
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The owner's loopback listener (single_instance.py's `InstanceServer`).
 pub struct InstanceServer {
     port: u16,
@@ -333,13 +342,16 @@ impl InstanceServer {
                             let spawned = thread::Builder::new()
                                 .name("mdview-instance-conn".into())
                                 .spawn(move || {
+                                    // Frees the slot even when the open panics and unwinds.
+                                    let _slot = SlotGuard(slot);
                                     // One bad connection must not end the listener.
                                     let _ = serve_one(stream, &served, &move |paths| {
-                                        if let Ok(open) = open.lock() {
-                                            open(paths);
-                                        }
+                                        // A panic in one open must not stop later ones.
+                                        let open = open
+                                            .lock()
+                                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                        open(paths);
                                     });
-                                    slot.fetch_sub(1, Ordering::SeqCst);
                                 });
                             if spawned.is_err() {
                                 busy.fetch_sub(1, Ordering::SeqCst);
@@ -443,6 +455,54 @@ mod tests {
         let (port, _) = read_record(dir.path()).unwrap();
         // Connected first and silent for longer than the sender waits.
         let _silent = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        assert!(hand_off(dir.path(), &docs, HAND_OFF_TIMEOUT));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), docs);
+        server.close();
+    }
+
+    /// Like `server`, but the open panics after reporting a path named `boom.md`.
+    fn panicking_server(dir: &Path) -> (InstanceServer, mpsc::Receiver<Vec<PathBuf>>) {
+        let (tx, rx) = mpsc::channel();
+        let server = InstanceServer::start(dir, move |paths: Vec<PathBuf>| {
+            let boom = paths.iter().any(|p| p.ends_with("boom.md"));
+            let _ = tx.send(paths);
+            if boom {
+                panic!("test open panics");
+            }
+        })
+        .unwrap();
+        (server, rx)
+    }
+
+    #[test]
+    fn a_panicking_open_frees_its_connection_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let boom = vec![doc(dir.path(), "boom.md")];
+        let docs = vec![doc(dir.path(), "a.md")];
+        let (server, rx) = panicking_server(dir.path());
+        // As many panics as there are slots: a slot leaked by each would refuse the next sender.
+        for _ in 0..MAX_CONNECTIONS {
+            assert!(hand_off(dir.path(), &boom, HAND_OFF_TIMEOUT));
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), boom);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !hand_off(dir.path(), &docs, HAND_OFF_TIMEOUT) {
+            assert!(Instant::now() < deadline, "every slot leaked");
+            thread::sleep(RETRY_PAUSE);
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), docs);
+        server.close();
+    }
+
+    #[test]
+    fn a_panicking_open_does_not_stop_later_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let boom = vec![doc(dir.path(), "boom.md")];
+        let docs = vec![doc(dir.path(), "a.md")];
+        let (server, rx) = panicking_server(dir.path());
+        assert!(hand_off(dir.path(), &boom, HAND_OFF_TIMEOUT));
+        // The panicking open has the lock now, so the next open queues behind the panic.
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), boom);
         assert!(hand_off(dir.path(), &docs, HAND_OFF_TIMEOUT));
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), docs);
         server.close();
