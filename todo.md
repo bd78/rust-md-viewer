@@ -193,7 +193,7 @@ exactly as Python does (read `markdown_render.py` toc config: `permalink` char/t
 which breaks `[x](#mermaid-inline)` — fix. (Anchor scrolling itself is JS.)
 
 ### T2.3 Code blocks and highlighting
-**Status (2026-12-05):** partial (PR #49): code is coloured in every style from syntect's bundled themes, which approximate Pygments' colours; token classes differ (golden file `code-highlight`). Size caps done.
+**Status (2026-12-08):** done (PR #49), with the colour difference accepted by the person: code is coloured in every style from syntect's bundled themes, which approximate Pygments' colours; token classes differ (golden file `code-highlight`). Size caps done.
 
 - Markup = codehilite: `<div class="codehilite"><pre><span></span><code>…</code></pre></div>`, highlight **only when a
   language is given** (`guess_lang: False`); info forms ```` ```python ````, ```` ```{.python} ````, `~~~`, extra words
@@ -487,7 +487,7 @@ Same file as Python (`%LOCALAPPDATA%\md-view\prefs.json`, XDG/macOS equivalents)
 ## 7. Verification, polish, release
 
 ### T7.1 Side-by-side visual parity (do it, attach evidence in the PR)
-**Status (2026-12-08):** accepted by the person; no side-by-side run is required.
+**Status (2026-12-08):** done. Accepted by the person without a side-by-side run.
 
 With the page identical, differences should be only the engine. Run Python
 `E:\dev\perso\py-md-view\.venv\Scripts\python.exe md-view.py <file> --new-window --style <s>` and Rust
