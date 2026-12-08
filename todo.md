@@ -25,8 +25,8 @@ feature with state + PR number). The ported CSS/JS is the author's own code (rul
 
 ## Status — 2026-12-08, checked against `main` after PR #91 (read this first)
 
-Every task is done, accepted by the person, or recorded as not possible. Three are partial (T2.2, T2.4, T2.5): Markdown
-differences from Python-Markdown that are still open (section 11, "Still open"). `PARITY.md` has the feature-by-feature state.
+Every task is done, accepted by the person, or recorded as not possible. None is partial: the Markdown
+differences from Python-Markdown that were accepted as they are on 2026-12-08 (section 11, "Still open"). `PARITY.md` has the feature-by-feature state.
 
 | Task | State | PR |
 |------|-------|----|
@@ -38,10 +38,10 @@ differences from Python-Markdown that are still open (section 11, "Still open").
 | T1.5 saving UI state | done | #36 |
 | T2 golden tests | done | #51 |
 | T2.1 dialect | done | options #38; tests #72, #74 |
-| T2.2 heading ids | partial | #50, #52, #62, #69, #80; `#` lines #79, #83, #85, #89; `- #a` then `    #b` open |
+| T2.2 heading ids | done | #50, #52, #62, #69, #80; `#` lines #79, #83, #85, #89; `- #a` then `    #b` accepted as it is (2026-12-08) |
 | T2.3 code highlighting | done, approximate colours accepted | #49; accepted #84 |
-| T2.4 tables, lists, inline | partial | #38, #51, #52, #87, #91; decisions #88; list differences open |
-| T2.5 extensions | partial | #38, #51, #52, #75, #77, #80, #83, #86; admonitions in tight items open |
+| T2.4 tables, lists, inline | done | #38, #51, #52, #87, #91; decisions #88; list differences accepted as they are (2026-12-08) |
+| T2.5 extensions | done | #38, #51, #52, #75, #77, #80, #83, #86; admonitions in tight items accepted as they are (2026-12-08) |
 | T2.6 task lists | done | #51 |
 | T2.7 mermaid fences | done | #46, #52 |
 | T2.8 raw HTML | done | #36, #38; raw block end #90 |
@@ -196,7 +196,7 @@ match py-md-view's output, five hold the port's own output where it knowingly di
 **Test:** table-driven `md → html` per bullet.
 
 ### T2.2 Heading ids and permalinks
-**Status (2026-12-08):** partial. Done (PR #50): Python-Markdown slugs, `_1`/`_2` duplicates, explicit `{#id}`, permalinks. `data-toc-label` is removed from headings as in Python (PR #52); with no table of contents, it has no other use. The TOC string was never used and is gone (finding 15). Inline code in ids (PR #62), class order (PR #69), attribute lists after emphasis (PR #80). Which lines are headings follows Python-Markdown: `#Heading` (PR #79), closing hashes and setext paragraphs (PR #83), `#` lines in block quotes and list items (PR #85), in definitions and footnote definitions (PR #89). Still open: `- #a` then `    #b` (section 11).
+**Status (2026-12-08):** done. Done (PR #50): Python-Markdown slugs, `_1`/`_2` duplicates, explicit `{#id}`, permalinks. `data-toc-label` is removed from headings as in Python (PR #52); with no table of contents, it has no other use. The TOC string was never used and is gone (finding 15). Inline code in ids (PR #62), class order (PR #69), attribute lists after emphasis (PR #80). Which lines are headings follows Python-Markdown: `#Heading` (PR #79), closing hashes and setext paragraphs (PR #83), `#` lines in block quotes and list items (PR #85), in definitions and footnote definitions (PR #89). Accepted as it is (2026-12-08): `- #a` then `    #b` (section 11).
 
 Python-Markdown `toc` slug: NFKD → ASCII fold, lower, strip chars other than word/space/`-`, whitespace → `-`, collapse
 `-`; duplicates `_1`, `_2`…; explicit `{#id}` wins. Emit `<hN id="…">text<a class="headerlink" href="#id" title="…">¶</a></hN>`
@@ -219,7 +219,7 @@ which breaks `[x](#mermaid-inline)` — fix. (Anchor scrolling itself is JS.)
 **Tests:** one fixture per language above produces ≥1 token span; unlabeled block has none; `<`/`&` always escaped.
 
 ### T2.4 Tables, lists, quotes, inline
-**Status (2026-12-08):** partial; the decisions are recorded (PR #88) and what is open is in section 11, "Still open". Golden files `inline`, `tables` and `code-plain` (PR #51) match py-md-view except table `style` semicolons and `&quot;` in code. Nested-list indentation now follows Python-Markdown (PR #52, `lists.rs`, golden file `lists`). PR #87: a list no longer interrupts a paragraph, a bullet change stays in the list and a type change without a blank line is text in the item (sane_lists), and `1)` is not a marker. Items are loose or tight one by one as in Python-Markdown (PR #91). Left, with the reason: fenced code in an item (Python-Markdown's fenced_code does not run there and makes an inline `<code>` in a `<p>`; the port's code block is accepted, decided 2026-12-08); table `style` `;` and `&quot;` (the golden files hold the port's output, kept on purpose, decided 2026-12-08); `1)` and paragraph interruption inside block quotes, and a list right after a table, footnote or raw HTML line. Details in PARITY.md.
+**Status (2026-12-08):** done; the decisions are recorded (PR #88) and the differences accepted as they are are in section 11, "Still open". Golden files `inline`, `tables` and `code-plain` (PR #51) match py-md-view except table `style` semicolons and `&quot;` in code. Nested-list indentation now follows Python-Markdown (PR #52, `lists.rs`, golden file `lists`). PR #87: a list no longer interrupts a paragraph, a bullet change stays in the list and a type change without a blank line is text in the item (sane_lists), and `1)` is not a marker. Items are loose or tight one by one as in Python-Markdown (PR #91). Left, with the reason: fenced code in an item (Python-Markdown's fenced_code does not run there and makes an inline `<code>` in a `<p>`; the port's code block is accepted, decided 2026-12-08); table `style` `;` and `&quot;` (the golden files hold the port's output, kept on purpose, decided 2026-12-08); `1)` and paragraph interruption inside block quotes, and a list right after a table, footnote or raw HTML line. Details in PARITY.md.
 
 Match Python-Markdown's markup: `<table><thead><tr><th>…`, column alignment, `sane_lists` (a list type change starts a
 new list; no lazy renumbering surprises), nested lists via 4-space indent rules (Python-Markdown requires **4 spaces**
@@ -228,7 +228,7 @@ nested in Python-Markdown), loose vs tight `<li><p>`, hard wraps, escaped chars.
 keep.
 
 ### T2.5 Admonitions, definition lists, footnotes, abbr, attr_list, md_in_html
-**Status (2026-12-08):** partial: definition lists (PR #38), admonitions and abbr (PR #51) done. Admonitions and abbreviation definitions are also found in block quotes and in a list item's indented blocks (golden file `containers`), and on an item's first line, `- !!! note` (PR #75; golden file `list-admonitions`). attr_list done (PR #52; `attr_list.rs`, golden file `attr-list`; class order PR #69, after emphasis PR #80); md_in_html block mode done (PR #52; `md_in_html.rs`, golden file `md-in-html`; comments and fences PR #65, `markdown="0"` PR #67, any tag and split tags PR #80), span mode done (PR #77: `markdown="span"`, and `markdown="1"` on `p`, `li`, `td`, `dd`…, read as inline Markdown; headings PR #86; multi-block or unclosed span content stays raw); lists in a block-mode `<ul>`/`<ol>` (PR #83, PR #86); footnote markup is Python-Markdown's (PR #52; golden file `footnotes`), the marker placed as py-md-view does (PR #59, #68, #80; a marker under a paragraph is left as it is, decided 2026-12-08, PR #82). Still open: the body of an admonition in a tight list item (section 11). Left in md_in_html, recorded in section 11: `markdown="0"`/`"block"` on a heading, and a plain child's `markdown` attributes inside a block-mode element.
+**Status (2026-12-08):** done: definition lists (PR #38), admonitions and abbr (PR #51) done. Admonitions and abbreviation definitions are also found in block quotes and in a list item's indented blocks (golden file `containers`), and on an item's first line, `- !!! note` (PR #75; golden file `list-admonitions`). attr_list done (PR #52; `attr_list.rs`, golden file `attr-list`; class order PR #69, after emphasis PR #80); md_in_html block mode done (PR #52; `md_in_html.rs`, golden file `md-in-html`; comments and fences PR #65, `markdown="0"` PR #67, any tag and split tags PR #80), span mode done (PR #77: `markdown="span"`, and `markdown="1"` on `p`, `li`, `td`, `dd`…, read as inline Markdown; headings PR #86; multi-block or unclosed span content stays raw); lists in a block-mode `<ul>`/`<ol>` (PR #83, PR #86); footnote markup is Python-Markdown's (PR #52; golden file `footnotes`), the marker placed as py-md-view does (PR #59, #68, #80; a marker under a paragraph is left as it is, decided 2026-12-08, PR #82). Accepted as it is (2026-12-08): the body of an admonition in a tight list item (section 11). Left in md_in_html, recorded in section 11: `markdown="0"`/`"block"` on a heading, and a plain child's `markdown` attributes inside a block-mode element.
 
 Pre-pass over source lines (like the mermaid preprocessor) or tree post-pass:
 - `!!! type "Title"` + 4-space body → `<div class="admonition type"><p class="admonition-title">Title</p>…</div>`;
@@ -664,9 +664,9 @@ Recorded when #52 merged. Each is a finding from the CodeRabbit CLI review that 
 - [x] Heading class order (`{: .first class=replace .last }`): `class=` now replaces the classes before it and later `.x` append, as Python-Markdown does (`attr_list.rs`, `block`). Done in PR #69.
 
 ### Still open
-- [ ] List items, differences from Python-Markdown that remain (`src/markdown_render/lists.rs`, PARITY.md): lazy text after an indented block in an item; a bullet change with a nested item; `1)` and a list interrupting a paragraph inside a block quote; a list right after a table row, a footnote definition or a raw HTML line with no blank line.
-- [ ] Admonition in a tight list item: Python-Markdown leaves the body's paragraphs without `<p>`, the port wraps them.
-- [ ] `- #a` then `    #b`: Python-Markdown makes both headings; the second line stays text here.
+- [x] Accepted as it is (2026-12-08): List items, differences from Python-Markdown that remain (`src/markdown_render/lists.rs`, PARITY.md): lazy text after an indented block in an item; a bullet change with a nested item; `1)` and a list interrupting a paragraph inside a block quote; a list right after a table row, a footnote definition or a raw HTML line with no blank line.
+- [x] Accepted as it is (2026-12-08): Admonition in a tight list item: Python-Markdown leaves the body's paragraphs without `<p>`, the port wraps them.
+- [x] Accepted as it is (2026-12-08): `- #a` then `    #b`: Python-Markdown makes both headings; the second line stays text here.
 
 ### Tests and docs
 - [x] The hostile-document test accepts an unclosed `<script>` verbatim and does not check that `window.__MDV__` still initialises (`src/security.rs`). Done in PR #76: unclosed-script variants are built into a whole page, and the first script must be the nonced `window.__MDV__` initialiser, after the content.
