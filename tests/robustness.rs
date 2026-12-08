@@ -155,6 +155,7 @@ fn a_million_emphasis_markers_render_in_time() {
         "<".repeat(1_000_000),
         "\t".repeat(1_000_000),
         "\t- x\n".repeat(200_000),
+        "- a\n    - b\n\n    - c\n- d\n\n".repeat(50_000),
         "|a".repeat(500_000) + "\n" + &"|-".repeat(500_000),
     ] {
         let start = Instant::now();

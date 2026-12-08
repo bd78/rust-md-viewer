@@ -90,7 +90,8 @@ pub fn render_markdown(text: &str) -> String {
     let text = setext_paragraphs(text.as_ref());
     let text = text.as_ref();
 
-    let mut parsed: Vec<Event> = Parser::new_ext(text, options).collect();
+    let mut parsed =
+        lists::python_looseness(text, Parser::new_ext(text, options).into_offset_iter());
     let before = parsed.clone();
     // Explicit ids, which generated heading ids never take.
     let mut used_ids = attr_list::apply(&mut parsed);
@@ -1635,6 +1636,33 @@ mod tests {
         );
         // Raw `<LI>` is not a task item (the Python regex is case-sensitive).
         assert_renders("<LI>[ ] raw", "<LI>[ ] raw");
+    }
+
+    #[test]
+    fn list_items_are_loose_or_tight_one_by_one_like_python() {
+        // py-md-view output for each: an item's text is in a `<p>` only next to a blank line.
+        let cases = [
+            ("- a\n- b\n\n- c\n", "<ul><li>a</li><li><p>b</p></li><li><p>c</p></li></ul>"),
+            ("- a\n\n- b\n- c\n", "<ul><li><p>a</p></li><li><p>b</p></li><li>c</li></ul>"),
+            ("- a\n\n- b\n* c\n", "<ul><li><p>a</p></li><li><p>b</p></li><li>c</li></ul>"),
+            ("- a\n- b\n- c\n\n- d\n- e\n", "<ul><li>a</li><li>b</li><li><p>c</p></li><li><p>d</p></li><li>e</li></ul>"),
+            ("- a\n- b\n- c\n\n- d\n", "<ul><li>a</li><li>b</li><li><p>c</p></li><li><p>d</p></li></ul>"),
+            ("- a\n- b\n\n- c\n\nafter\n", "<ul><li>a</li><li><p>b</p></li><li><p>c</p></li></ul><p>after</p>"),
+            ("1. a\n2. b\n\n3. c\n4. d\n", "<ol><li>a</li><li><p>b</p></li><li><p>c</p></li><li>d</li></ol>"),
+            ("> - a\n> - b\n>\n> - c\n", "<blockquote><ul><li>a</li><li><p>b</p></li><li><p>c</p></li></ul></blockquote>"),
+            ("- a\n    - b\n    - c\n\n- d\n", "<ul><li><p>a</p><ul><li>b</li><li>c</li></ul></li><li><p>d</p></li></ul>"),
+            // A blank line inside a nested list wraps the item holding it, which CommonMark keeps tight.
+            ("- a\n    - b\n\n    - c\n", "<ul><li><p>a</p><ul><li><p>b</p></li><li><p>c</p></li></ul></li></ul>"),
+            ("- x\n    - a\n    - b\n\n    - c\n    - d\n", "<ul><li><p>x</p><ul><li>a</li><li><p>b</p></li><li><p>c</p></li><li>d</li></ul></li></ul>"),
+            ("- a\n- b\n\n- c\n    - d\n    - e\n", "<ul><li>a</li><li><p>b</p></li><li><p>c</p><ul><li>d</li><li>e</li></ul></li></ul>"),
+            // A tight item of a loose list gets its checkbox.
+            ("- [ ] a\n- [x] b\n\n- [ ] c\n", "<ul><li class=\"task-item\"><input type=\"checkbox\" disabled> a</li><li><p>[x] b</p></li><li><p>[ ] c</p></li></ul>"),
+            ("- a\n\n    !!! note\n        - x\n        - y\n\n        - z\n", "<ul><li><p>a</p><div class=\"admonition note\"><p class=\"admonition-title\">Note</p><ul><li>x</li><li><p>y</p></li><li><p>z</p></li></ul></div></li></ul>"),
+            ("<div markdown=\"1\">\n- a\n- b\n\n- c\n- d\n</div>\n", "<div><ul><li>a</li><li><p>b</p></li><li><p>c</p></li><li>d</li></ul></div>"),
+        ];
+        for (md, want) in cases {
+            assert_renders_like(md, want);
+        }
     }
 
     #[test]
