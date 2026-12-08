@@ -61,7 +61,7 @@ differences from Python-Markdown that were accepted as they are on 2026-12-08 (s
 | T6.3 associations | done | #51, #52; Explorer notify not possible (needs `unsafe`), out of scope (#81) |
 | T6.4 prefs | done | #36 |
 | T7.1 visual parity | accepted without a run | #84 |
-| T7.2 performance, robustness | done; performance accepted without a measurement | robustness #52; accepted #81 |
+| T7.2 performance, robustness | partial: window and idle CPU measured (2026-12-08); first paint and 5 MB render not; stale-record fix #95 | robustness #52; accepted #81 |
 | T7.3 docs | done | #51 |
 | T7.4 release | accepted, tested by the person | CI build #37; accepted #81 |
 
@@ -512,10 +512,17 @@ tolerance. Keep screenshots out of the repo.
 ### T7.2 Performance and robustness
 **Decision (2026-12-08, PR #81):** accepted by the person without a performance measurement.
 
-**Status (2026-12-08):** done. Robustness (PR #52) (`tests/robustness.rs`: empty, invalid UTF-8, binary, BOMs, 10 MB single line,
+**Measured (2026-12-08, release build, Windows 11, time from process start to the first window handle):** a clean
+launch shows the window after 22–100 ms (small `.md`). After a crash or kill, `%LOCALAPPDATA%\md-view\instance.json`
+keeps a dead PID; the next launch waits about 2040 ms on the hand-off to that port before it opens its own window,
+for both a small and a 5 MB `.md`. A normal close removes the record. Idle CPU over 10 s: 0.16% (small), 0.00% (5 MB);
+working set 30–40 MB. Not measured: the time until page content is visible, and the render time of the 5 MB file.
+Stale-record fix: PR #95 (merged).
+
+**Status (2026-12-08):** robustness done (PR #52) (`tests/robustness.rs`: empty, invalid UTF-8, binary, BOMs, 10 MB single line,
 10 000-deep quote/list/HTML/emphasis/links, indented nesting up to the 5 MB read cap, 1 000 000 markers, tabs, odd file
-names, folder/missing/deleted/dangling paths, malformed IPC); no panic or unbounded growth found. Performance (first
-paint, off-thread rendering, idle CPU) not measured; accepted without it (decision above).
+names, folder/missing/deleted/dangling paths, malformed IPC); no panic or unbounded growth found. Performance: partial
+(window and idle CPU measured above; first content paint and 5 MB render still not measured).
 
 Window visible quickly (<300 ms to first paint for a small `.md`; webview creation is the floor — measure); 5 MB markdown
 renders off-thread; no per-frame/per-poll disk I/O beyond the 0.7 s mtime poll; idle CPU ≈ 0. Robustness tests (Rust side):
@@ -677,3 +684,15 @@ Recorded when #52 merged. Each is a finding from the CodeRabbit CLI review that 
 ### Open questions
 - [x] `.svgz` gzip header allocation (`src/documents.rs`): **Decision (2026-12-08), by the person: not needed (PR #82).** Not checked further.
 - [x] `base-uri` for `mdview://localhost` on non-Windows webviews: **Decision (2026-12-08), by the person: accepted as it is (PR #82).** Not run on WebKitGTK.
+
+## 12. Ponytail audit — 2026-12-08
+
+Whole-repo audit at `main` 3a1c141 (report from `/ponytail:ponytail-audit`). Load assumed: one person, a few files open at a time. Not read in full: `src/host.rs`, `src/markdown_render.rs`, the md_in_html code end to end, `sidebar.rs`, `page.rs`, `viewer.rs`, `config.rs`, `cli.rs`, `association.rs`, `watcher.rs`, `cache.rs`, and the JS/CSS assets. No must-fix bug found in what was read.
+
+- [ ] **Should fix: a silent connection blocks a second launch** (`src/instance.rs`, `serve_one` call in the accept loop, around line 305). The listener handles one connection at a time. A connection that sends nothing holds it for up to `SERVE_TIMEOUT` (5 s). A launch that hands off in that time gives up after `HAND_OFF_TIMEOUT` (2 s) and opens a second window. Fix: `thread::spawn` per accepted connection. Rare; needs a local process that connects and stays silent.
+- [ ] **Should fix: `src/host.rs` (2,874 lines) mixes jobs** (window setup, event loop, bridge calls, tabs and history, dialogs, file opening). Split by job, with no behaviour change. First cut: the bridge method `match` (around lines 813–936) into its own module. Not a bug today; it costs time and risk on every change.
+- [ ] **Should fix: `src/markdown_render.rs` (2,746 lines) mixes jobs** in the same way. Split by job in a separate change.
+
+Checked and fine: no `unwrap`, `expect` or `panic` in non-test code (the crate denies them); every file read is size-capped (text 5 MB, SVG gzip 16 KB, downloads with a SHA-256 check); the bridge key and the instance token are compared in constant time; all 15 dependencies are used.
+
+Verdict: no must-fix bugs in what was read; fix the instance listener first (one line).
