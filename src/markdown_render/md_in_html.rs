@@ -173,10 +173,11 @@ pub(super) fn merge_lists(events: Vec<Event<'_>>) -> Vec<Event<'_>> {
     out
 }
 
-/// Rewrites `text`, putting blank lines around the content of each block-mode element, and
-/// adds each span-mode heading to `headings`.
+/// Rewrites `text`, putting blank lines around the content of each block-mode element and after
+/// the end tag of each top-level raw HTML block, and adds each span-mode heading to `headings`.
 pub(super) fn apply<'t>(text: &'t str, headings: &mut Vec<SpanHeading>) -> Cow<'t, str> {
-    if !text.to_ascii_lowercase().contains("markdown") {
+    // Without a tag there is no element, nor a raw HTML block to end.
+    if !text.contains('<') {
         return Cow::Borrowed(text);
     }
     let lines: Vec<&str> = text.lines().collect();
@@ -377,6 +378,13 @@ fn rewrite<'r>(
             }
             if let Some((_, after)) = end {
                 in_comment = opens_comment(&after, may_close(i - 1));
+                // Python-Markdown ends the raw block at its end tag, so the next line is
+                // Markdown; pulldown-cmark's HTML block would run on to a blank line.
+                // shortcut: text after the end tag on its line stays in the block, where Python
+                // starts a new block with it; upgrade if documents need it.
+                if after.trim().is_empty() && lines.get(i).is_some_and(|l| !l.trim().is_empty()) {
+                    out.push('\n');
+                }
             }
             continue;
         }
@@ -1004,6 +1012,70 @@ mod tests {
         ];
         for (md, want) in cases {
             assert_eq!(render(md).trim_end(), want, "{md}");
+        }
+    }
+
+    #[test]
+    fn markdown_straight_after_a_raw_block_end_tag_is_read_like_python() {
+        // Expected values are py-md-view's render_markdown output (Python-Markdown 3.11),
+        // whitespace between tags squeezed.
+        let h = r##"<h1 id="h">h<a class="headerlink" href="#h" title="Permanent link"></a></h1>"##;
+        let cases = [
+            (
+                "<li>x</li>\n- a\n",
+                "<li>x</li><ul><li>a</li></ul>".to_string(),
+            ),
+            (
+                "<div>x</div>\n- a\n",
+                "<div>x</div><ul><li>a</li></ul>".into(),
+            ),
+            ("<p>x</p>\n- a\n", "<p>x</p><ul><li>a</li></ul>".into()),
+            (
+                "<ul><li>x</li></ul>\n- a\n",
+                "<ul><li>x</li></ul><ul><li>a</li></ul>".into(),
+            ),
+            ("<div>x</div>\npara\n", "<div>x</div><p>para</p>".into()),
+            ("<li>x</li>\npara\n", "<li>x</li><p>para</p>".into()),
+            ("<div>x</div>\n# h\n", format!("<div>x</div>{h}")),
+            ("<p>x</p>\n# h\n", format!("<p>x</p>{h}")),
+            (
+                "<div>\nx\n</div>\n- a\n",
+                "<div>\nx\n</div><ul><li>a</li></ul>".into(),
+            ),
+            (
+                "<div><div>x</div>\n</div>\n- a\n",
+                "<div><div>x</div></div><ul><li>a</li></ul>".into(),
+            ),
+            (
+                "para\n<div>x</div>\n- a\n",
+                "<p>para</p><div>x</div><ul><li>a</li></ul>".into(),
+            ),
+            (
+                "- a\n<div>x</div>\n- b\n",
+                "<ul><li>a</li></ul><div>x</div><ul><li>b</li></ul>".into(),
+            ),
+            (
+                "<div>x</div>\n- a\n<div>y</div>\n",
+                "<div>x</div><ul><li>a</li></ul><div>y</div>".into(),
+            ),
+            (
+                "<div>x</div>\n<!-- c -->\n- a\n",
+                "<div>x</div><!-- c --><ul><li>a</li></ul>".into(),
+            ),
+            (
+                "<div>x</div>\n> q\n",
+                "<div>x</div><blockquote><p>q</p></blockquote>".into(),
+            ),
+            ("<div>x</div>\n---\n", "<div>x</div><hr />".into()),
+            // Unchanged: a blank line already ends it, and an unclosed tag runs on.
+            (
+                "<div>x</div>\n\n- a\n",
+                "<div>x</div><ul><li>a</li></ul>".into(),
+            ),
+            ("<div>x\n- a\n", "<div>x\n- a".into()),
+        ];
+        for (md, want) in cases {
+            assert_eq!(squeezed(md), want, "{md}");
         }
     }
 

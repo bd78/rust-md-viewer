@@ -48,9 +48,9 @@ static MERMAID_INFO: LazyLock<Option<Regex>> =
 static ABBR_DEF: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^\*\[([^\\]*?)\] ?: *(.*)$").ok());
 
-/// A list item's marker and the space after it.
+/// A list item's marker and the space after it. Python-Markdown has no `1)` marker.
 static LIST_ITEM: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^ {0,3}(?:[-*+]|[0-9]{1,9}[.)])(?:[ \t]+|$)").ok());
+    LazyLock::new(|| Regex::new(r"^ {0,3}(?:[-*+]|[0-9]{1,9}\.)(?:[ \t]+|$)").ok());
 
 /// Admonitions, block quotes and list items nested deeper than this stay text.
 const MAX_ADMONITION_DEPTH: usize = 16;
@@ -603,20 +603,19 @@ fn hash_headings(text: &str) -> std::borrow::Cow<'_, str> {
         })
         .collect();
     let nested = text.lines().any(|line| {
-        !line.starts_with('#')
-            && line
-                .trim_start_matches(|c: char| " \t>-*+.".contains(c) || c.is_ascii_digit())
-                .starts_with('#')
+        let inner =
+            line.trim_start_matches(|c: char| " \t>-*+.:".contains(c) || c.is_ascii_digit());
+        !line.starts_with('#') && (inner.starts_with('#') || inner.starts_with("[^"))
     });
     if edits.is_empty() && !nested {
         return std::borrow::Cow::Borrowed(text);
     }
     // Code, raw HTML and tables (which tables.py reads before hashheader) are kept.
     let mut kept = Vec::new();
-    // The open block quotes (`None`) and list items (the offset of their marker), outermost first.
+    // The open containers, outermost first.
     let mut containers = Vec::new();
     // Where the first line of the paragraph being read starts, whether the last event ended
-    // one of its lines, and whether it opened a list item.
+    // one of its lines, and whether it opened a list item or a definition.
     let mut paragraph = None;
     let mut after_break = false;
     let mut after_item = false;
@@ -661,13 +660,25 @@ fn hash_headings(text: &str) -> std::borrow::Cow<'_, str> {
                 edits.extend(line.into_iter().flatten().map(|(i, c)| (at + i, c)));
             }
         }
-        after_item = matches!(event, Event::Start(Tag::Item));
+        after_item = matches!(
+            event,
+            Event::Start(Tag::Item | Tag::DefinitionListDefinition)
+        );
         after_break = paragraph.is_some() && matches!(event, Event::SoftBreak | Event::HardBreak);
         match event {
             Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::Table(_)) => kept.push(range),
-            Event::Start(Tag::BlockQuote(_)) => containers.push(None),
-            Event::Start(Tag::Item) => containers.push(Some(at)),
-            Event::End(TagEnd::BlockQuote(..) | TagEnd::Item) => {
+            Event::Start(Tag::BlockQuote(_)) => containers.push(Container::Quote),
+            Event::Start(Tag::Item) => containers.push(Container::Item(at)),
+            Event::Start(Tag::DefinitionListDefinition) => {
+                containers.push(Container::Definition(at));
+            }
+            Event::Start(Tag::FootnoteDefinition(_)) => containers.push(Container::Footnote(at)),
+            Event::End(
+                TagEnd::BlockQuote(..)
+                | TagEnd::Item
+                | TagEnd::DefinitionListDefinition
+                | TagEnd::FootnoteDefinition,
+            ) => {
                 containers.pop();
             }
             _ => {}
@@ -701,13 +712,15 @@ fn hash_headings(text: &str) -> std::borrow::Cow<'_, str> {
 /// four spaces or a tab on its other lines, but the later lines of a paragraph that starts on
 /// the marker line are the item's text (`- a` then `    #b`). A line with spaces left over is
 /// not read (`- a`, a blank line, `  #b`, which ends the list there), nor one at column 0,
-/// which `hash_headings` reads anyway.
+/// which `hash_headings` reads anyway. A definition (`: `) and a footnote definition (`[^1]:`)
+/// strip their marker on their first line and four spaces or a tab on the others, and any of
+/// their lines is read, as Python-Markdown parses their whole text as blocks.
 /// `line_start` and `paragraph` are where the line and the paragraph's first line start.
 fn container_heading(
     text: &str,
     at: usize,
     line_start: usize,
-    containers: &[Option<usize>],
+    containers: &[Container],
     paragraph: usize,
 ) -> bool {
     let mut rest = text.get(line_start..at).unwrap_or_default();
@@ -716,18 +729,20 @@ fn container_heading(
     }
     for container in containers {
         let stripped = match *container {
-            None => {
+            Container::Quote => {
                 let quote = rest.trim_start_matches(' ');
                 (rest.len() - quote.len() <= 3)
                     .then_some(quote)
                     .and_then(|quote| quote.strip_prefix('>'))
                     .map(|quote| quote.strip_prefix(' ').unwrap_or(quote))
             }
-            Some(marker) if marker >= line_start => list_marker(rest),
+            Container::Item(marker) if marker >= line_start => list_marker(rest),
+            Container::Definition(marker) if marker >= line_start => definition_marker(rest),
+            Container::Footnote(marker) if marker >= line_start => footnote_marker(rest),
             // A lazy line at column 0 of a block quote's text (`> - a` then `> #b`) ends the
             // item, as a line at column 0 of the document does.
-            Some(_) if rest.is_empty() => return true,
-            Some(_) => Some(
+            Container::Item(_) if rest.is_empty() => return true,
+            Container::Item(_) | Container::Definition(_) | Container::Footnote(_) => Some(
                 rest.strip_prefix("    ")
                     .or_else(|| rest.strip_prefix('\t'))
                     .unwrap_or(rest),
@@ -738,8 +753,45 @@ fn container_heading(
             None => return false,
         }
     }
-    let item_text = matches!(containers.last(), Some(Some(marker)) if *marker >= paragraph);
+    let item_text =
+        matches!(containers.last(), Some(Container::Item(marker)) if *marker >= paragraph);
     rest.is_empty() && (line_start == paragraph || !item_text)
+}
+
+/// A container `hash_headings` tracks, with the offset where pulldown-cmark starts it.
+#[derive(Clone, Copy)]
+enum Container {
+    Quote,
+    Item(usize),
+    Definition(usize),
+    Footnote(usize),
+}
+
+/// What is left of `line` after a definition marker Python-Markdown's def_list reads (up to
+/// three spaces, `:`, then one to three spaces or a tab), or `None` when it does not start with one.
+fn definition_marker(line: &str) -> Option<&str> {
+    let marker = line.trim_start_matches(' ');
+    let after = marker
+        .strip_prefix(':')
+        .filter(|_| line.len() - marker.len() <= 3)?;
+    if let Some(rest) = after.strip_prefix('\t') {
+        return Some(rest);
+    }
+    let rest = after.trim_start_matches(' ');
+    (1..=3)
+        .contains(&(after.len() - rest.len()))
+        .then_some(rest)
+}
+
+/// What is left of `line` after a footnote definition's label (up to three spaces, `[^label]:`,
+/// then any spaces or tabs), or `None` when it does not start with one.
+fn footnote_marker(line: &str) -> Option<&str> {
+    let label = line.trim_start_matches(' ');
+    let after = label
+        .strip_prefix("[^")
+        .filter(|_| line.len() - label.len() <= 3)?;
+    let (_, after) = after.split_once(']')?;
+    Some(after.strip_prefix(':')?.trim_start_matches([' ', '\t']))
 }
 
 /// What is left of `line` after a list marker Python-Markdown reads (`-`, `*`, `+` or `1.`, up
@@ -2483,6 +2535,74 @@ Content
         assert_renders_like(
             "    > #b\n",
             "<div class=\"codehilite\"><pre><span></span><code>&gt; #b\n</code></pre></div>",
+        );
+    }
+
+    #[test]
+    fn hash_lines_in_definitions_and_footnotes_are_read_like_python() {
+        // Expected values are py-md-view's render_markdown output, whitespace between tags aside.
+        let b = r##"<h1 id="b">b<a class="headerlink" href="#b" title="Permanent link"></a></h1>"##;
+        let dd = |inner: &str| format!("<dl><dt>Term</dt><dd>{inner}</dd></dl>");
+        // Any line of a definition: its first, a later one, mid-paragraph, after a blank line.
+        for md in [
+            "Term\n: #b\n",
+            "Term\n:  #b\n",
+            "Term\n:   #b\n",
+            "Term\n:\t#b\n",
+            "Term\n: # b#\n",
+        ] {
+            assert_renders_like(md, &dd(b));
+        }
+        assert_renders_like("Term\n: a\n    #b\n", &dd(&format!("a{b}")));
+        assert_renders_like("Term\n: a\n    c\n    #b\n", &dd(&format!("a\nc{b}")));
+        assert_renders_like("Term\n: a\n\n    #b\n", &dd(&format!("<p>a</p>{b}")));
+        assert_renders_like("Term\n: a\n\n\t#b\n", &dd(&format!("<p>a</p>{b}")));
+        assert_renders_like(
+            "Term\n: a\n\n    #b\n    c\n",
+            &dd(&format!("<p>a</p>{b}<p>c</p>")),
+        );
+        assert_renders_like(
+            "Term\n: a\n\n    c\n    #b\n",
+            &dd(&format!("<p>a</p><p>c</p>{b}")),
+        );
+        assert_renders_like("Term\n: - #b\n", &dd(&format!("<ul><li>{b}</li></ul>")));
+        assert_renders_like(
+            "Term\n: a\n\n    > #b\n",
+            &dd(&format!("<p>a</p><blockquote>{b}</blockquote>")),
+        );
+        assert_renders_like(
+            "> Term\n> : #b\n",
+            &format!("<blockquote>{}</blockquote>", dd(b)),
+        );
+        // Four spaces after the colon are too many; a line with a space left over stays text.
+        assert_renders_like("Term\n:    #b\n", &dd("#b"));
+        assert_renders_like("Term\n: a\n     #b\n", &dd("a\n#b"));
+        // Any line of a footnote definition.
+        let footnote = |inner: &str| {
+            format!(
+                r##"<p>x<sup id="fnref:1"><a class="footnote-ref" href="#fn:1">1</a></sup></p><div class="footnote"><hr /><ol><li id="fn:1">{inner}<p><a class="footnote-backref" href="#fnref:1" title="Jump back to footnote 1 in the text">&#8617;</a></p></li></ol></div>"##
+            )
+        };
+        for md in ["[^1]: #b\n", "[^1]:#b\n", "[^1]:  #b\n", "[^1]:\t#b\n"] {
+            assert_renders_like(&format!("{md}\nx[^1]\n"), &footnote(b));
+        }
+        for md in ["[^1]: a\n    #b\n", "[^1]: a\n\n    #b\n"] {
+            assert_renders_like(
+                &format!("{md}\nx[^1]\n"),
+                &footnote(&format!("<p>a</p>{b}")),
+            );
+        }
+        assert_renders_like(
+            "[^1]: a\n    c\n    #b\n\nx[^1]\n",
+            &footnote(&format!("<p>a\nc</p>{b}")),
+        );
+        assert_renders_like(
+            "[^1]: a\n\n    c\n    #b\n\nx[^1]\n",
+            &footnote(&format!("<p>a</p><p>c</p>{b}")),
+        );
+        assert_renders_like(
+            "> [^1]: #b\n\nx[^1]\n",
+            &format!("<blockquote></blockquote>{}", footnote(b)),
         );
     }
 
