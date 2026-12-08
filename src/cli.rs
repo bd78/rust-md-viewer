@@ -366,8 +366,15 @@ mod tests {
             PathBuf::from("~bob")
         );
         assert_eq!(expand_user("~bob", &home, None), PathBuf::from("~bob"));
-        for kept in ["~..", "~../x", "~.", "~a:b"] {
+        for kept in ["~..", "~../x", "~."] {
             assert_eq!(expand_user(kept, &home, me), PathBuf::from(kept), "{kept}");
+        }
+        // `a:b` is a drive-relative path on Windows, but one plain folder name elsewhere.
+        let colon = expand_user("~a:b", &home, me);
+        if cfg!(windows) {
+            assert_eq!(colon, PathBuf::from("~a:b"));
+        } else {
+            assert_eq!(colon, users.join("a:b"));
         }
     }
 
