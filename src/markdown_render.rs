@@ -220,7 +220,7 @@ pub fn render_markdown(text: &str) -> String {
     }
 
     let mut body = String::new();
-    let events = footnotes::apply(events);
+    let events = footnotes::apply(md_in_html::merge_lists(events));
     cmark_html::push_html(&mut body, abbreviations.apply(events).into_iter());
 
     post_process(&body)
