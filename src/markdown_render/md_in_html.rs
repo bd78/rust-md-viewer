@@ -7,8 +7,9 @@
 //! Span mode (`markdown="span"`, or `markdown="1"` on `p`, `li`, `td`…): the content is inline
 //! Markdown, rendered here, and the element stays one raw HTML block.
 //!
-//! shortcut: an unclosed span element is left as it is; upgrade if documents use it. A line
-//! that would start a block stays text.
+//! Span content is Python's element text: fenced blocks are code, a line that would start a
+//! block stays text, block-level tags are read as md_in_html reads them, and an unclosed element
+//! runs to the end of the document.
 
 use super::{closes_fence, opens_fence, MAX_ADMONITION_DEPTH};
 use pulldown_cmark::{html as cmark_html, Event, Parser, RefDefs, Tag};
@@ -326,16 +327,28 @@ fn rewrite<'r>(
             // An element ends the list item it follows.
             item_code = ItemCode::default();
             let line = tag_line;
-            let (inner, end, used) = element(first, lines.get(i..).unwrap_or(&[]), &tag, |n| {
-                may_close(i - 1 + n)
-            });
+            let rest = lines.get(i..).unwrap_or(&[]);
+            // md_in_html closes a span-mode `p` at a block-level tag starting a later line (the
+            // `k`-th candidate); the lines from there are read again. The end tag is looked for
+            // before it only, so each `p` reads its own lines.
+            let block = (mode == Mode::Span && tag == "p")
+                .then(|| block_line(std::iter::once(first).chain(rest.iter().copied())))
+                .flatten();
+            let scope = block.and_then(|k| rest.get(..k - 1)).unwrap_or(rest);
+            let (mut inner, mut end, mut used) =
+                element(first, scope, &tag, |n| may_close(i - 1 + n));
+            if let Some(k) = block.filter(|_| end.is_none()) {
+                inner.push(String::new());
+                end = Some(("</p>".to_string(), String::new()));
+                used = k;
+            }
             let span = match mode {
                 Mode::Span => match stash_fences(&inner).and_then(|(mut text, stash)| {
                     // Unclosed, the element takes the rest of Python's source.
                     if end.is_none() {
                         text.push_str(trailing);
                     }
-                    Some((span_content(&text, &stash, refs())?, text))
+                    Some((span_html(&text, stash, refs())?, text))
                 }) {
                     Some(span) => Some(span),
                     // Not read as inline Markdown: the line stays as written.
@@ -653,6 +666,111 @@ fn element_open(line: &str) -> Option<(String, String, &str, Mode)> {
     Some((tag, kept.trim_end().to_string(), rest, mode))
 }
 
+/// The first of `candidates` after the first (the text after a start tag) that starts with a
+/// block-level tag (not `<hr>`), outside a fence: md_in_html closes a span-mode `p` there.
+fn block_line<'a>(candidates: impl Iterator<Item = &'a str>) -> Option<usize> {
+    let mut fence = None;
+    for (k, line) in candidates.enumerate().skip(1) {
+        if let Some((ch, len)) = fence {
+            if closes_fence(line, ch, len) {
+                fence = None;
+            }
+        } else if let Some(open) = opens_fence(line) {
+            fence = Some(open);
+        } else if plain_block(line).is_some_and(|(tag, _)| tag != "hr") {
+            return Some(k);
+        }
+    }
+    None
+}
+
+/// A span-mode element's content (Python's element text, from `stash_fences`) as HTML. As in
+/// md_in_html, a block-level element without a `markdown` attribute that starts a line (or the
+/// content) is a raw child: the text around each child gets the line ends md_in_html and
+/// Python's prettifier give it and is read as inline Markdown on its own.
+/// shortcut: a child is written as in the document, where Python writes its tags again
+/// (double quotes, no indent before nested blocks); upgrade if documents need it.
+fn span_html(text: &str, mut stash: Vec<String>, refs: &RefDefs) -> Option<String> {
+    // An `<hr>` starting a later line goes between line ends, stashed, even inside a child.
+    let mut spaced = String::with_capacity(text.len());
+    for (j, line) in text.split('\n').enumerate() {
+        if j > 0 {
+            spaced.push('\n');
+        }
+        let Some(after) = empty_block(line).filter(|_| j > 0) else {
+            spaced.push_str(line);
+            continue;
+        };
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        stash.push(line.get(indent..line.len() - after.len())?.to_string());
+        spaced.push_str(line.get(..indent)?);
+        spaced.push_str(&format!(
+            "\n{STASH_START}{}{STASH_END}\n\n",
+            stash.len() - 1
+        ));
+        spaced.push_str(after);
+    }
+    let (text, stash) = (spaced.as_str(), stash.as_slice());
+    let lines: Vec<&str> = text.split('\n').collect();
+    let last_close = lines.iter().rposition(|l| l.contains("-->"));
+    let mut segments: Vec<String> = Vec::new();
+    let mut children: Vec<String> = Vec::new();
+    // Where the current segment starts, and where line `j` starts.
+    let (mut from, mut offset, mut j) = (0, 0, 0);
+    while let Some(&line) = lines.get(j) {
+        // Right after the start tag only a tag with no space before it starts the content.
+        let child = plain_block(line)
+            .filter(|(tag, _)| tag != "hr" && (j > 0 || line.starts_with('<')))
+            .filter(|_| element_open(line).is_none());
+        let Some((tag, first)) = child else {
+            offset += line.len() + 1;
+            j += 1;
+            continue;
+        };
+        let rest = lines.get(j + 1..).unwrap_or(&[]);
+        let (inner, end, used) =
+            element(first, rest, &tag, |n| last_close.is_some_and(|c| c > j + n));
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let open = line.get(indent..line.len() - first.len())?;
+        // An unclosed child takes the rest, and Python closes it.
+        let (end_tag, after) = end.unwrap_or_else(|| (format!("</{tag}>"), String::new()));
+        segments.push(text.get(from..offset + indent)?.to_string());
+        children.push(format!("{open}{}{end_tag}", inner.join("\n")));
+        for line in lines.get(j..j + used).unwrap_or(&[]) {
+            offset += line.len() + 1;
+        }
+        from = (offset - 1).checked_sub(after.len())?;
+        j += used;
+    }
+    if children.is_empty() {
+        return span_content(text, stash, refs);
+    }
+    segments.push(text.get(from..)?.to_string());
+    let mut html = String::with_capacity(text.len() + 16);
+    for (n, child) in children.iter().enumerate() {
+        // md_in_html: two line ends before each child, one before the text after it.
+        if let Some(before) = segments.get_mut(n).filter(|s| !s.ends_with("\n\n")) {
+            before.truncate(before.trim_end_matches('\n').len());
+            before.push_str("\n\n");
+        }
+        if let Some(after) = segments.get_mut(n + 1).filter(|s| *s != "\n") {
+            *after = format!("\n{}", after.trim_end_matches('\n'));
+        }
+        // The prettifier makes whitespace alone before the first child a line end. A child's
+        // tail starts with a placeholder md_in_html leaves there (removed later), so it never
+        // looks blank to the prettifier.
+        let segment = segments.get(n)?;
+        let segment = match n == 0 && segment.trim().is_empty() {
+            true => "\n".to_string(),
+            false => span_content(segment, stash, refs)?,
+        };
+        html.push_str(&segment);
+        html.push_str(child);
+    }
+    html.push_str(&span_content(segments.last()?, stash, refs)?);
+    Some(html)
+}
+
 /// A span-mode element's content (Python's element text, from `stash_fences`) as inline
 /// Markdown, all its whitespace kept, as Python-Markdown does.
 fn span_content(content: &str, stash: &[String], refs: &RefDefs) -> Option<String> {
@@ -883,6 +1001,32 @@ fn span_events(content: &str, refs: &RefDefs) -> Option<Vec<Event<'static>>> {
     if let Some(Event::Text(first)) = events.first_mut() {
         *first = first.strip_prefix('\n').unwrap_or(first).to_string().into();
     }
+    // Python's prettifier makes whitespace alone after a `<br />` (up to the next tag) its line
+    // end, which the break already writes.
+    let mut keep = vec![true; events.len()];
+    for (n, event) in events.iter().enumerate() {
+        if *event != Event::HardBreak {
+            continue;
+        }
+        let texts = events
+            .get(n + 1..)
+            .unwrap_or(&[])
+            .iter()
+            .take_while(|e| matches!(e, Event::Text(_)))
+            .count();
+        let blank = events
+            .get(n + 1..n + 1 + texts)
+            .unwrap_or(&[])
+            .iter()
+            .all(|e| matches!(e, Event::Text(t) if t.trim().is_empty()));
+        if blank {
+            keep.get_mut(n + 1..n + 1 + texts)
+                .unwrap_or(&mut [])
+                .fill(false);
+        }
+    }
+    let mut keep = keep.into_iter();
+    events.retain(|_| keep.next().unwrap_or(true));
     Some(events)
 }
 
@@ -1963,6 +2107,61 @@ mod tests {
         for (md, want) in cases {
             assert_eq!(render_markdown(md), want, "{md}");
         }
+    }
+
+    #[test]
+    fn a_block_tag_in_span_content_is_read_like_python() {
+        // py-md-view output for each. A span-mode `p` ends at a block-level tag starting a
+        // later line, and what follows is read as the document again.
+        let cases = [
+            (
+                "<p markdown=\"1\">a\n<div>x *y*</div>\nb *c*</p>\n\nnext\n",
+                "<p>a\n</p>\n<div>x *y*</div>\n<p>b <em>c</em></p></p>\n<p>next</p>\n",
+            ),
+            (
+                "<p markdown=\"1\">a\n<div>x\n\ny</div>\nb</p>\n",
+                "<p>a\n</p>\n<div>x\n\ny</div>\n<p>b</p></p>\n",
+            ),
+            ("<p markdown=\"1\">a\n<div>x</div></p>\n", "<p>a\n</p>\n<div>x</div>\n</p>\n"),
+            // Other span tags keep it as a raw child between line ends, the text around it
+            // read apart; whitespace alone before it is one line end.
+            ("<li markdown=\"1\">a\n<div>x</div>\nb</li>\n", "<li>a\n\n<div>x</div>\n\nb</li>\n"),
+            ("<li markdown=\"1\"><div>x</div>\nb</li>\n", "<li>\n<div>x</div>\n\nb</li>\n"),
+            ("<li markdown=\"1\">a\n<div>x</div></li>\n", "<li>a\n\n<div>x</div>\n</li>\n"),
+            ("<li markdown=\"1\">a\n<div>x\n</li>\n", "<li>a\n\n<div>x\n</div>\n</li>\n"),
+            (
+                "<dd markdown=\"1\">*a*\n<div>x</div>\n<div>y</div>\n\nb\n</dd>\n",
+                "<dd><em>a</em>\n\n<div>x</div>\n\n<div>y</div>\n\n\nb</dd>\n",
+            ),
+            (
+                "<td markdown=\"1\">a\n  <div>x\n\ny</div>\nb *c*</td>\n",
+                "<td>a\n<br />\n<div>x\n\ny</div>\n\nb <em>c</em></td>\n",
+            ),
+            ("<li markdown=\"1\">a\n<hr>\nb</li>\n", "<li>a\n\n<hr>\n\n\nb</li>\n"),
+            // A tag in a fence is code.
+            (
+                "<p markdown=\"1\">a\n```\n<div>x</div>\n```\nb</p>\n",
+                "<p>a\n\n<div class=\"codehilite\"><pre><span></span><code>&lt;div&gt;x&lt;/div&gt;\n</code></pre></div>\n\n\nb</p>\n",
+            ),
+            // Whitespace alone after a `<br />` is its line end.
+            ("<p markdown=\"1\">a  \n  *b*\nc  \n  d</p>\n", "<p>a<br />\n<em>b</em>\nc<br />\n  d</p>\n"),
+        ];
+        for (md, want) in cases {
+            assert_eq!(render_markdown(md), want, "{md}");
+        }
+    }
+
+    #[test]
+    fn many_span_paragraphs_closed_by_block_tags_render_in_linear_time() {
+        let text = "<p markdown=\"1\">a\n<div>x</div>\n".repeat(5_000);
+        let start = std::time::Instant::now();
+        let out = render_markdown(&text);
+        assert!(
+            out.starts_with("<p>a\n</p>\n<div>x</div>\n"),
+            "{}",
+            out.get(..60).unwrap_or("")
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
