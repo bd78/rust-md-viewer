@@ -66,7 +66,8 @@ fn options() -> Options {
 
 pub fn render_markdown(text: &str) -> String {
     let options = options();
-    let text = md_in_html::apply(text);
+    let mut span_headings = Vec::new();
+    let text = md_in_html::apply(text, &mut span_headings);
     let text = hash_headings(text.as_ref());
     let text = text.as_ref();
     // Admonitions and abbreviation definitions are rewritten in the source. Abbreviations
@@ -93,6 +94,10 @@ pub fn render_markdown(text: &str) -> String {
     let before = parsed.clone();
     // Explicit ids, which generated heading ids never take.
     let mut used_ids = attr_list::apply(&mut parsed);
+    used_ids.extend(span_headings.iter().filter_map(|h| h.id.clone()));
+    let mut span_headings = span_headings.into_iter();
+    // The id of the span-mode heading whose permalink is still to be written.
+    let mut permalink_id: Option<String> = None;
     let mut names = heading_names(&parsed, &before).into_iter();
 
     let mut events = Vec::new();
@@ -101,6 +106,43 @@ pub fn render_markdown(text: &str) -> String {
 
     let mut iter = parsed.into_iter();
     while let Some(event) = iter.next() {
+        // A span-mode heading from md_in_html: the id and permalink go at its markers.
+        if let Event::Html(raw) = &event {
+            if raw.contains(md_in_html::HEADING) || raw.contains(md_in_html::PERMALINK) {
+                let mut raw = raw.to_string();
+                if raw.contains(md_in_html::HEADING) {
+                    let (attr, id) = match span_headings.next() {
+                        Some(md_in_html::SpanHeading { id: Some(id), .. }) => (String::new(), id),
+                        Some(md_in_html::SpanHeading { name, id: None }) => {
+                            let slug = slugify(&collapse_whitespace(&name));
+                            let id = unique_id(slug, &mut used_ids, &mut id_counters);
+                            (format!(" id=\"{}\"", html::escape(&id)), id)
+                        }
+                        None => (String::new(), String::new()),
+                    };
+                    let at = format!(">{}", md_in_html::HEADING);
+                    raw = raw.replacen(&at, &format!("{attr}>"), 1);
+                    raw = raw.replace(md_in_html::HEADING, "");
+                    permalink_id = Some(id);
+                }
+                if raw.contains(md_in_html::PERMALINK) {
+                    // An explicit id is written as in the document, entities included.
+                    let link = permalink_id.take().map_or(String::new(), |id| {
+                        let href = id
+                            .replace('"', "&quot;")
+                            .replace('<', "&lt;")
+                            .replace('>', "&gt;");
+                        format!(
+                            r##"<a class="headerlink" href="#{href}" title="Permanent link"></a>"##
+                        )
+                    });
+                    raw = raw.replacen(md_in_html::PERMALINK, &link, 1);
+                    raw = raw.replace(md_in_html::PERMALINK, "");
+                }
+                events.push(Event::Html(raw.into()));
+                continue;
+            }
+        }
         if let Some(open) = heading.as_mut() {
             match event {
                 Event::End(TagEnd::Heading(level)) => {
@@ -645,6 +687,14 @@ fn render_title(title: &str, abbreviations: &Abbreviations, refs: &RefDefs) -> S
 /// `text` as inline Markdown, with the document's link definitions; `None` when pulldown-cmark
 /// reads it as anything but one paragraph.
 fn render_inline(text: &str, abbreviations: &Abbreviations, refs: &RefDefs) -> Option<String> {
+    let inner = inline_events(text, refs)?;
+    let mut out = String::new();
+    cmark_html::push_html(&mut out, abbreviations.apply(inner).into_iter());
+    Some(out)
+}
+
+/// The events of `text` read as one paragraph of inline Markdown, without the paragraph tags.
+fn inline_events<'a>(text: &'a str, refs: &RefDefs) -> Option<Vec<Event<'a>>> {
     let known = |link: BrokenLink| {
         let def = refs.get(&link.reference)?;
         let title = def.title.as_deref().unwrap_or_default();
@@ -657,12 +707,29 @@ fn render_inline(text: &str, abbreviations: &Abbreviations, refs: &RefDefs) -> O
         [Event::Start(Tag::Paragraph), inner @ .., Event::End(TagEnd::Paragraph)]
             if !inner.contains(&Event::End(TagEnd::Paragraph)) =>
         {
-            let mut out = String::new();
-            cmark_html::push_html(&mut out, abbreviations.apply(inner.to_vec()).into_iter());
-            Some(out)
+            Some(inner.to_vec())
         }
         _ => None,
     }
+}
+
+/// toc.py's name for a heading whose content is the inline Markdown `text`.
+fn inline_name(text: &str, refs: &RefDefs) -> String {
+    let Some(inner) = inline_events(text, refs) else {
+        return String::new();
+    };
+    let level = pulldown_cmark::HeadingLevel::H1;
+    let start = Tag::Heading {
+        level,
+        id: None,
+        classes: Vec::new(),
+        attrs: Vec::new(),
+    };
+    let events: Vec<Event> = std::iter::once(Event::Start(start))
+        .chain(inner)
+        .chain(std::iter::once(Event::End(TagEnd::Heading(level))))
+        .collect();
+    heading_names(&events, &events).concat()
 }
 
 /// Where a list item's content starts, given its `LIST_ITEM` match. CommonMark: 1 to 4
