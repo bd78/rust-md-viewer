@@ -11,7 +11,7 @@ the side-by-side comparison of T7.1 is not done yet.
 - Heading ids and permalinks (Python-Markdown `toc` slugs, `_1`/`_2` duplicates, explicit `{#id}`, empty `headerlink` anchor), so `[x](#some-title)` links scroll: done (PR #50); `data-toc-label` is removed from headings as toc.py does (PR #52)
 - Syntax highlighting (codehilite markup, highlighted only with a language, colours per style): partial (PR #49): syntect's classes and bundled themes (base16-ocean light/dark, InspiredGitHub) approximate but do not match Pygments' friendly, github-dark and github-light
 - Task lists (`- [ ]`/`- [x]` to a disabled checkbox in `li.task-item`): done (PR #51), with py-md-view's quirk: items of a loose list keep the literal `[ ]`
-- Admonitions (`!!! type "Title"`, empty title, nested, inside block quotes and in the indented blocks of a list item): done (PR #51; lists and quotes PR #52); not on a list item's first line (`- !!! note`), where py-md-view makes an admonition
+- Admonitions (`!!! type "Title"`, empty title, nested, inside block quotes and in the indented blocks of a list item): done (PR #51; lists and quotes PR #52); on a list item's first line (`- !!! note`): done (PR #75; golden file `list-admonitions`). In a tight item Python-Markdown leaves the body's paragraphs without `<p>` and the port wraps them (looseness is decided per list, see above)
 - Abbreviations (`*[ABBR]: title` to `<abbr title>`): done (PR #51); definitions are found where admonitions are
 - Definition lists: done (PR #38)
 - Footnotes: done (PR #38, PR #52): Python-Markdown's markup (`sup#fnref:x`, `div.footnote` list in definition order with back links, `fnref2:x` for a second reference, unknown labels left as text)

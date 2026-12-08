@@ -217,7 +217,7 @@ nested in Python-Markdown), loose vs tight `<li><p>`, hard wraps, escaped chars.
 keep.
 
 ### T2.5 Admonitions, definition lists, footnotes, abbr, attr_list, md_in_html
-**Status (2026-12-05):** partial: definition lists (PR #38), admonitions and abbr (PR #51) done. Admonitions and abbreviation definitions are also found in block quotes and in a list item's indented blocks (golden file `containers`), not on an item's first line. attr_list done (PR #52; `attr_list.rs`, golden file `attr-list`); md_in_html block mode done (PR #52; `md_in_html.rs`, golden file `md-in-html`), span mode not; footnote markup is Python-Markdown's (PR #52; golden file `footnotes`).
+**Status (2026-12-05):** partial: definition lists (PR #38), admonitions and abbr (PR #51) done. Admonitions and abbreviation definitions are also found in block quotes and in a list item's indented blocks (golden file `containers`), and on an item's first line, `- !!! note` (PR #75; golden file `list-admonitions`). attr_list done (PR #52; `attr_list.rs`, golden file `attr-list`); md_in_html block mode done (PR #52; `md_in_html.rs`, golden file `md-in-html`), span mode not; footnote markup is Python-Markdown's (PR #52; golden file `footnotes`).
 
 Pre-pass over source lines (like the mermaid preprocessor) or tree post-pass:
 - `!!! type "Title"` + 4-space body → `<div class="admonition type"><p class="admonition-title">Title</p>…</div>`;

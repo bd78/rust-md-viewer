@@ -10,7 +10,7 @@ The fixture texts are original to this repository.
 These match py-md-view exactly; their `.html` is the output of py-md-view's `render_markdown` (Python-Markdown
 3.11.3, Pygments 2.21.0):
 
-- `abbreviations`, `admonitions`, `attr-list`, `containers`, `footnotes`, `headings`, `inline`, `lists`, `md-in-html`, `mermaid`, `tasks`
+- `abbreviations`, `admonitions`, `attr-list`, `containers`, `footnotes`, `headings`, `inline`, `list-admonitions`, `lists`, `md-in-html`, `mermaid`, `tasks`
 
 These are the port's own output, because it knowingly differs from py-md-view:
 
