@@ -320,6 +320,51 @@ mod tests {
         find(name).unwrap_or_else(|| panic!("no {name} directive in {policy}"))
     }
 
+    /// An unclosed `<script>` in the body creates no script element, and in the whole page the
+    /// first script is still the page's own nonced `window.__MDV__` initialiser.
+    fn assert_unclosed_script_is_inert(snippet: &str, body: &str) {
+        assert!(
+            !body.to_ascii_lowercase().contains("<script"),
+            "{snippet}: {body}"
+        );
+        let sidebar = crate::page::Sidebar::default();
+        let view = crate::page::View {
+            style: "light",
+            font: "system",
+            zoom: 1.0,
+            fit: false,
+            scroll: 0.0,
+            can_go_back: false,
+            tabs: &[],
+            active_tab: 0,
+            sidebar: &sidebar,
+            csv_align: false,
+            find_query: "",
+        };
+        let parts = crate::viewer::DocParts {
+            body: body.to_string(),
+            mode: "doc",
+            subtitle: String::new(),
+            base: None,
+            vector: false,
+            view_box: None,
+            csv: false,
+            with_mermaid: false,
+        };
+        let page = crate::page::build_page(&parts, "t", &view);
+        let nonce = page
+            .split("'nonce-")
+            .nth(1)
+            .and_then(|rest| rest.split('\'').next())
+            .unwrap_or_else(|| panic!("{snippet}: no nonce in the page"));
+        let init = format!(r#"<script nonce="{nonce}">window.__MDV__ = {{"#);
+        let first = page.to_ascii_lowercase().find("<script");
+        assert_eq!(first, page.find(&init), "{snippet}: {body}");
+        // The body sits before the initialiser and holds no script of its own.
+        let content = page.find(r#"<div id="content">"#).unwrap_or(usize::MAX);
+        assert!(first.is_some_and(|at| content < at), "{snippet}: {body}");
+    }
+
     /// T1.4: each hostile snippet is either removed or made inert by the sanitiser, or blocked by
     /// the CSP. py-md-view relies on the same CSP plus its meta and `name=` rewrites.
     #[test]
@@ -347,6 +392,14 @@ mod tests {
         let html = render(r#"<script src="https://example.com/x.js">"#);
         assert!(!html.contains("<script"), "{html}");
         assert!(html.contains("&lt;script"), "{html}");
+        for snippet in [
+            r#"<script src="https://example.com/x.js">"#,
+            "<script>evil()",
+            "<SCRIPT\ntype=module>evil()",
+            "text\n\n<script>evil()\n\nmore",
+        ] {
+            assert_unclosed_script_is_inert(snippet, &render(snippet));
+        }
         // A closed <script>, also inside SVG, is removed outright.
         for snippet in [
             "<script>evil()</script>",
