@@ -61,7 +61,7 @@ differences from Python-Markdown that were accepted as they are on 2026-12-08 (s
 | T6.3 associations | done | #51, #52; Explorer notify not possible (needs `unsafe`), out of scope (#81) |
 | T6.4 prefs | done | #36 |
 | T7.1 visual parity | accepted without a run | #84 |
-| T7.2 performance, robustness | partial: window and idle CPU measured (2026-12-08); first paint and 5 MB render not; stale-record fix on `fix/stale-instance-record` | robustness #52; accepted #81 |
+| T7.2 performance, robustness | partial: window and idle CPU measured (2026-12-08); first paint and 5 MB render not; stale-record fix #95 | robustness #52; accepted #81 |
 | T7.3 docs | done | #51 |
 | T7.4 release | accepted, tested by the person | CI build #37; accepted #81 |
 
@@ -517,7 +517,7 @@ launch shows the window after 22–100 ms (small `.md`). After a crash or kill, 
 keeps a dead PID; the next launch waits about 2040 ms on the hand-off to that port before it opens its own window,
 for both a small and a 5 MB `.md`. A normal close removes the record. Idle CPU over 10 s: 0.16% (small), 0.00% (5 MB);
 working set 30–40 MB. Not measured: the time until page content is visible, and the render time of the 5 MB file.
-Stale-record fix: branch `fix/stale-instance-record` (see the PR that delivers it).
+Stale-record fix: PR #95 (merged).
 
 **Status (2026-12-08):** robustness done (PR #52) (`tests/robustness.rs`: empty, invalid UTF-8, binary, BOMs, 10 MB single line,
 10 000-deep quote/list/HTML/emphasis/links, indented nesting up to the 5 MB read cap, 1 000 000 markers, tabs, odd file
