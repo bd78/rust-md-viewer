@@ -1644,6 +1644,7 @@ mod tests {
         let cases = [
             ("- a\n- b\n\n- c\n", "<ul><li>a</li><li><p>b</p></li><li><p>c</p></li></ul>"),
             ("- a\n\n- b\n- c\n", "<ul><li><p>a</p></li><li><p>b</p></li><li>c</li></ul>"),
+            ("- a\n\n- b\n* c\n", "<ul><li><p>a</p></li><li><p>b</p></li><li>c</li></ul>"),
             ("- a\n- b\n- c\n\n- d\n- e\n", "<ul><li>a</li><li>b</li><li><p>c</p></li><li><p>d</p></li><li>e</li></ul>"),
             ("- a\n- b\n- c\n\n- d\n", "<ul><li>a</li><li>b</li><li><p>c</p></li><li><p>d</p></li></ul>"),
             ("- a\n- b\n\n- c\n\nafter\n", "<ul><li>a</li><li><p>b</p></li><li><p>c</p></li></ul><p>after</p>"),
