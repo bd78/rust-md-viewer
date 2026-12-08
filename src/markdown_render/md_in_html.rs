@@ -106,6 +106,16 @@ const OPEN_LIST: &str = "<!--md_in_html:list--!>";
 const OPEN_BLOCK: &str = "<!--md_in_html:block--!>";
 const CLOSE: &str = "<!--md_in_html:end--!>";
 
+/// Comments around a raw element pulldown-cmark would not read as an HTML block: the first opens
+/// a comment block, which the second ends. `merge_lists` removes them.
+const RAW_OPEN: &str = "<!--md_in_html:raw--!>";
+const RAW_CLOSE: &str = "<!--md_in_html:raw-->";
+
+/// Python-Markdown's block-level tags that CommonMark does not list as HTML block starts.
+const NOT_COMMONMARK_TAGS: &[&str] = &[
+    "canvas", "group", "hgroup", "map", "math", "noscript", "object", "output", "progress", "video",
+];
+
 /// Python-Markdown's list processor adds the items of a list straight inside a block-mode
 /// `<ul>`/`<ol>` to that element, with no list of their own, and their text is never put in
 /// a `<p>` because blank lines separate them. pulldown-cmark nests a new list there, so its
@@ -133,8 +143,14 @@ pub(super) fn merge_lists(events: Vec<Event<'_>>) -> Vec<Event<'_>> {
             }
         }
         match event {
-            Event::Html(text) if text.contains(BREAK) => {
-                let rest = text.replace(BREAK, "");
+            Event::Html(text)
+                if [BREAK, RAW_OPEN, RAW_CLOSE]
+                    .iter()
+                    .any(|m| text.contains(m)) =>
+            {
+                let rest = [BREAK, RAW_OPEN, RAW_CLOSE]
+                    .iter()
+                    .fold(text.to_string(), |t, m| t.replace(m, ""));
                 if !rest.trim().is_empty() {
                     out.push(Event::Html(rest.into()));
                 }
@@ -402,15 +418,33 @@ fn rewrite<'r>(
             let after = end.map(|(_, after)| after).unwrap_or_default();
             let tail = !after.trim().is_empty() && after.len() <= budget;
             // `line` may be carried text, so it is written in place of `lines[start]`.
-            let raw_lines =
-                std::iter::once(line).chain(lines.get(start + 1..i).unwrap_or(&[]).iter().copied());
-            for (n, raw_line) in raw_lines.enumerate() {
+            let raw_lines: Vec<&str> = std::iter::once(line)
+                .chain(lines.get(start + 1..i).unwrap_or(&[]).iter().copied())
+                .collect();
+            // pulldown-cmark starts no HTML block at a tag CommonMark does not list, so the
+            // element goes in comment markers, which make one up to the end tag. A `-->` inside
+            // would end it early: such an element is left as it is.
+            let wrap = closed
+                && NOT_COMMONMARK_TAGS.contains(&tag.as_str())
+                && !raw_lines.iter().any(|l| l.contains("-->"));
+            for (n, raw_line) in raw_lines.iter().enumerate() {
                 // The end tag's line stops at the end tag when text follows it.
                 let raw_line = match tail && start + n + 1 == i {
                     true => raw_line.strip_suffix(after.as_str()).unwrap_or(raw_line),
                     false => raw_line,
                 };
-                out.push_str(raw_line);
+                if wrap && n == 0 {
+                    // After the indent, so the line stays in the block it is indented into.
+                    let text = raw_line.trim_start_matches(' ');
+                    out.push_str(raw_line.get(..raw_line.len() - text.len()).unwrap_or(""));
+                    out.push_str(RAW_OPEN);
+                    out.push_str(text);
+                } else {
+                    out.push_str(raw_line);
+                }
+                if wrap && start + n + 1 == i {
+                    out.push_str(RAW_CLOSE);
+                }
                 out.push('\n');
             }
             // Python-Markdown ends the raw block at its end tag, so the next line is Markdown,
@@ -1210,6 +1244,44 @@ mod tests {
             ),
             ("<hr><p>y</p>\npara\n", "<hr><p>y</p><p>para</p>".into()),
             ("<hr>", "<hr>".into()),
+        ];
+        for (md, want) in cases {
+            assert_eq!(squeezed(md), want, "{md}");
+        }
+    }
+
+    #[test]
+    fn a_block_tag_commonmark_does_not_list_stays_raw_like_python() {
+        // Expected values are py-md-view's render_markdown output (Python-Markdown 3.11),
+        // whitespace between tags squeezed.
+        let cases = [
+            ("<video>x</video>\n", "<video>x</video>"),
+            (
+                "<video src=\"a.mp4\"></video>\n",
+                "<video src=\"a.mp4\"></video>",
+            ),
+            (
+                "<video>x</video>\n- a\n",
+                "<video>x</video><ul><li>a</li></ul>",
+            ),
+            ("<canvas>x</canvas>\n", "<canvas>x</canvas>"),
+            ("<math>x</math>\n", "<math>x</math>"),
+            ("<hgroup>x</hgroup>\n", "<hgroup>x</hgroup>"),
+            ("<noscript>*x*</noscript>\n", "<noscript>*x*</noscript>"),
+            ("<object>x</object>\n", "<object>x</object>"),
+            ("<progress>x</progress>\n", "<progress>x</progress>"),
+            ("<output>x</output>\n", "<output>x</output>"),
+            ("<map>x</map>\n", "<map>x</map>"),
+            ("<group>x</group>\n", "<group>x</group>"),
+            ("para\n<video>x</video>\n", "<p>para</p><video>x</video>"),
+            ("<video>x</video> tail\n", "<video>x</video><p>tail</p>"),
+            ("<video>x\n\ny</video>\n", "<video>x\n\ny</video>"),
+            (
+                "<video>x</video><video>y</video>\n",
+                "<video>x</video><video>y</video>",
+            ),
+            // Already raw: an opening tag alone on its line.
+            ("<video>\n*x*\n</video>\n", "<video>\n*x*\n</video>"),
         ];
         for (md, want) in cases {
             assert_eq!(squeezed(md), want, "{md}");
