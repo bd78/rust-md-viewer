@@ -7,11 +7,11 @@
 //! Span mode (`markdown="span"`, or `markdown="1"` on `p`, `li`, `td`…): the content is inline
 //! Markdown, rendered here, and the element stays one raw HTML block.
 //!
-//! shortcut: span content with a blank line or a fence, and an unclosed span element, are left
-//! as they are; upgrade if documents use them. A line that would start a block stays text.
+//! shortcut: span content with a fence, and an unclosed span element, are left as they are;
+//! upgrade if documents use them. A line that would start a block stays text.
 
-use super::{closes_fence, opens_fence, render_inline, Abbreviations, MAX_ADMONITION_DEPTH};
-use pulldown_cmark::{Event, Parser, RefDefs, Tag};
+use super::{closes_fence, opens_fence, MAX_ADMONITION_DEPTH};
+use pulldown_cmark::{html as cmark_html, Event, Parser, RefDefs, Tag};
 use regex::Regex;
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -322,7 +322,10 @@ fn rewrite<'r>(
                 may_close(i - 1 + n)
             });
             let span = match mode {
-                Mode::Span => match end.as_ref().and_then(|_| span_content(&inner, refs())) {
+                Mode::Span => match end
+                    .as_ref()
+                    .and_then(|_| span_content(&inner.join("\n"), refs()))
+                {
                     Some(html) => Some(html),
                     // Not read as inline Markdown: the line stays as written.
                     None => {
@@ -356,7 +359,9 @@ fn rewrite<'r>(
                 let (heading, permalink) = match &span {
                     Some(_) if HEADING_TAGS.contains(&tag.as_str()) => {
                         headings.push(SpanHeading {
-                            name: super::inline_name(&inline_only(inner.join("\n").trim()), refs()),
+                            name: super::inline_name(
+                                span_events(&inner.join("\n"), refs()).unwrap_or_default(),
+                            ),
                             id: find_attr(&attrs, "id")
                                 .and_then(|(_, id)| id)
                                 .map(String::from),
@@ -365,14 +370,31 @@ fn rewrite<'r>(
                     }
                     _ => ("", ""),
                 };
+                let spanned = span.is_some();
                 let content = span.unwrap_or_else(|| inner.join("\n"));
                 let whole = format!("{open}{heading}{content}{permalink}{end_tag}");
-                for raw_line in whole.lines() {
-                    out.push_str(if raw_line.trim().is_empty() {
-                        "<!---->"
+                // Rendered span content keeps its blank lines, as Python's does: the element goes
+                // in comment markers, which make one HTML block, unless a `-->` would end it early.
+                let wrap = spanned
+                    && whole.lines().any(|l| l.trim().is_empty())
+                    && !whole.lines().rev().skip(1).any(|l| l.contains("-->"));
+                for (n, raw_line) in whole.lines().enumerate() {
+                    if wrap && n == 0 {
+                        // After the indent, so the line stays in the block it is indented into.
+                        let text = raw_line.trim_start_matches(' ');
+                        out.push_str(raw_line.get(..raw_line.len() - text.len()).unwrap_or(""));
+                        out.push_str(RAW_OPEN);
+                        out.push_str(text);
+                    } else if raw_line.trim().is_empty() && !wrap {
+                        out.push_str("<!---->");
                     } else {
-                        raw_line
-                    });
+                        out.push_str(raw_line);
+                    }
+                    out.push('\n');
+                }
+                if wrap {
+                    out.pop();
+                    out.push_str(RAW_CLOSE);
                     out.push('\n');
                 }
                 if end.is_some() && starts_block {
@@ -608,81 +630,89 @@ fn element_open(line: &str) -> Option<(String, String, &str, Mode)> {
     Some((tag, kept.trim_end().to_string(), rest, mode))
 }
 
-/// A span-mode element's content lines as inline Markdown, with the whitespace around it kept,
-/// as Python-Markdown does; `None` when it has a blank line or pulldown-cmark reads it as more
-/// than one paragraph.
-fn span_content(inner: &[String], refs: &RefDefs) -> Option<String> {
-    let interior = inner.get(1..inner.len().saturating_sub(1)).unwrap_or(&[]);
-    if interior.iter().any(|l| l.trim().is_empty()) {
+/// A span-mode element's content (Python's element text) as inline Markdown, all its
+/// whitespace kept, as Python-Markdown does.
+fn span_content(content: &str, refs: &RefDefs) -> Option<String> {
+    if content.trim().is_empty() {
+        return Some(content.to_string());
+    }
+    let mut html = String::with_capacity(content.len() + 16);
+    cmark_html::push_html(&mut html, span_events(content, refs)?.into_iter());
+    Some(html)
+}
+
+/// Line ends in span content while pulldown-cmark reads it: Unicode spaces that end no line, so
+/// it reads the content as one paragraph, as Python-Markdown's inline pass does: no line starts
+/// a block, a blank line ends nothing, and each line keeps its indent. `LINE_BREAK` stands for
+/// Python's `<br />`, two spaces and a line end.
+const NEWLINE: char = '\u{2028}';
+const LINE_BREAK: char = '\u{2029}';
+
+/// Span content as inline events, its line ends put back; `None` when it holds one of the
+/// characters that stand for them.
+fn span_events(content: &str, refs: &RefDefs) -> Option<Vec<Event<'static>>> {
+    if content.contains([NEWLINE, LINE_BREAK]) {
         return None;
     }
-    let content = inner.join("\n");
-    let text = content.trim();
-    if text.is_empty() {
-        return Some(content);
-    }
-    let start = content.len() - content.trim_start().len();
-    let html = render_inline(&inline_only(text), &Abbreviations::default(), refs)?;
-    let lead = content.get(..start)?;
-    let trail = content.get(start + text.len()..)?;
-    Some(format!("{lead}{}{trail}", html.trim_end()))
-}
-
-/// Span content as pulldown-cmark should read it. Python-Markdown runs only inline patterns
-/// there, so a line that would start a block (`# h`, `- x`, `> q`, `1. x`, `: d`, a setext
-/// underline or a thematic break) gets its marker escaped and stays text.
-/// shortcut: a marker in a code span, a fence and a blank line still make the content raw
-/// (`span_content`), and a marker line inside a tag split over lines keeps the backslash;
-/// upgrade if documents use them.
-fn inline_only(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 8);
-    let mut code = CodeSpans::new(text);
-    let mut at = 0;
-    for line in text.split('\n') {
-        let body = line.trim_start_matches([' ', '\t']);
-        let indent = line.len() - body.len();
-        let split = block_marker(body)
-            .map(|m| indent + m)
-            .filter(|&m| !code.contains(at + m));
-        match split.and_then(|m| Some((line.get(..m)?, line.get(m..)?))) {
-            Some((before, marker)) => {
-                out.push_str(before);
-                out.push('\\');
-                out.push_str(marker);
+    // A line end before the first line keeps it from starting a block too; it is removed below.
+    let mut joined = String::with_capacity(content.len() + 3);
+    joined.push(NEWLINE);
+    let mut lines = content.split('\n').peekable();
+    while let Some(line) = lines.next() {
+        match (lines.peek(), line.strip_suffix("  ")) {
+            (None, _) => joined.push_str(line),
+            (Some(_), Some(before)) => {
+                joined.push_str(before);
+                joined.push(LINE_BREAK);
             }
-            None => out.push_str(line),
+            (Some(_), None) => {
+                joined.push_str(line);
+                joined.push(NEWLINE);
+            }
         }
-        out.push('\n');
-        at += line.len() + 1;
     }
-    out.pop();
-    out
-}
-
-/// Where the block marker starting `body` (a line without its indent) is, when pulldown-cmark
-/// may read the line as the start of a block: a backslash before it keeps the line text.
-fn block_marker(body: &str) -> Option<usize> {
-    let bytes = body.as_bytes();
-    let spaced = |n: usize| bytes.get(n).is_none_or(|b| matches!(b, b' ' | b'\t'));
-    // A line of only `c` and spaces: a setext underline or a thematic break.
-    let rule = |c: u8| bytes.iter().all(|&b| b == c || b == b' ' || b == b'\t');
-    match bytes.first()? {
-        b'>' => Some(0),
-        b'#' => {
-            let hashes = bytes.iter().take_while(|&&b| b == b'#').count();
-            (hashes <= 6 && spaced(hashes)).then_some(0)
+    let restore = |s: &str| s.replace(LINE_BREAK, "  \n").replace(NEWLINE, "\n");
+    let mut events: Vec<Event<'static>> = Vec::new();
+    for event in super::inline_events(&joined, refs)? {
+        match event {
+            Event::Text(text) => {
+                for (n, part) in text.split(LINE_BREAK).enumerate() {
+                    if n > 0 {
+                        events.push(Event::HardBreak);
+                    }
+                    events.push(Event::Text(part.replace(NEWLINE, "\n").into()));
+                }
+            }
+            // Python strips the whitespace around a code span's text.
+            Event::Code(code) => events.push(Event::Code(restore(&code).trim().to_string().into())),
+            Event::Html(html) => events.push(Event::Html(restore(&html).into())),
+            Event::InlineHtml(html) => events.push(Event::InlineHtml(restore(&html).into())),
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                title,
+                id,
+            }) => {
+                // Python strips a link title and makes each whitespace character a space.
+                let title: String = restore(&title)
+                    .trim()
+                    .chars()
+                    .map(|c| if c.is_whitespace() { ' ' } else { c })
+                    .collect();
+                events.push(Event::Start(Tag::Link {
+                    link_type,
+                    dest_url: dest_url.into_static(),
+                    title: title.into(),
+                    id: id.into_static(),
+                }));
+            }
+            other => events.push(other.into_static()),
         }
-        b'=' => rule(b'=').then_some(0),
-        // A list item, a definition, a setext underline or a thematic break.
-        &c @ (b'-' | b'+' | b'*' | b':' | b'_') => (spaced(1) || rule(c)).then_some(0),
-        // An ordered list marker: the `.` or `)` after at most 9 digits.
-        b'0'..=b'9' => {
-            let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-            let delimited = digits <= 9 && matches!(bytes.get(digits), Some(b'.' | b')'));
-            (delimited && spaced(digits + 1)).then_some(digits)
-        }
-        _ => None,
     }
+    if let Some(Event::Text(first)) = events.first_mut() {
+        *first = first.strip_prefix('\n').unwrap_or(first).to_string().into();
+    }
+    Some(events)
 }
 
 /// The content of the element whose opening tag ends with `first`, read from `first` then
@@ -1618,13 +1648,95 @@ mod tests {
     }
 
     #[test]
-    fn span_content_of_several_blocks_is_not_rendered_inline() {
-        let parser = pulldown_cmark::Parser::new("");
-        let none = super::super::Abbreviations::default();
-        let refs = parser.reference_definitions();
-        assert_eq!(super::super::render_inline("a\n# h\nb", &none, refs), None);
-        let text = "<p markdown=\"1\">\na\n\nb\n</p>\n";
-        assert_eq!(apply(text), text);
+    fn span_content_keeps_its_blank_lines_like_python() {
+        // py-md-view output for each: emphasis runs across a blank line.
+        let cases = [
+            ("<p markdown=\"1\">*a*\n\nb</p>\n", "<p><em>a</em>\n\nb</p>\n"),
+            ("<p markdown=\"1\">*a\n\nb*</p>\n", "<p><em>a\n\nb</em></p>\n"),
+            ("<p markdown=\"1\">\na\n\nb\n</p>\n", "<p>\na\n\nb\n</p>\n"),
+            ("<p markdown=\"1\">x\n\n\nb</p>\n\nafter\n", "<p>x\n\n\nb</p>\n<p>after</p>\n"),
+            (
+                "<h2 markdown=\"1\">a\n\nb *c*</h2>\n",
+                "<h2 id=\"a-b-c\">a\n\nb <em>c</em><a class=\"headerlink\" href=\"#a-b-c\" title=\"Permanent link\"></a></h2>\n",
+            ),
+            ("<p markdown=\"1\">a <!-- c\n\nd --> e</p>\n", "<p>a <!-- c\n\nd --> e</p>\n"),
+            // An element indented into a list item stays in it.
+            (
+                "<ul>\n<li>x\n\n    <p markdown=\"1\">a\n\n    b</p>\n</li>\n</ul>\n",
+                "<ul>\n<li>x\n\n    <p markdown=\"1\">a\n\n    b</p>\n</li>\n</ul>\n",
+            ),
+        ];
+        for (md, want) in cases {
+            assert_eq!(render_markdown(md), want, "{md}");
+        }
+    }
+
+    #[test]
+    fn span_content_code_spans_and_line_breaks_are_python_s() {
+        // py-md-view output for each: a code span may hold a block marker or a blank line,
+        // keeps its line ends and is stripped; two spaces before a line end are `<br />`.
+        let cases = [
+            (
+                "<p markdown=\"1\">`a\n- b`</p>\n",
+                "<p><code>a\n- b</code></p>\n",
+            ),
+            (
+                "<p markdown=\"1\">a `x\n\n- b` c</p>\n",
+                "<p>a <code>x\n\n- b</code> c</p>\n",
+            ),
+            (
+                "<p markdown=\"1\">`` a `\nb ``</p>\n",
+                "<p><code>a `\nb</code></p>\n",
+            ),
+            ("<p markdown=\"1\">a  \nb</p>\n", "<p>a<br />\nb</p>\n"),
+            (
+                "<p markdown=\"1\">a   \nb `c  \nd`</p>\n",
+                "<p>a <br />\nb <code>c  \nd</code></p>\n",
+            ),
+            (
+                "<p markdown=\"1\">[a](/u \"t\nu\")</p>\n",
+                "<p><a href=\"/u\" title=\"t u\">a</a></p>\n",
+            ),
+        ];
+        for (md, want) in cases {
+            assert_eq!(render_markdown(md), want, "{md}");
+        }
+    }
+
+    #[test]
+    fn span_content_tags_tables_and_definitions_are_python_s() {
+        // py-md-view output for each: a tag split over lines keeps its lines, and tables,
+        // footnote and link definitions are text, as only inline patterns run.
+        let cases = [
+            (
+                "<p markdown=\"1\"><span title=\"a\n- b\">q</span></p>\n",
+                "<p><span title=\"a\n- b\">q</span></p>\n",
+            ),
+            (
+                "<p markdown=\"1\">a\n| a | b |\n|---|---|\n| 1 | 2 |\nb</p>\n",
+                "<p>a\n| a | b |\n|---|---|\n| 1 | 2 |\nb</p>\n",
+            ),
+            (
+                "<p markdown=\"1\">a\n[^1]: note\n[x]: /u\nb</p>\n",
+                "<p>a\n[^1]: note\n[x]: /u\nb</p>\n",
+            ),
+        ];
+        for (md, want) in cases {
+            assert_eq!(render_markdown(md), want, "{md}");
+        }
+    }
+
+    #[test]
+    fn span_content_keeps_the_indent_of_its_lines_like_python() {
+        // py-md-view output for each.
+        assert_eq!(
+            render_markdown("<p markdown=\"1\">a\n    b\n  c *d*</p>\n"),
+            "<p>a\n    b\n  c <em>d</em></p>\n"
+        );
+        assert_eq!(
+            render_markdown("<td markdown=\"1\">a\n    b\n</td>\n"),
+            "<td>a\n    b\n</td>\n"
+        );
     }
 
     #[test]
@@ -1641,9 +1753,6 @@ mod tests {
             ("<p markdown=\"1\">***\n___\n</p>\n", "<p>***\n___\n</p>\n"),
             ("<p markdown=\"span\">*a\n- b*</p>\n", "<p><em>a\n- b</em></p>\n"),
             ("<p markdown=\"1\">a\n#b\n-c\n</p>\n", "<p>a\n#b\n-c\n</p>\n"),
-            // A marker inside a code span is not escaped, which would show in the code: the
-            // content stays raw, where Python gives `<p><code>a\n- b</code></p>`.
-            ("<p markdown=\"1\">`a\n- b`</p>\n", "<p markdown=\"1\">`a\n- b`</p>\n"),
             (
                 "<h2 markdown=\"1\"># x *y*</h2>\n",
                 "<h2 id=\"x-y\"># x <em>y</em><a class=\"headerlink\" href=\"#x-y\" title=\"Permanent link\"></a></h2>\n",

@@ -895,11 +895,8 @@ fn inline_events<'a>(text: &'a str, refs: &RefDefs) -> Option<Vec<Event<'a>>> {
     }
 }
 
-/// toc.py's name for a heading whose content is the inline Markdown `text`.
-fn inline_name(text: &str, refs: &RefDefs) -> String {
-    let Some(inner) = inline_events(text, refs) else {
-        return String::new();
-    };
+/// toc.py's name for a heading whose content is the inline events `inner`.
+fn inline_name(inner: Vec<Event>) -> String {
     let level = pulldown_cmark::HeadingLevel::H1;
     let start = Tag::Heading {
         level,
