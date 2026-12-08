@@ -505,26 +505,60 @@ fn preprocess(
     (out, fence)
 }
 
-/// Where the space goes in a line Python-Markdown's hashheader reads as a heading and
-/// CommonMark does not: `#` to `######` with no space or tab after them (`#Heading`, `#!`),
-/// or more than six (`#######x` is an `h6` of `#x`).
-fn missing_heading_space(line: &str) -> Option<usize> {
+/// What to insert, and where, in a line that starts with `#` so CommonMark reads it as
+/// Python-Markdown's hashheader does: a space after `#` to `######` when none follows them
+/// (`#Heading`, `#!`; more than six, `#######x`, is an `h6` of `#x`), and before the closing
+/// hashes. Python-Markdown drops the `#` run that ends the line whatever comes before it
+/// (`# Heading#`; a `\#` stays), and keeps it as text when spaces follow it (`# Heading # `),
+/// where CommonMark needs a space before the run and allows spaces after it: a space or a `\`
+/// makes the two agree.
+fn heading_edits(text: &str) -> [Option<(usize, char)>; 2] {
+    let line = text.split('\n').next().unwrap_or_default();
+    let line = line.strip_suffix('\r').unwrap_or(line);
     let level = line.bytes().take_while(|&b| b == b'#').count().min(6);
-    let next = line.as_bytes().get(level)?;
-    (level > 0 && !matches!(next, b' ' | b'\t' | b'\r' | b'\n')).then_some(level)
+    if level == 0 {
+        return [None, None];
+    }
+    let open = line
+        .as_bytes()
+        .get(level)
+        .filter(|b| !matches!(b, b' ' | b'\t'))
+        .map(|_| (level, ' '));
+    let body = line.get(level..).unwrap_or_default();
+    let trimmed = body.trim_end_matches([' ', '\t']);
+    let spaced = trimmed.len() < body.len();
+    let mut start = level + trimmed.trim_end_matches('#').len();
+    let before = line.get(..start).unwrap_or_default();
+    // An odd run of backslashes escapes the first `#`.
+    if (before.len() - before.trim_end_matches('\\').len()) % 2 == 1 {
+        start += 1;
+    }
+    let after_space = start == level || before.ends_with([' ', '\t']);
+    let close = match (start < level + trimmed.len(), spaced, after_space) {
+        (true, false, false) => Some((start, ' ')),
+        (true, true, true) => Some((start, '\\')),
+        _ => None,
+    };
+    [open, close]
 }
 
 /// Python-Markdown reads a line starting with `#` as a heading with or without a space
 /// after the hashes, even inside a paragraph; CommonMark needs the space. It is added to
-/// such lines outside the code blocks, raw HTML blocks and tables pulldown-cmark finds, so
-/// those stay as written. Lines inside a container (`> #x`, `- #x`, indented) are not read.
+/// such lines, and the closing hashes are read as Python-Markdown does (`heading_edits`),
+/// outside the code blocks, raw HTML blocks and tables pulldown-cmark finds, so those stay
+/// as written. Lines inside a container (`> #x`, `- #x`, indented) are not read.
 fn hash_headings(text: &str) -> std::borrow::Cow<'_, str> {
-    // The byte offsets where a space is missing.
-    let mut spaces = std::iter::once(0)
+    // The byte offsets where a character is inserted, in order.
+    let mut edits = std::iter::once(0)
         .chain(text.match_indices('\n').map(|(i, _)| i + 1))
-        .filter_map(|i| Some(i + text.get(i..).and_then(missing_heading_space)?))
+        .flat_map(|i| {
+            heading_edits(text.get(i..).unwrap_or_default())
+                .into_iter()
+                .flatten()
+                .map(move |(at, c)| (i + at, c))
+        })
         .peekable();
-    if spaces.peek().is_none() {
+    if edits.peek().is_none() {
         return std::borrow::Cow::Borrowed(text);
     }
     // Code, raw HTML and tables (which tables.py reads before hashheader) are kept.
@@ -541,14 +575,14 @@ fn hash_headings(text: &str) -> std::borrow::Cow<'_, str> {
     let mut out = String::with_capacity(text.len() + 16);
     let mut copied = 0;
     // Both run in document order, and the kept blocks do not overlap.
-    for at in spaces {
+    for (at, c) in edits {
         while kept.next_if(|r| r.end <= at).is_some() {}
         if kept.peek().is_some_and(|r| r.start < at) {
             continue;
         }
         if let Some(before) = text.get(copied..at) {
             out.push_str(before);
-            out.push(' ');
+            out.push(c);
             copied = at;
         }
     }
@@ -2131,6 +2165,46 @@ Content
                 "<ul><li>item</li></ul>{}<div class=\"codehilite\"><pre><span></span><code>!!! note\n    body\n</code></pre></div>",
                 h("h1", "heading", "Heading")
             ),
+        );
+    }
+
+    #[test]
+    fn closing_hashes_are_read_like_python() {
+        // Expected values are py-md-view's render_markdown output.
+        let h = |text: &str| {
+            let id = slugify(text);
+            let id = if id.is_empty() { "_1".to_string() } else { id };
+            format!(
+                r##"<h1 id="{id}">{text}<a class="headerlink" href="#{id}" title="Permanent link"></a></h1>"##
+            )
+        };
+        for md in [
+            "#Heading#\n",
+            "# Heading#\n",
+            "# Heading #\n",
+            "# Heading ##\n",
+        ] {
+            assert_renders(md, &h("Heading"));
+        }
+        assert_renders("#a##b#\n", &h("a##b"));
+        assert_renders(
+            "#`x#`#\n",
+            r##"<h1 id="x"><code>x#</code><a class="headerlink" href="#x" title="Permanent link"></a></h1>"##,
+        );
+        assert_renders("# a\\##\n", &h("a#"));
+        assert_renders("# a\\\\##\n", &h("a\\"));
+        // Spaces after the hashes keep them, as text.
+        assert_renders("# Heading# \n", &h("Heading#"));
+        assert_renders("# Heading # \n", &h("Heading #"));
+        assert_renders("#  ##  \n", &h("##"));
+        assert_renders("# #\n", &h(""));
+        assert_renders(
+            "text\n# Mid#\nmore\n",
+            &format!("<p>text</p>\n{}\n<p>more</p>", h("Mid")),
+        );
+        assert_renders(
+            "```\n#a#\n```\n",
+            "<div class=\"codehilite\"><pre><span></span><code>#a#\n</code></pre></div>",
         );
     }
 
