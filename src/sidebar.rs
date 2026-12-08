@@ -723,30 +723,49 @@ mod tests {
         }
     }
 
+    /// Every letter `late` still delivers, until the last probe thread has finished and the
+    /// channel closes (a join). The timeout only stops a hung test; it decides nothing.
+    fn drain(late: &Receiver<char>) -> Vec<char> {
+        let mut letters = Vec::new();
+        loop {
+            match late.recv_timeout(Duration::from_secs(60)) {
+                Ok(letter) => letters.push(letter),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return letters,
+                Err(e) => panic!("probe threads still running: {e}"),
+            }
+        }
+    }
+
     #[test]
-    fn drives_are_probed_off_the_calling_thread_and_slow_ones_arrive_later() {
+    fn drives_are_probed_off_the_calling_thread_and_answered_once() {
         let caller = std::thread::current().id();
-        let (unblock, blocked) = std::sync::mpsc::channel::<()>();
-        let blocked = Mutex::new(blocked);
         let probe = move |p: &Path| {
             assert_ne!(std::thread::current().id(), caller, "probed on the caller");
-            match p.to_string_lossy().as_ref() {
-                "C:\\" => true,
-                // A disconnected network drive: answers only when the test lets it.
-                "Q:\\" => blocked.lock().unwrap().recv().is_ok(),
-                _ => false,
-            }
+            p.to_string_lossy() == "C:\\"
         };
-        let started = Instant::now();
-        let (mut seen, late) = probe_drives(probe, Duration::from_millis(200));
-        assert!(started.elapsed() < Duration::from_secs(5));
-        assert!(!seen.contains(&'Q'));
+        // No probe blocks, so an unbounded wait returns once every thread has answered.
+        let (seen, late) = probe_drives(probe, Duration::MAX);
+        assert_eq!(seen, ['C']);
+        assert!(drain(&late).is_empty());
+    }
+
+    #[test]
+    fn slow_drives_arrive_later_each_once() {
+        // Two disconnected network drives: they answer only when the test lets them.
+        let (unblock, blocked) = std::sync::mpsc::channel::<()>();
+        let blocked = Mutex::new(blocked);
+        let probe = move |p: &Path| match p.to_string_lossy().as_ref() {
+            "C:\\" | "Q:\\" => blocked.lock().is_ok_and(|rx| rx.recv().is_ok()),
+            _ => false,
+        };
+        // Returning at all proves the call did not wait for them: they are still blocked.
+        let (seen, late) = probe_drives(probe, Duration::ZERO);
+        assert!(seen.is_empty(), "{seen:?}");
         unblock.send(()).unwrap();
-        while !(seen.contains(&'C') && seen.contains(&'Q')) {
-            seen.push(late.recv_timeout(Duration::from_secs(5)).unwrap());
-        }
-        seen.sort_unstable();
-        assert_eq!(seen, ['C', 'Q']);
+        unblock.send(()).unwrap();
+        let mut arrived = drain(&late);
+        arrived.sort_unstable();
+        assert_eq!(arrived, ['C', 'Q']);
     }
 
     #[test]
@@ -763,16 +782,18 @@ mod tests {
         let q: Vec<_> = roots.iter().filter(|r| r.path == "Q:\\").collect();
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].root.as_deref(), Some("drive-q"));
-        // A local drive that is both the anchor's and in the list is one root.
-        let temp = std::env::temp_dir();
-        let local = temp
+        // A local drive that is both the anchor (spelled in lower case) and in the list is one
+        // root. Counted by `root_key`, so a duplicate spelled differently is still caught.
+        let local = std::env::temp_dir()
             .to_string_lossy()
             .chars()
             .next()
             .unwrap_or('C')
             .to_ascii_uppercase();
-        let root = format!("{local}:\\");
-        let roots = filesystem_roots(Some(&temp), &[local]);
-        assert_eq!(roots.iter().filter(|r| r.path == root).count(), 1);
+        let anchor = PathBuf::from(format!("{}:\\", local.to_ascii_lowercase()));
+        let roots = filesystem_roots(Some(&anchor), &[local]);
+        let key = root_key(Path::new(&format!("{local}:\\")));
+        let same = roots.iter().filter(|r| root_key(Path::new(&r.path)) == key);
+        assert_eq!(same.count(), 1, "{roots:?}");
     }
 }
