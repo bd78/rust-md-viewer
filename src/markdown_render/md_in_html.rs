@@ -236,6 +236,11 @@ impl ItemCode {
     }
 }
 
+/// Bytes of text after end tags read again per line at most, as each split scans the rest of the
+/// line again, which keeps a long line of many raw blocks linear.
+/// shortcut: past it, later raw blocks on the line stay in the last one; upgrade if documents need it.
+const MAX_CARRY_BYTES: usize = 64 * 1024;
+
 /// Rewrites `lines`; `list` says they are the content of a block-mode `<ul>`/`<ol>`.
 fn rewrite<'r>(
     lines: &[&str],
@@ -252,9 +257,24 @@ fn rewrite<'r>(
     let may_close = |index: usize| last_close.is_some_and(|c| c > index);
     // Inside an HTML comment that began on an earlier line, no tag is read.
     let mut in_comment = false;
+    // Text after a raw block's end tag, read next as a line of its own (its index stays `i - 1`).
+    let mut carry: Option<String> = None;
+    // Bytes the current line may still carry.
+    let mut budget = MAX_CARRY_BYTES;
     let mut i = 0;
-    while let Some(&line) = lines.get(i) {
-        i += 1;
+    loop {
+        let carried = carry.take();
+        let line = match carried.as_deref() {
+            Some(text) => text,
+            None => match lines.get(i) {
+                Some(&line) => {
+                    i += 1;
+                    budget = MAX_CARRY_BYTES;
+                    line
+                }
+                None => break,
+            },
+        };
         let joined = split_open_tag(line, lines.get(i..).unwrap_or(&[]));
         let (tag_line, extra) = joined
             .as_ref()
@@ -372,19 +392,33 @@ fn rewrite<'r>(
                 may_close(i - 1 + n)
             });
             i += used - 1;
-            for raw_line in lines.get(start..i).unwrap_or(&[]) {
+            let closed = end.is_some();
+            let after = end.map(|(_, after)| after).unwrap_or_default();
+            let tail = !after.trim().is_empty() && after.len() <= budget;
+            // `line` may be carried text, so it is written in place of `lines[start]`.
+            let raw_lines =
+                std::iter::once(line).chain(lines.get(start + 1..i).unwrap_or(&[]).iter().copied());
+            for (n, raw_line) in raw_lines.enumerate() {
+                // The end tag's line stops at the end tag when text follows it.
+                let raw_line = match tail && start + n + 1 == i {
+                    true => raw_line.strip_suffix(after.as_str()).unwrap_or(raw_line),
+                    false => raw_line,
+                };
                 out.push_str(raw_line);
                 out.push('\n');
             }
-            if let Some((_, after)) = end {
-                in_comment = opens_comment(&after, may_close(i - 1));
-                // Python-Markdown ends the raw block at its end tag, so the next line is
-                // Markdown; pulldown-cmark's HTML block would run on to a blank line.
-                // shortcut: text after the end tag on its line stays in the block, where Python
-                // starts a new block with it; upgrade if documents need it.
-                if after.trim().is_empty() && lines.get(i).is_some_and(|l| !l.trim().is_empty()) {
-                    out.push('\n');
-                }
+            // Python-Markdown ends the raw block at its end tag, so the next line is Markdown,
+            // and text after the end tag on its line starts a new block; pulldown-cmark's HTML
+            // block would run on to a blank line.
+            if tail {
+                out.push('\n');
+                budget -= after.len();
+                carry = Some(after);
+            } else if closed
+                && after.trim().is_empty()
+                && lines.get(i).is_some_and(|l| !l.trim().is_empty())
+            {
+                out.push('\n');
             }
             continue;
         }
@@ -1080,6 +1114,55 @@ mod tests {
     }
 
     #[test]
+    fn text_after_a_raw_block_end_tag_on_its_line_starts_a_block_like_python() {
+        // Expected values are py-md-view's render_markdown output (Python-Markdown 3.11),
+        // whitespace between tags squeezed.
+        let code = r#"<div class="codehilite"><pre><span></span><code> tail
+</code></pre></div>"#;
+        let cases = [
+            ("<div>x</div> tail\n", "<div>x</div><p>tail</p>".to_string()),
+            ("<div>x</div><p>y</p>\n", "<div>x</div><p>y</p>".into()),
+            (
+                "<div>x</div> tail\nnext\n",
+                "<div>x</div><p>tail\nnext</p>".into(),
+            ),
+            (
+                "<div>\nx\n</div> tail\n",
+                "<div>\nx\n</div><p>tail</p>".into(),
+            ),
+            ("<div>x</div> *t*\n", "<div>x</div><p><em>t</em></p>".into()),
+            ("<div>x</div>     tail\n", format!("<div>x</div>{code}")),
+            (
+                "<div>x</div><p>y</p>\n- a\n",
+                "<div>x</div><p>y</p><ul><li>a</li></ul>".into(),
+            ),
+            (
+                "<div>x</div> tail\n- a\n",
+                "<div>x</div><p>tail\n- a</p>".into(),
+            ),
+            (
+                "<div>x</div> - a\n",
+                "<div>x</div><ul><li>a</li></ul>".into(),
+            ),
+            (
+                "<div>x</div><div>\ny\n</div>\n- a\n",
+                "<div>x</div><div>\ny\n</div><ul><li>a</li></ul>".into(),
+            ),
+            (
+                "para\n<div>x</div> tail\n",
+                "<p>para</p><div>x</div><p>tail</p>".into(),
+            ),
+            (
+                "<div>x</div> <span>s</span>\n",
+                "<div>x</div><p><span>s</span></p>".into(),
+            ),
+        ];
+        for (md, want) in cases {
+            assert_eq!(squeezed(md), want, "{md}");
+        }
+    }
+
+    #[test]
     fn an_unclosed_markdown_zero_element_runs_to_the_end() {
         let out = apply("<div markdown=\"0\">\n**x**\n\nno close\n");
         assert_eq!(out, "<div markdown=\"0\">\n**x**\n<!---->\nno close\n");
@@ -1409,6 +1492,11 @@ mod tests {
             (
                 format!("<div markdown=\"1\">\n{}\n</div>\n", "<!--".repeat(n)),
                 format!("<div>\n{}\n\n\n</div>\n\n", "<!--".repeat(n)),
+            ),
+            // Past `MAX_CARRY_BYTES`, the raw blocks after the first stay in it.
+            (
+                format!("{}\n", "<div><b>x</b></div>".repeat(n)),
+                format!("{}\n", "<div><b>x</b></div>".repeat(n)),
             ),
         ];
         for (text, want) in cases {
