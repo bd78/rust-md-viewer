@@ -308,7 +308,8 @@ mod tests {
         assert!(!csp(Some("N")).contains("unsafe-eval"));
     }
 
-    /// The sources a directive allows; a missing directive falls back to `default-src`.
+    /// The sources a directive allows. A missing directive fails the test: CSP has no
+    /// `default-src` fallback for `base-uri` or `form-action`, so none is taken for any.
     fn directive(policy: &str, name: &str) -> Vec<String> {
         let find = |name: &str| {
             policy
@@ -318,6 +319,18 @@ mod tests {
                 .map(|s| s.split_whitespace().map(String::from).collect::<Vec<_>>())
         };
         find(name).unwrap_or_else(|| panic!("no {name} directive in {policy}"))
+    }
+
+    #[test]
+    #[should_panic(expected = "no base-uri directive")]
+    fn directive_does_not_take_default_src_for_base_uri() {
+        directive("default-src 'self'; form-action 'none';", "base-uri");
+    }
+
+    #[test]
+    #[should_panic(expected = "no form-action directive")]
+    fn directive_does_not_take_default_src_for_form_action() {
+        directive("default-src 'self'; base-uri 'self';", "form-action");
     }
 
     /// An unclosed `<script>` in the body creates no script element, and in the whole page the
