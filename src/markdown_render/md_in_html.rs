@@ -388,9 +388,15 @@ fn rewrite<'r>(
             // is read here; upgrade if documents use it.
             let start = i - 1;
             i += extra;
-            let (_, end, used) = element(first, lines.get(i..).unwrap_or(&[]), &tag, |n| {
-                may_close(i - 1 + n)
-            });
+            let (end, used) = match tag.as_str() {
+                "hr" => (Some((String::new(), first.to_string())), 1),
+                _ => {
+                    let (_, end, used) = element(first, lines.get(i..).unwrap_or(&[]), &tag, |n| {
+                        may_close(i - 1 + n)
+                    });
+                    (end, used)
+                }
+            };
             i += used - 1;
             let closed = end.is_some();
             let after = end.map(|(_, after)| after).unwrap_or_default();
@@ -511,12 +517,30 @@ const RAW_TAGS: &[&str] = &[
 /// A block-level tag (Python-Markdown's `block_level_elements` that have content) opening at
 /// the start of `line`: its lower-case name and the text after `>`.
 fn plain_block(line: &str) -> Option<(String, &str)> {
+    if let Some(after) = empty_block(line) {
+        return Some(("hr".to_string(), after));
+    }
     let caps = OPEN.as_ref()?.captures(line)?;
     let tag = caps.get(1)?.as_str().to_ascii_lowercase();
     let known = [BLOCK_TAGS, SPAN_TAGS, HEADING_TAGS, RAW_TAGS]
         .iter()
         .any(|tags| tags.contains(&tag.as_str()));
     known.then(|| (tag, caps.get(3).map_or("", |m| m.as_str())))
+}
+
+/// Python-Markdown's one empty block tag, `<hr>` (or `<hr/>`), at the start of `line`: the text
+/// after it. It has no end tag, so the raw block ends with it.
+fn empty_block(line: &str) -> Option<&str> {
+    let at = line.find('<').filter(|&at| at <= 3)?;
+    let bytes = line.as_bytes();
+    let named = bytes.get(..at)?.iter().all(|&b| b == b' ')
+        && bytes
+            .get(at + 1..at + 3)
+            .is_some_and(|n| n.eq_ignore_ascii_case(b"hr"))
+        && bytes
+            .get(at + 3)
+            .is_some_and(|&b| b.is_ascii_whitespace() || b == b'/' || b == b'>');
+    named.then(|| tag_end(line, at).and_then(|end| line.get(end..)))?
 }
 
 /// A tag opening with a `markdown` attribute: its name, the other attributes, the text after
@@ -1156,6 +1180,36 @@ mod tests {
                 "<div>x</div> <span>s</span>\n",
                 "<div>x</div><p><span>s</span></p>".into(),
             ),
+        ];
+        for (md, want) in cases {
+            assert_eq!(squeezed(md), want, "{md}");
+        }
+    }
+
+    #[test]
+    fn an_hr_tag_is_a_raw_block_that_ends_with_it_like_python() {
+        // Expected values are py-md-view's render_markdown output (Python-Markdown 3.11),
+        // whitespace between tags squeezed.
+        let h = r##"<h1 id="h">h<a class="headerlink" href="#h" title="Permanent link"></a></h1>"##;
+        let cases = [
+            ("<hr>\n- a\n", "<hr><ul><li>a</li></ul>".to_string()),
+            ("<hr>\npara\n", "<hr><p>para</p>".into()),
+            ("<hr />\npara\n", "<hr /><p>para</p>".into()),
+            ("<hr/>\n# h\n", format!("<hr/>{h}")),
+            ("<hr>\n#h\n", format!("<hr>{h}")),
+            ("<hr> tail\n", "<hr><p>tail</p>".into()),
+            ("para\n<hr>\nmore\n", "<p>para</p><hr><p>more</p>".into()),
+            (
+                "<hr class=\"x\">\n*a*\n",
+                "<hr class=\"x\"><p><em>a</em></p>".into(),
+            ),
+            ("<HR>\npara\n", "<HR><p>para</p>".into()),
+            (
+                "<hr title=\"a>b\">\npara\n",
+                "<hr title=\"a>b\"><p>para</p>".into(),
+            ),
+            ("<hr><p>y</p>\npara\n", "<hr><p>y</p><p>para</p>".into()),
+            ("<hr>", "<hr>".into()),
         ];
         for (md, want) in cases {
             assert_eq!(squeezed(md), want, "{md}");
