@@ -42,7 +42,7 @@ the feature-by-feature state.
 | T3.3 mermaid | done | PR #46; `--fetch-assets`, background fetch, repaint, `--no-mermaid` (PR #52) |
 | T3.4 images / SVG | done | PR #52; size and EXIF orientation not checked in the running app |
 | T4.1 tabs | done | history (PR #47), scroll (PR #48) |
-| T4.2 cache / async | done | PR #51 (cache), PR #52 (async); the first page is still rendered before the window opens |
+| T4.2 cache / async | done | PR #51 (cache), PR #52 (async); the first page renders after the window opens (PR #78) |
 | T4.3 file watching | done | PR #51 |
 | T4.4 links | done | dialogs have no parent window |
 | T4.5 sidebar | done | PR #52; a drive slower than 250 ms shows from the next page on |
@@ -330,7 +330,7 @@ fallback).
 **Tests:** port the semantics (current test covers a trivial lifecycle; its global history is wrong).
 
 ### T4.2 Document cache and async rendering
-**Status (2026-12-05):** partial (PR #51): documents cached by path, mtime, length and CSV alignment (32), folder listings by mtime (128); reload drops the entry. **Async (PR #52):** every call from the page runs in order on one call thread (as pywebview runs API calls off the UI thread), the watcher applies changes on its own thread, and the UI thread only loads URLs and runs scripts; a load older than the page shown is dropped (`newer_page`). As in Python there is no loading state: the old page stays until the new one is built. Left: the first page renders before the window opens.
+**Status (2026-12-05):** partial (PR #51): documents cached by path, mtime, length and CSV alignment (32), folder listings by mtime (128); reload drops the entry. **Async (PR #52):** every call from the page runs in order on one call thread (as pywebview runs API calls off the UI thread), the watcher applies changes on its own thread, and the UI thread only loads URLs and runs scripts; a load older than the page shown is dropped (`newer_page`). As in Python there is no loading state: the old page stays until the new one is built. Done in PR #78: the window opens first and the first page is built after it, like later pages.
 
 Cache `(canonical path, mtime, csv_align)` → payload, max 32 (evict oldest). Reload (F5/button) invalidates that path and
 keeps scroll. Tab switch never re-parses. Reading, parsing and highlighting run on a worker thread; the UI thread only
