@@ -121,7 +121,11 @@ where
                 return Err(format!("unknown option: {other}"));
             }
             other => {
-                paths.push(expand_user(other, &crate::config::home()));
+                paths.push(expand_user(
+                    other,
+                    &crate::config::home(),
+                    current_user().as_deref(),
+                ));
             }
         }
     }
@@ -148,27 +152,48 @@ where
     })
 }
 
-/// `~` and `~/rest` (or `~\rest`) relative to `home`, as Python's `Path.expanduser`; anything
-/// else, or an unknown home, is left as given.
-///
-/// shortcut: `~user` is not expanded (Python guesses a sibling of the home folder), add it if asked.
-pub fn expand_user(arg: &str, home: &Path) -> PathBuf {
+/// `~`, `~/rest` (or `~\rest`) and `~user/rest` relative to `home`, as Python's `Path.expanduser`
+/// on Windows: `~user` is the current `user`'s home, or else a sibling of the home folder named
+/// `user`, guessed only when the home folder is named after the current user. Anything else, an
+/// unknown home, or a `user` that is not one plain folder name (`..`, `a:b`) is left as given.
+pub fn expand_user(arg: &str, home: &Path, user: Option<&str>) -> PathBuf {
+    let given = || PathBuf::from(arg);
     if home.as_os_str().is_empty() {
-        return PathBuf::from(arg);
+        return given();
     }
     let Some(rest) = arg.strip_prefix('~') else {
-        return PathBuf::from(arg);
+        return given();
     };
-    if rest.is_empty() {
-        return home.to_path_buf();
+    let (name, tail) = rest
+        .split_once(['/', std::path::MAIN_SEPARATOR])
+        .unwrap_or((rest, ""));
+    let tail = tail.trim_start_matches(['/', std::path::MAIN_SEPARATOR]);
+    let join = |base: &Path| match tail {
+        "" => base.to_path_buf(),
+        _ => base.join(tail),
+    };
+    if name.is_empty() || Some(name) == user {
+        return join(home);
     }
-    match rest
-        .strip_prefix('/')
-        .or_else(|| rest.strip_prefix(std::path::MAIN_SEPARATOR))
-    {
-        Some(tail) => home.join(tail.trim_start_matches(['/', std::path::MAIN_SEPARATOR])),
-        None => PathBuf::from(arg),
+    // Python bails out (and pathlib raises) when the home folder is not named after the user.
+    let (Some(parent), Some(user)) = (home.parent(), user) else {
+        return given();
+    };
+    let plain_name = matches!(
+        Path::new(name).components().collect::<Vec<_>>()[..],
+        [std::path::Component::Normal(_)]
+    );
+    if !plain_name || home.file_name() != Some(std::ffi::OsStr::new(user)) {
+        return given();
     }
+    join(&parent.join(name))
+}
+
+/// The current user's name, as Python's `ntpath.expanduser` reads it (`USER` off Windows).
+fn current_user() -> Option<String> {
+    std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .ok()
 }
 
 /// Absolute paths (another process may open them), or the first one that does not exist: Python
@@ -306,18 +331,44 @@ mod tests {
     #[test]
     fn expands_a_leading_tilde_like_python() {
         let home = Path::new("home");
-        assert_eq!(expand_user("~", home), home);
-        assert_eq!(expand_user("~/a.md", home), home.join("a.md"));
-        assert_eq!(expand_user("~//a.md", home), home.join("a.md"));
+        let me = Some("me");
+        assert_eq!(expand_user("~", home, me), home);
+        assert_eq!(expand_user("~/a.md", home, me), home.join("a.md"));
+        assert_eq!(expand_user("~//a.md", home, me), home.join("a.md"));
         #[cfg(windows)]
-        assert_eq!(expand_user("~\\a.md", home), home.join("a.md"));
-        for kept in ["a~.md", "~a.md", "docs/~/a.md"] {
-            assert_eq!(expand_user(kept, home), PathBuf::from(kept));
+        assert_eq!(expand_user(r"~\a.md", home, me), home.join("a.md"));
+        for kept in ["a~.md", "docs/~/a.md"] {
+            assert_eq!(expand_user(kept, home, me), PathBuf::from(kept));
         }
         assert_eq!(
-            expand_user("~/a.md", Path::new("")),
+            expand_user("~/a.md", Path::new(""), me),
             PathBuf::from("~/a.md")
         );
+    }
+
+    #[test]
+    fn expands_tilde_user_to_a_sibling_of_the_home_folder_like_python() {
+        // Python 3.12 on Windows with USERPROFILE=C:\Users\me and USERNAME=me.
+        let home = Path::new("Users").join("me");
+        let users = Path::new("Users");
+        let me = Some("me");
+        assert_eq!(expand_user("~bob", &home, me), users.join("bob"));
+        assert_eq!(
+            expand_user("~bob/a.md", &home, me),
+            users.join("bob").join("a.md")
+        );
+        assert_eq!(expand_user("~a.md", &home, me), users.join("a.md"));
+        assert_eq!(expand_user("~me/x", &home, me), home.join("x"));
+        // Python gives up when the home folder is not named after the user (pathlib then
+        // raises); a name that is not one plain folder name never leaves the parent folder.
+        assert_eq!(
+            expand_user("~bob", &home, Some("other")),
+            PathBuf::from("~bob")
+        );
+        assert_eq!(expand_user("~bob", &home, None), PathBuf::from("~bob"));
+        for kept in ["~..", "~../x", "~.", "~a:b"] {
+            assert_eq!(expand_user(kept, &home, me), PathBuf::from(kept), "{kept}");
+        }
     }
 
     #[test]

@@ -48,7 +48,7 @@ the feature-by-feature state.
 | T4.5 sidebar | done | PR #52; a drive slower than 250 ms shows from the next page on |
 | T4.6 dialogs / window | done | dialogs have no parent window |
 | T5 JS features | done | PR #52: browser accelerator keys off unless `--debug`; shortcuts checked against the README; full check in T7.1 |
-| T6.1 CLI | partial | `~user` not expanded |
+| T6.1 CLI | done | `~user` (PR #82) |
 | T6.2 single instance | done | PR #51 |
 | T6.3 associations | done | PR #51; Explorer notify not done (needs `unsafe`, forbidden by the house rules; not in scope); icon and version resource via `build.rs` (PR #52) |
 | T6.4 prefs | done | |
@@ -413,7 +413,7 @@ so the verifier knows what to check in T7.1; none of it needs Rust except where 
 ## 6. Process-level features
 
 ### T6.1 CLI (`cli.py`) — extend `cli.rs`
-**Status (2026-12-05):** partial. Parsing works (also `--zoom=F`), as do style, font, zoom, `--debug`, `--register`/`--unregister` (T6.3), `--new-window` (T6.2), `--no-watch` (T4.3) and "no such file" + exit 1 (now checked before the hand-off, so a missing file never opens a window), `~` expansion and `--help` with every option and the shortcuts (PR #52). `--fetch-assets [--force]` and `--no-mermaid` work (T3.3, PR #52). Missing: `~user`.
+**Status (2026-12-07):** done. Parsing works (also `--zoom=F`), as do style, font, zoom, `--debug`, `--register`/`--unregister` (T6.3), `--new-window` (T6.2), `--no-watch` (T4.3) and "no such file" + exit 1 (now checked before the hand-off, so a missing file never opens a window), `~` expansion and `--help` with every option and the shortcuts (PR #52). `--fetch-assets [--force]` and `--no-mermaid` work (T3.3, PR #52). Done: `~user` is a sibling of the home folder named `user`, as Python guesses on Windows, only when the home folder is named after the current user; a name such as `..` or `a:b` is left as given (PR #82).
 
 Options: `file...`; `--zoom F`; mutually exclusive `--style {light,dark,github,github-ext}` | `--dark` | `--light` |
 `--github` | `--github-ext` (conflict → usage error, exit 2); `--font {system,sans,serif,mono}`; `--no-watch`;

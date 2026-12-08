@@ -51,6 +51,6 @@ the side-by-side comparison of T7.1 is not done yet.
 
 ## Process and platform
 
-- Command line (files, ~--style~ and its short forms, ~--font~, ~--zoom~ and ~--zoom=F~, ~--debug~, ~--version~, ~--new-window~, ~--no-watch~, "no such file" exit 1 before anything opens, ~--help~ with every option and the shortcuts, ~~~ expanded): partial (PR #45, PR #52): ~~user~ is not expanded
+- Command line (files, ~--style~ and its short forms, ~--font~, ~--zoom~ and ~--zoom=F~, ~--debug~, ~--version~, ~--new-window~, ~--no-watch~, "no such file" exit 1 before anything opens, ~--help~ with every option and the shortcuts, ~~~ and ~~user~ expanded, ~~user~ as a sibling of the home folder like Python on Windows): done (PR #45, PR #52, PR #82)
 - File associations on Windows (~--register~/~--unregister~: HKCU ProgIDs, extension defaults, ~OpenWithProgids~, right-click verb for documents and images, image defaults left alone, unregister resets only our defaults): done (PR #51); Explorer is not notified (~SHChangeNotify~ needs ~unsafe~), so a sign-out may be needed; the executable carries the icon and a version resource (PR #52)
 - Window host (wry/tao, WebView2 on Windows, style background, 1100×820, devtools with ~--debug~, no console window in release): done (PR #35, #36, #37, PR #52): window icon, web data in ~<data dir>/WebView2~ with private mode (pywebview's default), context menu only with ~--debug~, and a failed web view names the WebView2 runtime with its download link
