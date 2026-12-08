@@ -653,10 +653,10 @@ Recorded when #52 merged. Each is a finding from the CodeRabbit CLI review that 
 - [x] Heading class order (`{: .first class=replace .last }`): `class=` now replaces the classes before it and later `.x` append, as Python-Markdown does (`attr_list.rs`, `block`).
 
 ### Tests and docs
-- [ ] The hostile-document test accepts an unclosed `<script>` verbatim and does not check that `window.__MDV__` still initialises (`src/security.rs`).
-- [ ] The `directive` test helper falls back to `default-src` for `base-uri` and `form-action`.
-- [ ] Two Windows drive-probe test races (`src/sidebar.rs`); the deduplication test does not prove deduplication.
-- [ ] README limitations are out of date against PARITY.md.
+- [x] The hostile-document test accepts an unclosed `<script>` verbatim and does not check that `window.__MDV__` still initialises (`src/security.rs`). Done in commit `61909a7`: unclosed-script variants are built into a whole page, and the first script must be the nonced `window.__MDV__` initialiser, after the content.
+- [x] The `directive` test helper falls back to `default-src` for `base-uri` and `form-action`. Done in commit `7a41913`: the fallback was already gone (`0734d90`); the stale comment is fixed and two `should_panic` tests pin it.
+- [x] Two Windows drive-probe test races (`src/sidebar.rs`); the deduplication test does not prove deduplication. Done in commit `ed753d9`: blocked probes are released through a channel and the receiver is drained until it closes; the dedup test anchors at the drive root.
+- [x] README limitations are out of date against PARITY.md. Done in commit `56a410f`.
 
 ### Open questions
 - [ ] `.svgz` gzip header allocation (`src/documents.rs`): `read_capped` bounds the bytes read; flate2's header handling is not checked.
