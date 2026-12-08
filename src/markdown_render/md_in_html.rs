@@ -4,12 +4,18 @@
 //!
 //! The content of an element with `markdown="0"` stays raw HTML, nested elements included.
 //!
-//! shortcut: span mode (`markdown="span"`, or `markdown="1"` on `p`, `li`, `td`, headings…)
-//! and opening tags split over several lines are left as they are; upgrade if documents use them.
+//! Span mode (`markdown="span"`, or `markdown="1"` on `p`, `li`, `td`…): the content is inline
+//! Markdown, rendered here, and the element stays one raw HTML block.
+//!
+//! shortcut: span content pulldown-cmark does not read as one paragraph (a blank line, a `#` or
+//! `-` line), an unclosed span element, span-mode headings and opening tags split over several
+//! lines are left as they are; upgrade if documents use them.
 
-use super::{closes_fence, opens_fence, MAX_ADMONITION_DEPTH};
+use super::{closes_fence, opens_fence, render_inline, Abbreviations, MAX_ADMONITION_DEPTH};
+use pulldown_cmark::{Parser, RefDefs};
 use regex::Regex;
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -35,6 +41,20 @@ const BLOCK_TAGS: &[&str] = &[
     "section",
 ];
 
+/// md_in_html's span tags: `markdown="1"` reads their content as inline Markdown. Its `h1`…`h6`
+/// are left out: Python-Markdown gives them an id and a permalink, which raw HTML would lose.
+const SPAN_TAGS: &[&str] = &[
+    "address", "dd", "dt", "legend", "li", "p", "summary", "td", "th",
+];
+
+/// How an element's content is read.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Block,
+    Span,
+    Raw,
+}
+
 /// An opening tag at the start of a line: name, attributes, and what follows `>`.
 static OPEN: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r#"^ {0,3}<([A-Za-z][A-Za-z0-9]*)((?:\s+[^\s>"'=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>"']+))?)*)\s*>(.*)$"#).ok()
@@ -51,11 +71,18 @@ pub(super) fn apply(text: &str) -> Cow<'_, str> {
     }
     let lines: Vec<&str> = text.lines().collect();
     let mut out = String::with_capacity(text.len() + 16);
-    rewrite(&lines, 0, &mut out);
+    // Span content's reference links use the document's definitions, read once if needed.
+    let parsed = OnceCell::new();
+    let refs = || {
+        parsed
+            .get_or_init(|| Parser::new_ext(text, super::options()))
+            .reference_definitions()
+    };
+    rewrite(&lines, 0, &refs, &mut out);
     Cow::Owned(out)
 }
 
-fn rewrite(lines: &[&str], depth: usize, out: &mut String) {
+fn rewrite<'r>(lines: &[&str], depth: usize, refs: &dyn Fn() -> &'r RefDefs<'r>, out: &mut String) {
     let mut fence: Option<(char, usize)> = None;
     // The last line with a `-->`: a comment opened on a line can close only on a later one.
     let last_close = lines.iter().rposition(|l| l.contains("-->"));
@@ -80,31 +107,46 @@ fn rewrite(lines: &[&str], depth: usize, out: &mut String) {
             }
         } else if let Some(open) = opens_fence(line) {
             fence = Some(open);
-        } else if let Some((tag, attrs, first, raw)) =
+        } else if let Some((tag, attrs, first, mode)) =
             element_open(line).filter(|_| depth < MAX_ADMONITION_DEPTH)
         {
             let (inner, end, used) = element(first, lines.get(i..).unwrap_or(&[]), &tag, |n| {
                 may_close(i - 1 + n)
             });
+            let span = match mode {
+                Mode::Span => match end.as_ref().and_then(|_| span_content(&inner, refs())) {
+                    Some(html) => Some(html),
+                    // Not read as inline Markdown: the line stays as written.
+                    None => {
+                        out.push_str(line);
+                        out.push('\n');
+                        in_comment = opens_comment(line, may_close(i - 1));
+                        continue;
+                    }
+                },
+                _ => None,
+            };
             i += used - 1;
             let after = end.as_ref().map(|(_, after)| after.as_str());
-            if raw {
+            if mode != Mode::Block {
                 // `markdown="0"`: the element stays raw HTML. Its blank lines become empty
                 // comments so pulldown-cmark reads it as one HTML block, and when it starts
                 // that block (not inside an enclosing raw one), a blank line after its end tag
-                // ends it. Python keeps the attribute at the top level only.
+                // ends it. Python keeps the attribute at the top level only. A span-mode
+                // element is written the same way, its content rendered and the attribute gone.
                 let starts_block = out
                     .strip_suffix('\n')
                     .is_none_or(|o| o.rsplit('\n').next().is_none_or(|l| l.trim().is_empty()));
                 let open = match depth {
-                    0 => line
+                    0 if span.is_none() => line
                         .get(..line.len().saturating_sub(first.len()))
                         .unwrap_or(line)
                         .to_string(),
                     _ => format!("<{tag}{attrs}>"),
                 };
                 let end_tag = end.as_ref().map_or("", |(tag, _)| tag.as_str());
-                let whole = format!("{open}{}{end_tag}", inner.join("\n"));
+                let content = span.unwrap_or_else(|| inner.join("\n"));
+                let whole = format!("{open}{content}{end_tag}");
                 for raw_line in whole.lines() {
                     out.push_str(if raw_line.trim().is_empty() {
                         "<!---->"
@@ -119,7 +161,7 @@ fn rewrite(lines: &[&str], depth: usize, out: &mut String) {
             } else {
                 let inner: Vec<&str> = inner.iter().map(String::as_str).collect();
                 out.push_str(&format!("<{tag}{attrs}>\n\n"));
-                rewrite(&inner, depth + 1, out);
+                rewrite(&inner, depth + 1, refs, out);
                 // A blank line ends the raw HTML block, so the Markdown after it is not part of it.
                 out.push_str(&format!("\n</{tag}>\n\n"));
             }
@@ -190,12 +232,12 @@ fn opens_comment_from(line: &str, from: usize, may_close: bool) -> bool {
     false
 }
 
-/// A block-level tag opening at the start of `line`: its lower-case name, its attributes, and
-/// the text after `>`.
+/// A block or span tag opening at the start of `line`: its lower-case name, its attributes,
+/// and the text after `>`.
 fn block_tag(line: &str) -> Option<(String, &str, &str)> {
     let caps = OPEN.as_ref()?.captures(line)?;
     let tag = caps.get(1)?.as_str().to_ascii_lowercase();
-    if !BLOCK_TAGS.contains(&tag.as_str()) {
+    if !BLOCK_TAGS.contains(&tag.as_str()) && !SPAN_TAGS.contains(&tag.as_str()) {
         return None;
     }
     Some((
@@ -205,19 +247,44 @@ fn block_tag(line: &str) -> Option<(String, &str, &str)> {
     ))
 }
 
-/// A block tag opening with `markdown="1"` or `"block"` (block mode), or `"0"` (raw): its
-/// name, the other attributes, the text after `>`, and whether it is raw.
-fn element_open(line: &str) -> Option<(String, String, &str, bool)> {
+/// A tag opening with a `markdown` attribute: its name, the other attributes, the text after
+/// `>`, and how its content is read. As md_in_html's `get_state`: `1` is block mode on a block
+/// tag and span mode on a span tag, `block` and `span` apply to both; a span tag reads
+/// `block` and `0` only on `address`, as before span mode.
+fn element_open(line: &str) -> Option<(String, String, &str, Mode)> {
     let (tag, attrs, rest) = block_tag(line)?;
     let (found, value) = markdown_attr(attrs)?;
-    let raw = value == "0";
-    // py-md-view reads `1` as span mode on `address`; only `block` makes it block content.
-    let block = value == "block" || (value == "1" && tag != "address");
-    if !block && !raw {
+    let span_tag = SPAN_TAGS.contains(&tag.as_str());
+    let mode = match value {
+        "span" => Mode::Span,
+        "1" if span_tag => Mode::Span,
+        "1" => Mode::Block,
+        "block" if !span_tag || tag == "address" => Mode::Block,
+        "0" if !span_tag || tag == "address" => Mode::Raw,
+        _ => return None,
+    };
+    let kept = format!("{}{}", attrs.get(..found.start)?, attrs.get(found.end..)?);
+    Some((tag, kept.trim_end().to_string(), rest, mode))
+}
+
+/// A span-mode element's content lines as inline Markdown, with the whitespace around it kept,
+/// as Python-Markdown does; `None` when it has a blank line or pulldown-cmark reads it as more
+/// than one paragraph.
+fn span_content(inner: &[String], refs: &RefDefs) -> Option<String> {
+    let interior = inner.get(1..inner.len().saturating_sub(1)).unwrap_or(&[]);
+    if interior.iter().any(|l| l.trim().is_empty()) {
         return None;
     }
-    let kept = format!("{}{}", attrs.get(..found.start)?, attrs.get(found.end..)?);
-    Some((tag, kept.trim_end().to_string(), rest, raw))
+    let content = inner.join("\n");
+    let text = content.trim();
+    if text.is_empty() {
+        return Some(content);
+    }
+    let start = content.len() - content.trim_start().len();
+    let html = render_inline(text, &Abbreviations::default(), refs)?;
+    let lead = content.get(..start)?;
+    let trail = content.get(start + text.len()..)?;
+    Some(format!("{lead}{}{trail}", html.trim_end()))
 }
 
 /// The content of the element whose opening tag ends with `first`, read from `first` then
@@ -534,6 +601,84 @@ mod tests {
     #[test]
     fn address_with_markdown_one_stays_span_mode() {
         let text = "<address markdown=\"1\">\n# Contact\n</address>\n";
+        assert_eq!(apply(text), text);
+    }
+
+    // Span mode: each expected value is py-md-view's `render_markdown` output.
+    use super::super::render_markdown;
+
+    #[test]
+    fn markdown_span_on_p_reads_its_content_as_inline_markdown() {
+        assert_eq!(
+            render_markdown("<p markdown=\"span\">*a*</p>\n"),
+            "<p><em>a</em></p>\n"
+        );
+        assert_eq!(
+            render_markdown("<p class=\"x\" markdown=\"span\">*a* and **b**</p>\nafter\n"),
+            "<p class=\"x\"><em>a</em> and <strong>b</strong></p>\n<p>after</p>\n"
+        );
+        assert_eq!(
+            render_markdown("<p markdown=\"span\">[x][r]</p>\n\n[r]: http://e\n"),
+            "<p><a href=\"http://e\">x</a></p>\n"
+        );
+    }
+
+    #[test]
+    fn markdown_one_on_a_span_tag_is_span_mode() {
+        assert_eq!(
+            render_markdown("<p markdown=\"1\">*a*</p>\n"),
+            "<p><em>a</em></p>\n"
+        );
+        assert_eq!(
+            render_markdown("<li markdown=\"1\">*a*</li>\n"),
+            "<li><em>a</em></li>\n"
+        );
+        assert_eq!(
+            render_markdown("<td markdown>*a*</td>\n"),
+            "<td><em>a</em></td>\n"
+        );
+        assert_eq!(
+            render_markdown("<div markdown=\"1\">\n<p markdown=\"1\">*a*</p>\n</div>\n"),
+            "<div>\n<p><em>a</em></p>\n</div>\n"
+        );
+    }
+
+    #[test]
+    fn markdown_span_on_a_block_tag_keeps_its_lines() {
+        assert_eq!(
+            render_markdown("<div markdown=\"span\">*a*</div>\n"),
+            "<div><em>a</em></div>\n"
+        );
+        assert_eq!(
+            render_markdown("<div markdown=\"span\">\n*a*\nline two\n</div>\n"),
+            "<div>\n<em>a</em>\nline two\n</div>\n"
+        );
+    }
+
+    #[test]
+    fn span_content_with_a_code_span_or_an_unclosed_tag_is_as_python() {
+        assert_eq!(
+            render_markdown("<p markdown=\"span\">`*a* <b>`</p>\n"),
+            "<p><code>*a* &lt;b&gt;</code></p>\n"
+        );
+        assert_eq!(
+            render_markdown("<p markdown=\"1\">*a* <b>x</p>\n\nnext *b*\n"),
+            "<p><em>a</em> <b>x</p>\n<p>next <em>b</em></p>\n"
+        );
+        // The end tag in the code span ends the element, as in Python.
+        assert_eq!(
+            render_markdown("<dd markdown=\"1\">*a* `</dd>` b</dd>\n"),
+            "<dd><em>a</em> `</dd>\n<p>` b</dd></p>\n"
+        );
+    }
+
+    #[test]
+    fn span_content_of_several_blocks_is_not_rendered_inline() {
+        let parser = pulldown_cmark::Parser::new("");
+        let none = super::super::Abbreviations::default();
+        let refs = parser.reference_definitions();
+        assert_eq!(super::super::render_inline("a\n# h\nb", &none, refs), None);
+        let text = "<p markdown=\"1\">\na\n# h\nb\n</p>\n";
         assert_eq!(apply(text), text);
     }
 

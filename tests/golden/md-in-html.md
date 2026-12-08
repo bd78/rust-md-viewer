@@ -16,3 +16,11 @@ Nested **blocks**.
 <div>
 *Without the attribute the content stays raw.*
 </div>
+
+<p class="note" markdown="span">A *span* with `<code>` and a [link][ref].</p>
+
+<div markdown="span">
+Inline *only*, **here**.
+</div>
+
+[ref]: https://example.com
