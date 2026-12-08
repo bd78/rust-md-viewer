@@ -50,9 +50,9 @@ the feature-by-feature state.
 | T5 JS features | done | PR #52: browser accelerator keys off unless `--debug`; shortcuts checked against the README; full check in T7.1 |
 | T6.1 CLI | partial | `~user` not expanded |
 | T6.2 single instance | done | PR #51 |
-| T6.3 associations | done | PR #51; no Explorer notify (needs `unsafe`); icon and version resource via `build.rs` (PR #52) |
+| T6.3 associations | done | PR #51; Explorer notify not done (needs `unsafe`, forbidden by the house rules; not in scope); icon and version resource via `build.rs` (PR #52) |
 | T6.4 prefs | done | |
-| T7 verification, docs, release | partial | T7.3 done (PR #51); T7.2 robustness tests done, performance not measured; T7.1, T7.4 not started |
+| T7 verification, docs, release | partial | T7.3 done (PR #51); T7.2 robustness tests done, performance not measured; T7.1 accepted by the person (no side-by-side run needed); T7.4 release tested by the person and accepted |
 
 Dead code: none known. `tabs.rs`, `watcher.rs`, `instance.rs`, `association.rs` and `assets.rs` are wired;
 `links::classify_href`, `security::validate_readonly_content`, the TOC builder and the `image` crate were deleted
@@ -449,6 +449,8 @@ system`, zoom `args.zoom || prefs.zoom || 1.0` clamped) → resolve paths (`~` e
 **Tests:** port `test_single_instance.py` (token, ok/empty/denied, stale record, lock contention), loopback only.
 
 ### T6.3 Windows file associations (`windows_assoc.py`) — rewrite `association.rs`
+**Not possible under the house rules (2026-12-08):** the Explorer notify after registration (`SHChangeNotify`) needs `unsafe`, which AGENTS.md forbids, so it is not done. The output says a sign-out or Explorer restart may be needed. It is out of scope unless the house rules change.
+
 **Status (2026-12-05):** done (PR #51): `winreg` behind a trait with an in-memory fake in tests; ProgIDs, extension defaults, `OpenWithProgids`, right-click verbs, unregister resets only our defaults. Not done: Explorer notify (`SHChangeNotify` needs `unsafe`; the output says a sign-out may be needed). The icon and version resource are embedded by `build.rs` (`winresource`, PR #52).
 
 HKCU only, no admin. Behaviour (read the file above; it is short):
@@ -485,7 +487,7 @@ Same file as Python (`%LOCALAPPDATA%\md-view\prefs.json`, XDG/macOS equivalents)
 ## 7. Verification, polish, release
 
 ### T7.1 Side-by-side visual parity (do it, attach evidence in the PR)
-**Status (2026-12-04):** not done.
+**Status (2026-12-08):** accepted by the person; no side-by-side run is required.
 
 With the page identical, differences should be only the engine. Run Python
 `E:\dev\perso\py-md-view\.venv\Scripts\python.exe md-view.py <file> --new-window --style <s>` and Rust
@@ -497,6 +499,8 @@ def-list document, 5 000-row aligned CSV. Any layout/colour difference is a bug 
 tolerance. Keep screenshots out of the repo.
 
 ### T7.2 Performance and robustness
+**Decision (2026-12-08):** accepted by the person without a performance measurement.
+
 **Status (2026-12-05):** robustness done (`tests/robustness.rs`: empty, invalid UTF-8, binary, BOMs, 10 MB single line,
 10 000-deep quote/list/HTML/emphasis/links, indented nesting up to the 5 MB read cap, 1 000 000 markers, tabs, odd file
 names, folder/missing/deleted/dangling paths, malformed IPC); no panic or unbounded growth found. Performance (first
@@ -518,7 +522,7 @@ for every asset/icon/syntax/theme; delete the dead modules listed under Status t
 `graphify-out/` out of git (`.gitignore`).
 
 ### T7.4 Release (ask the person before publishing — rule 10)
-**Status (2026-12-04):** not done. CI builds a Windows `.exe` artifact (PR #37) without static CRT; the icon and version resource are now embedded by `build.rs`.
+**Status (2026-12-08):** the person tested the release and accepted it. CI builds a Windows `.exe` artifact (PR #37) without static CRT; the icon and version resource are now embedded by `build.rs`.
 
 `cargo build --release` → single `md-view.exe` (static CRT `-C target-feature=+crt-static`, embedded icon + version
 resource, `windows_subsystem` per T6.1), tested on a clean Windows machine **without** extra runtimes; macOS/Linux build
