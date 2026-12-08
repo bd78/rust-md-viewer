@@ -208,7 +208,7 @@ which breaks `[x](#mermaid-inline)` — fix. (Anchor scrolling itself is JS.)
 **Tests:** one fixture per language above produces ≥1 token span; unlabeled block has none; `<`/`&` always escaped.
 
 ### T2.4 Tables, lists, quotes, inline
-**Status (2026-12-05):** partly verified: golden files `inline`, `tables` and `code-plain` (PR #51) match py-md-view except table `style` semicolons and `&quot;` in code. Nested-list indentation now follows Python-Markdown (PR #52, `lists.rs`, golden file `lists`); the remaining list differences (paragraph interruption, bullet or type change, `1)`, per-item looseness, fences in items) are listed in PARITY.md.
+**Status (2026-12-05):** partly verified: golden files `inline`, `tables` and `code-plain` (PR #51) match py-md-view except table `style` semicolons and `&quot;` in code, which are kept on purpose (decided 2026-12-08). Nested-list indentation now follows Python-Markdown (PR #52, `lists.rs`, golden file `lists`); the remaining list differences (paragraph interruption, bullet or type change, `1)`, per-item looseness) are listed in PARITY.md. Fenced code in a list item stays a code block (Python-Markdown gives an inline code span): accepted (decided 2026-12-08).
 
 Match Python-Markdown's markup: `<table><thead><tr><th>…`, column alignment, `sane_lists` (a list type change starts a
 new list; no lazy renumbering surprises), nested lists via 4-space indent rules (Python-Markdown requires **4 spaces**
