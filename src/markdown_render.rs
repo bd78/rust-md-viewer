@@ -1889,6 +1889,23 @@ mod tests {
     }
 
     #[test]
+    fn a_tight_item_holding_the_footnote_marker_with_more_is_replaced_like_python() {
+        let section = "<div class=\"footnote\">\n<hr />\n<ol>\n<li id=\"fn:a\">\n<p>note&#160;<a class=\"footnote-backref\" href=\"#fnref:a\" title=\"Jump back to footnote 1 in the text\">&#8617;</a></p>\n</li>\n</ol>\n</div>";
+        let reference =
+            "<p>A<sup id=\"fnref:a\"><a class=\"footnote-ref\" href=\"#fn:a\">1</a></sup></p>";
+        // py-md-view output: footnotes.py replaces the `<li>` whose text holds the marker,
+        // with its other text and its nested list.
+        assert_renders_like(
+            "- foo ///Footnotes Go Here///\n\nA[^a]\n\n[^a]: note\n",
+            &format!("<ul>{section}</ul>{reference}"),
+        );
+        assert_renders_like(
+            "- ///Footnotes Go Here///\n    - nested\n- other\n\nA[^a]\n\n[^a]: note\n",
+            &format!("<ul>{section}<li>other</li></ul>{reference}"),
+        );
+    }
+
+    #[test]
     fn an_attribute_list_name_on_an_image_is_renamed_like_a_raw_one() {
         let body = render_markdown("![Logo](logo.png){name=preview}");
         assert!(body.contains("data-mdv-name=\"preview\""), "{body}");

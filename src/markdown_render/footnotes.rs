@@ -97,25 +97,63 @@ pub(super) fn apply(events: Vec<Event<'_>>) -> Vec<Event<'_>> {
     place_section(out, tail)
 }
 
-/// The section replaces a paragraph, or a tight list item, holding only
-/// `///Footnotes Go Here///`, else ends the document. footnotes.py replaces the element whose
-/// text holds the marker, so a tight item goes and the section sits straight in the list.
+const MARKER: &str = "///Footnotes Go Here///";
+
+/// The section replaces a paragraph holding only `///Footnotes Go Here///`, or a whole tight
+/// list item whose leading text holds it, else ends the document. footnotes.py replaces the
+/// element whose own text holds the marker, so a tight item goes with its other text and
+/// nested lists, and the section sits straight in the list.
 fn place_section<'a>(mut out: Vec<Event<'a>>, tail: Vec<Event<'a>>) -> Vec<Event<'a>> {
-    let marker = out.windows(3).position(|w| {
-        matches!(
-            w,
-            [Event::Start(Tag::Paragraph), Event::Text(t), Event::End(TagEnd::Paragraph)]
-                | [Event::Start(Tag::Item), Event::Text(t), Event::End(TagEnd::Item)]
-                if t.as_ref() == "///Footnotes Go Here///"
+    let found = out.iter().enumerate().find_map(|(at, event)| match event {
+        Event::Start(Tag::Paragraph) => matches!(
+            out.get(at + 1..at + 3),
+            Some([Event::Text(t), Event::End(TagEnd::Paragraph)]) if t.as_ref() == MARKER
         )
+        .then_some(at..at + 3),
+        Event::Start(Tag::Item) if item_text_holds_marker(out.get(at + 1..)?) => {
+            item_end(&out, at).map(|end| at..end + 1)
+        }
+        _ => None,
     });
-    match marker {
-        Some(at) => {
-            out.splice(at..at + 3, tail);
+    match found {
+        Some(range) => {
+            out.splice(range, tail);
         }
         None => out.extend(tail),
     }
     out
+}
+
+/// Whether the text an item starts with (its ElementTree `.text`, before any child element)
+/// holds the marker.
+fn item_text_holds_marker(events: &[Event<'_>]) -> bool {
+    let mut text = String::new();
+    for event in events {
+        match event {
+            Event::Text(t) => text.push_str(t),
+            Event::SoftBreak => text.push('\n'),
+            _ => break,
+        }
+    }
+    text.contains(MARKER)
+}
+
+/// The index of the `End(Item)` closing the item that starts at `start`.
+fn item_end(events: &[Event<'_>], start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (at, event) in events.iter().enumerate().skip(start) {
+        match event {
+            Event::Start(Tag::Item) => depth += 1,
+            Event::End(TagEnd::Item) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Replaces each reference to a defined footnote with its `<sup>`, counting references per
