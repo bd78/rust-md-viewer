@@ -86,6 +86,7 @@ pub fn render_markdown(text: &str) -> String {
     };
     let text = text.as_ref();
     let text = lists::python_indents(text);
+    let text = setext_paragraphs(text.as_ref());
     let text = text.as_ref();
 
     let mut parsed: Vec<Event> = Parser::new_ext(text, options).collect();
@@ -548,6 +549,52 @@ fn hash_headings(text: &str) -> std::borrow::Cow<'_, str> {
         if let Some(before) = text.get(copied..at) {
             out.push_str(before);
             out.push(' ');
+            copied = at;
+        }
+    }
+    out.push_str(text.get(copied..).unwrap_or_default());
+    std::borrow::Cow::Owned(out)
+}
+
+/// Python-Markdown's setext heading is one line of text and its underline; under a paragraph of
+/// several lines, `---` (three or more) is a thematic break after it and any other underline is
+/// text in it. pulldown-cmark makes a heading of the whole paragraph, so such an underline is
+/// rewritten: `***` for the break, which may end a paragraph, else escaped as `\===`.
+fn setext_paragraphs(text: &str) -> std::borrow::Cow<'_, str> {
+    let underline = |line: &str| {
+        let rest = line.trim_start_matches([' ', '\t', '>']).trim_end();
+        !rest.is_empty() && (rest.bytes().all(|b| b == b'=') || rest.bytes().all(|b| b == b'-'))
+    };
+    if !text.lines().any(underline) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut copied = 0;
+    for (event, range) in Parser::new_ext(text, options()).into_offset_iter() {
+        let Event::Start(Tag::Heading { .. }) = event else {
+            continue;
+        };
+        let Some(block) = text.get(range.clone()) else {
+            continue;
+        };
+        let block = block.trim_end_matches(['\r', '\n']);
+        // An ATX heading or a one-line setext heading has at most one line break.
+        let Some((head, line)) = block.rsplit_once('\n').filter(|(h, _)| h.contains('\n')) else {
+            continue;
+        };
+        let at = range.start + head.len() + 1 + line.len()
+            - line.trim_start_matches([' ', '\t', '>']).len();
+        let run = text.get(at..).unwrap_or_default();
+        let dashes = run.bytes().take_while(|&b| b == b'-').count();
+        let (Some(before), true) = (text.get(copied..at), underline(line)) else {
+            continue;
+        };
+        out.push_str(before);
+        if dashes >= 3 {
+            out.extend(std::iter::repeat_n('*', dashes));
+            copied = at + dashes;
+        } else {
+            out.push('\\');
             copied = at;
         }
     }
@@ -2084,6 +2131,30 @@ Content
                 "<ul><li>item</li></ul>{}<div class=\"codehilite\"><pre><span></span><code>!!! note\n    body\n</code></pre></div>",
                 h("h1", "heading", "Heading")
             ),
+        );
+    }
+
+    #[test]
+    fn a_multi_line_setext_heading_is_a_paragraph_like_python() {
+        // Expected values are py-md-view's render_markdown output.
+        assert_renders("a\nb\n===\n", "<p>a\nb\n===</p>");
+        assert_renders("a\nb\n=\n", "<p>a\nb\n=</p>");
+        assert_renders("a\nb\n--\n", "<p>a\nb\n--</p>");
+        assert_renders("a\nb\n---\n", "<p>a\nb</p>\n<hr />");
+        assert_renders("a\nb\n---  \n", "<p>a\nb</p>\n<hr />");
+        assert_renders("a\nb\n===\nc\n", "<p>a\nb\n===\nc</p>");
+        assert_renders(
+            "> a\n> b\n> ===\n",
+            "<blockquote>\n<p>a\nb\n===</p>\n</blockquote>",
+        );
+        assert_renders(
+            "> a\n> b\n> ---\n",
+            "<blockquote>\n<p>a\nb</p>\n<hr />\n</blockquote>",
+        );
+        // One line of text is still a heading.
+        assert_renders(
+            "a\n===\nb\n",
+            "<h1 id=\"a\">a<a class=\"headerlink\" href=\"#a\" title=\"Permanent link\"></a></h1>\n<p>b</p>",
         );
     }
 
