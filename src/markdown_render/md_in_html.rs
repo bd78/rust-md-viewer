@@ -459,7 +459,11 @@ fn rewrite<'r>(
                 out.push('\n');
                 budget -= after.len();
                 carry = Some(after);
-            } else if closed
+                continue;
+            }
+            // Text left after the end tag may open a comment that runs on.
+            in_comment = opens_comment(&after, may_close(i - 1));
+            if closed
                 && after.trim().is_empty()
                 && lines.get(i).is_some_and(|l| !l.trim().is_empty())
             {
@@ -1332,6 +1336,15 @@ mod tests {
         for (md, want) in cases {
             assert_eq!(render(md).trim_end(), want, "{md}");
         }
+    }
+
+    #[test]
+    fn a_comment_opened_after_an_end_tag_past_the_carry_budget_hides_later_tags() {
+        // Past `MAX_CARRY_BYTES` the text after the end tag stays on its line, and a comment
+        // it opens still covers the next lines, as before the text was carried.
+        let filler = "a".repeat(super::MAX_CARRY_BYTES + 1);
+        let text = format!("<div>x</div> {filler} <!--\n<div markdown=\"1\">\n*y*\n</div>\n-->\n");
+        assert!(apply(&text).contains("<div markdown=\"1\">"));
     }
 
     #[test]
