@@ -8,8 +8,9 @@
 //! Markdown, rendered here, and the element stays one raw HTML block.
 //!
 //! shortcut: span content pulldown-cmark does not read as one paragraph (a blank line, a `#` or
-//! `-` line), an unclosed span element, span-mode headings and opening tags split over several
-//! lines are left as they are; upgrade if documents use them.
+//! `-` line), an unclosed span element and span-mode headings are left as they are, and a
+//! Markdown list straight inside a block-mode `<ul>`/`<ol>` nests a new list where Python-Markdown
+//! adds its items to the element; upgrade if documents use them.
 
 use super::{closes_fence, opens_fence, render_inline, Abbreviations, MAX_ADMONITION_DEPTH};
 use pulldown_cmark::{Parser, RefDefs};
@@ -21,24 +22,45 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::LazyLock;
 
-/// md_in_html's block-level tags that take block content (not its span or raw tags).
+/// md_in_html's `block_tags` (Python-Markdown 3.11): block-level tags that take block content
+/// with `markdown="1"`; not its span, raw or empty tags.
 const BLOCK_TAGS: &[&str] = &[
-    "address",
     "article",
     "aside",
     "blockquote",
+    "body",
+    "center",
+    "colgroup",
     "details",
     "div",
+    "dl",
     "fieldset",
     "figcaption",
     "figure",
     "footer",
     "form",
+    "group",
     "header",
     "hgroup",
+    "html",
+    "iframe",
     "main",
+    "map",
+    "menu",
     "nav",
+    "noscript",
+    "object",
+    "ol",
+    "output",
+    "progress",
     "section",
+    "table",
+    "tbody",
+    "tfoot",
+    "thead",
+    "tr",
+    "ul",
+    "video",
 ];
 
 /// md_in_html's span tags: `markdown="1"` reads their content as inline Markdown. Its `h1`…`h6`
@@ -92,6 +114,10 @@ fn rewrite<'r>(lines: &[&str], depth: usize, refs: &dyn Fn() -> &'r RefDefs<'r>,
     let mut i = 0;
     while let Some(&line) = lines.get(i) {
         i += 1;
+        let joined = split_open_tag(line, lines.get(i..).unwrap_or(&[]));
+        let (tag_line, extra) = joined
+            .as_ref()
+            .map_or((line, 0), |(text, n)| (text.as_str(), *n));
         if in_comment {
             // A comment's text is not a fence, nor a tag; after its closer the line is read again.
             in_comment = match line.find("-->") {
@@ -108,8 +134,10 @@ fn rewrite<'r>(lines: &[&str], depth: usize, refs: &dyn Fn() -> &'r RefDefs<'r>,
         } else if let Some(open) = opens_fence(line) {
             fence = Some(open);
         } else if let Some((tag, attrs, first, mode)) =
-            element_open(line).filter(|_| depth < MAX_ADMONITION_DEPTH)
+            element_open(tag_line).filter(|_| depth < MAX_ADMONITION_DEPTH)
         {
+            i += extra;
+            let line = tag_line;
             let (inner, end, used) = element(first, lines.get(i..).unwrap_or(&[]), &tag, |n| {
                 may_close(i - 1 + n)
             });
@@ -249,18 +277,15 @@ fn block_tag(line: &str) -> Option<(String, &str, &str)> {
 
 /// A tag opening with a `markdown` attribute: its name, the other attributes, the text after
 /// `>`, and how its content is read. As md_in_html's `get_state`: `1` is block mode on a block
-/// tag and span mode on a span tag, `block` and `span` apply to both; a span tag reads
-/// `block` and `0` only on `address`, as before span mode.
+/// tag and span mode on a span tag, `block` and `span` apply to both, `0` keeps it raw.
 fn element_open(line: &str) -> Option<(String, String, &str, Mode)> {
     let (tag, attrs, rest) = block_tag(line)?;
     let (found, value) = markdown_attr(attrs)?;
-    let span_tag = SPAN_TAGS.contains(&tag.as_str());
     let mode = match value {
+        "1" if SPAN_TAGS.contains(&tag.as_str()) => Mode::Span,
+        "1" | "block" => Mode::Block,
         "span" => Mode::Span,
-        "1" if span_tag => Mode::Span,
-        "1" => Mode::Block,
-        "block" if !span_tag || tag == "address" => Mode::Block,
-        "0" if !span_tag || tag == "address" => Mode::Raw,
+        "0" => Mode::Raw,
         _ => return None,
     };
     let kept = format!("{}{}", attrs.get(..found.start)?, attrs.get(found.end..)?);
@@ -506,14 +531,53 @@ fn in_code_span(code: &[Range<usize>], at: usize) -> bool {
 
 /// The byte after the `>` that closes the tag starting at `at`, skipping `>` inside quotes.
 fn tag_end(line: &str, at: usize) -> Option<usize> {
-    let mut quote = None;
-    for (n, &b) in line.as_bytes().iter().enumerate().skip(at + 1) {
-        match quote {
-            Some(q) if b == q => quote = None,
+    let from = at + 1;
+    let n = closing_gt(line.as_bytes().get(from..)?, &mut None)?;
+    Some(from + n + 1)
+}
+
+/// The index of the first `>` in `bytes` outside quotes; `quote` is the quote open at the
+/// start, and is left as it is at the end when there is no `>`.
+fn closing_gt(bytes: &[u8], quote: &mut Option<u8>) -> Option<usize> {
+    for (n, &b) in bytes.iter().enumerate() {
+        match *quote {
+            Some(q) if b == q => *quote = None,
             Some(_) => {}
-            None if b == b'"' || b == b'\'' => quote = Some(b),
-            None if b == b'>' => return Some(n + 1),
+            None if b == b'"' || b == b'\'' => *quote = Some(b),
+            None if b == b'>' => return Some(n),
             None => {}
+        }
+    }
+    None
+}
+
+/// Lines an opening tag reads at most when it is split over several lines.
+const MAX_TAG_LINES: usize = 64;
+
+/// An opening tag at the start of `line` that ends on a later line of `rest`, before any
+/// blank line: the lines joined, and how many lines of `rest` it took. Python's HTML parser
+/// reads such a tag whole.
+fn split_open_tag(line: &str, rest: &[&str]) -> Option<(String, usize)> {
+    let at = line.find('<').filter(|&at| at <= 3)?;
+    let bytes = line.as_bytes();
+    if !bytes.get(..at)?.iter().all(|&b| b == b' ')
+        || !bytes.get(at + 1).is_some_and(u8::is_ascii_alphabetic)
+    {
+        return None;
+    }
+    let mut quote = None;
+    if closing_gt(bytes.get(at + 1..)?, &mut quote).is_some() {
+        return None;
+    }
+    let mut joined = line.to_string();
+    for (n, next) in rest.iter().take(MAX_TAG_LINES).enumerate() {
+        if next.trim().is_empty() {
+            return None;
+        }
+        joined.push('\n');
+        joined.push_str(next);
+        if closing_gt(next.as_bytes(), &mut quote).is_some() {
+            return Some((joined, n + 1));
         }
     }
     None
@@ -670,6 +734,67 @@ mod tests {
             render_markdown("<dd markdown=\"1\">*a* `</dd>` b</dd>\n"),
             "<dd><em>a</em> `</dd>\n<p>` b</dd></p>\n"
         );
+    }
+
+    /// As the module's `assert_renders_like`: whitespace between tags is ignored.
+    fn squeezed(md: &str) -> String {
+        regex::Regex::new(r">\s+<")
+            .map(|re| {
+                re.replace_all(render_markdown(md).trim(), "><")
+                    .into_owned()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn markdown_attributes_are_read_on_every_block_and_span_tag() {
+        // py-md-view output for each.
+        assert_eq!(
+            render_markdown("<p markdown=\"0\">*a*\n\n*b*</p>\n\nafter *c*\n"),
+            "<p markdown=\"0\">*a*\n<!---->\n*b*</p>\n<p>after <em>c</em></p>\n"
+        );
+        assert_eq!(
+            squeezed("<p markdown=\"block\">\n# H\n\n*a*\n</p>\n\nafter\n"),
+            "<p><h1 id=\"h\">H<a class=\"headerlink\" href=\"#h\" title=\"Permanent link\"></a></h1><p><em>a</em></p></p><p>after</p>"
+        );
+        assert_eq!(
+            squeezed("<ul markdown=\"1\">\n<li>*a*</li>\n</ul>\n\nafter\n"),
+            "<ul><li>*a*</li></ul><p>after</p>"
+        );
+        assert_eq!(
+            squeezed(
+                "<table markdown=\"1\">\n<tr markdown=\"1\">\n<td>*z*</td>\n</tr>\n</table>\n"
+            ),
+            "<table><tr><td>*z*</td></tr></table>"
+        );
+        assert_eq!(
+            squeezed("<ol markdown=\"1\">\nx *y*\n</ol>\n"),
+            "<ol><p>x <em>y</em></p></ol>"
+        );
+        assert_eq!(
+            render_markdown("<table markdown=\"0\">\n<tr><td>*a*</td></tr>\n\n<tr><td>*b*</td></tr>\n</table>\n\nafter\n"),
+            "<table markdown=\"0\">\n<tr><td>*a*</td></tr>\n<!---->\n<tr><td>*b*</td></tr>\n</table>\n<p>after</p>\n"
+        );
+    }
+
+    #[test]
+    fn an_opening_tag_split_over_several_lines_is_read() {
+        // py-md-view output; Python writes the block tag's attributes on one line.
+        assert_eq!(
+            squeezed("<div\n  class=\"x\"\n  markdown=\"1\">\n**x**\n</div>\n\nafter\n"),
+            "<div\n  class=\"x\"><p><strong>x</strong></p></div><p>after</p>"
+        );
+        assert_eq!(
+            render_markdown("<div class=\"x\"\nmarkdown=\"0\">\n**x**\n\n**y**\n</div>\n\nafter *c*\n"),
+            "<div class=\"x\"\nmarkdown=\"0\">\n**x**\n<!---->\n**y**\n</div>\n<p>after <em>c</em></p>\n"
+        );
+        assert_eq!(
+            render_markdown("<p\nmarkdown=\"1\">*a*</p>\n\nafter\n"),
+            "<p><em>a</em></p>\n<p>after</p>\n"
+        );
+        // A blank line before the `>` ends the attempt: the tag is not read.
+        let text = "<div\n\nmarkdown=\"1\">\n**x**\n</div>\n";
+        assert_eq!(apply(text), text);
     }
 
     #[test]
