@@ -23,36 +23,47 @@ feature with state + PR number). The ported CSS/JS is the author's own code (rul
 
 ---
 
-## Status — 2026-12-05, checked against `main` after PR #52 (read this first)
+## Status — 2026-12-08, checked against `main` after PR #91 (read this first)
 
-Checked on `main` after PR #51 (audit findings 7–15) and PR #52 (the remaining T-tasks); later fixes are in
-section 11. `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass. `PARITY.md` has
-the feature-by-feature state.
+Every task is done, accepted by the person, or recorded as not possible. Three are partial (T2.2, T2.4, T2.5): Markdown
+differences from Python-Markdown that are still open (section 11, "Still open"). `PARITY.md` has the feature-by-feature state.
 
-| Task | State | What is left |
-|------|-------|--------------|
+| Task | State | PR |
+|------|-------|----|
 | T1.0 recorded decision | done | |
-| T1.1 window host | done | PR #52: icon, `<data dir>/WebView2` + private mode, context menu off, WebView2 download link |
-| T1.2 page assembly | done | code colours (PR #49) and the mermaid script tag (PR #46) |
-| T1.3 bridge | done | Back/Forward PR #47, scroll PR #48, `mermaid_missing` PR #52 |
-| T1.4 protocol / CSP | done | |
-| T1.5 saving UI state | done | |
-| T2 Markdown | partial | see section 2; golden files in `tests/golden/` |
-| T3.1 text, T3.2 CSV, T3.5 start/error pages | done | |
-| T3.3 mermaid | done | PR #46; `--fetch-assets`, background fetch, repaint, `--no-mermaid` (PR #52) |
-| T3.4 images / SVG | done | PR #52; size and EXIF orientation not checked in the running app (Decision 2026-12-08, by the person: no rotated-JPEG check is needed) |
-| T4.1 tabs | done | history (PR #47), scroll (PR #48) |
-| T4.2 cache / async | done | PR #51 (cache), PR #52 (async); the first page renders after the window opens (PR #78) |
-| T4.3 file watching | done | PR #51 |
-| T4.4 links | done | dialogs have no parent window |
-| T4.5 sidebar | done | PR #52; a drive slower than 250 ms shows from the next page on |
-| T4.6 dialogs / window | done | dialogs have no parent window |
-| T5 JS features | done | PR #52: browser accelerator keys off unless `--debug`; shortcuts checked against the README; full check in T7.1 |
-| T6.1 CLI | done | `~user` (PR #83) |
-| T6.2 single instance | done | PR #51 |
-| T6.3 associations | done | PR #51; Explorer notify not done (needs `unsafe`, forbidden by the house rules; not in scope); icon and version resource via `build.rs` (PR #52) |
-| T6.4 prefs | done | |
-| T7 verification, docs, release | partial | T7.3 done (PR #51); T7.2 robustness tests done, performance not measured; T7.1 accepted by the person (no side-by-side run needed); T7.4 release tested by the person and accepted |
+| T1.1 window host | done | #34, #35, #52 |
+| T1.2 page assembly | done | #36, #46, #49 |
+| T1.3 bridge | done | #36, #47, #48, #52 |
+| T1.4 protocol / CSP | done | #36, #52, #76 |
+| T1.5 saving UI state | done | #36 |
+| T2 golden tests | done | #51 |
+| T2.1 dialect | done | options #38; tests #72, #74 |
+| T2.2 heading ids | partial | #50, #52, #62, #69, #80; `#` lines #79, #83, #85, #89; `- #a` then `    #b` open |
+| T2.3 code highlighting | done, approximate colours accepted | #49; accepted #84 |
+| T2.4 tables, lists, inline | partial | #38, #51, #52, #87, #91; decisions #88; list differences open |
+| T2.5 extensions | partial | #38, #51, #52, #75, #77, #80, #83, #86; admonitions in tight items open |
+| T2.6 task lists | done | #51 |
+| T2.7 mermaid fences | done | #46, #52 |
+| T2.8 raw HTML | done | #36, #38; raw block end #90 |
+| T2.9 images in documents | done | #36, #52 |
+| T3.1 text, T3.2 CSV, T3.5 start/error pages | done | #36, #39, #40 |
+| T3.3 mermaid | done | #46, #52 |
+| T3.4 images / SVG | done | #39, #52; rotated-JPEG check not needed (#82) |
+| T4.1 tabs | done | #47, #48 |
+| T4.2 cache / async | done | #51, #52, #78 |
+| T4.3 file watching | done | #51 |
+| T4.4 links | done | #41, #52 |
+| T4.5 sidebar | done | #36, #52 |
+| T4.6 dialogs / window | done | #36, #52 |
+| T5 JS features | done | #36, #52 |
+| T6.1 CLI | done | #45, #52, #83 |
+| T6.2 single instance | done | #51 |
+| T6.3 associations | done | #51, #52; Explorer notify not possible (needs `unsafe`), out of scope (#81) |
+| T6.4 prefs | done | #36 |
+| T7.1 visual parity | accepted without a run | #84 |
+| T7.2 performance, robustness | done; performance accepted without a measurement | robustness #52; accepted #81 |
+| T7.3 docs | done | #51 |
+| T7.4 release | accepted, tested by the person | CI build #37; accepted #81 |
 
 Dead code: none known. `tabs.rs`, `watcher.rs`, `instance.rs`, `association.rs` and `assets.rs` are wired;
 `links::classify_href`, `security::validate_readonly_content`, the TOC builder and the `image` crate were deleted
@@ -174,7 +185,7 @@ match py-md-view's output, five hold the port's own output where it knowingly di
 `tests/golden/README`). Only whitespace between tags is normalised.
 
 ### T2.1 Parser options and dialect differences
-**Status (2026-12-04):** options done. No table-driven test per bullet.
+**Status (2026-12-08):** done. Options (PR #38); table-driven test per bullet, `dialect_matches_python_markdown` (PR #72; tables, heading attributes and task lists PR #74).
 
 - Disable `ENABLE_SMART_PUNCTUATION` (`Options::all()` turns it on; Python has no smarty) and strikethrough
   (`~~x~~` stays literal — demo.md says so); no bare-URL autolinks (`<https://x>` and `[t](u)` only); no `==mark==`;
@@ -185,7 +196,7 @@ match py-md-view's output, five hold the port's own output where it knowingly di
 **Test:** table-driven `md → html` per bullet.
 
 ### T2.2 Heading ids and permalinks
-**Status (2026-12-05):** done (PR #50): Python-Markdown slugs, `_1`/`_2` duplicates, explicit `{#id}`, permalinks. `data-toc-label` is removed from headings as in Python (PR #52); with no table of contents, it has no other use. The TOC string was never used and is gone (finding 15).
+**Status (2026-12-08):** partial. Done (PR #50): Python-Markdown slugs, `_1`/`_2` duplicates, explicit `{#id}`, permalinks. `data-toc-label` is removed from headings as in Python (PR #52); with no table of contents, it has no other use. The TOC string was never used and is gone (finding 15). Inline code in ids (PR #62), class order (PR #69), attribute lists after emphasis (PR #80). Which lines are headings follows Python-Markdown: `#Heading` (PR #79), closing hashes and setext paragraphs (PR #83), `#` lines in block quotes and list items (PR #85), in definitions and footnote definitions (PR #89). Still open: `- #a` then `    #b` (section 11).
 
 Python-Markdown `toc` slug: NFKD → ASCII fold, lower, strip chars other than word/space/`-`, whitespace → `-`, collapse
 `-`; duplicates `_1`, `_2`…; explicit `{#id}` wins. Emit `<hN id="…">text<a class="headerlink" href="#id" title="…">¶</a></hN>`
@@ -193,7 +204,7 @@ exactly as Python does (read `markdown_render.py` toc config: `permalink` char/t
 which breaks `[x](#mermaid-inline)` — fix. (Anchor scrolling itself is JS.)
 
 ### T2.3 Code blocks and highlighting
-**Status (2026-12-08):** done (PR #49), with the colour difference accepted by the person: code is coloured in every style from syntect's bundled themes, which approximate Pygments' colours; token classes differ (golden file `code-highlight`). Size caps done.
+**Status (2026-12-08):** done (PR #49), with the colour difference accepted by the person (PR #84): code is coloured in every style from syntect's bundled themes, which approximate Pygments' colours; token classes differ (golden file `code-highlight`). Size caps done.
 
 - Markup = codehilite: `<div class="codehilite"><pre><span></span><code>…</code></pre></div>`, highlight **only when a
   language is given** (`guess_lang: False`); info forms ```` ```python ````, ```` ```{.python} ````, `~~~`, extra words
@@ -208,7 +219,7 @@ which breaks `[x](#mermaid-inline)` — fix. (Anchor scrolling itself is JS.)
 **Tests:** one fixture per language above produces ≥1 token span; unlabeled block has none; `<`/`&` always escaped.
 
 ### T2.4 Tables, lists, quotes, inline
-**Status (2026-12-05):** partly verified: golden files `inline`, `tables` and `code-plain` (PR #51) match py-md-view except table `style` semicolons and `&quot;` in code. Nested-list indentation now follows Python-Markdown (PR #52, `lists.rs`, golden file `lists`). PR #87: a list no longer interrupts a paragraph, a bullet change stays in the list and a type change without a blank line is text in the item (sane_lists), and `1)` is not a marker. Items are loose or tight one by one as in Python-Markdown (PR #91). Left, with the reason: fenced code in an item (Python-Markdown's fenced_code does not run there and makes an inline `<code>` in a `<p>`; the port's code block is accepted, decided 2026-12-08); table `style` `;` and `&quot;` (the golden files hold the port's output, kept on purpose, decided 2026-12-08); `1)` and paragraph interruption inside block quotes, and a list right after a table, footnote or raw HTML line. Details in PARITY.md.
+**Status (2026-12-08):** partial; the decisions are recorded (PR #88) and what is open is in section 11, "Still open". Golden files `inline`, `tables` and `code-plain` (PR #51) match py-md-view except table `style` semicolons and `&quot;` in code. Nested-list indentation now follows Python-Markdown (PR #52, `lists.rs`, golden file `lists`). PR #87: a list no longer interrupts a paragraph, a bullet change stays in the list and a type change without a blank line is text in the item (sane_lists), and `1)` is not a marker. Items are loose or tight one by one as in Python-Markdown (PR #91). Left, with the reason: fenced code in an item (Python-Markdown's fenced_code does not run there and makes an inline `<code>` in a `<p>`; the port's code block is accepted, decided 2026-12-08); table `style` `;` and `&quot;` (the golden files hold the port's output, kept on purpose, decided 2026-12-08); `1)` and paragraph interruption inside block quotes, and a list right after a table, footnote or raw HTML line. Details in PARITY.md.
 
 Match Python-Markdown's markup: `<table><thead><tr><th>…`, column alignment, `sane_lists` (a list type change starts a
 new list; no lazy renumbering surprises), nested lists via 4-space indent rules (Python-Markdown requires **4 spaces**
@@ -217,7 +228,7 @@ nested in Python-Markdown), loose vs tight `<li><p>`, hard wraps, escaped chars.
 keep.
 
 ### T2.5 Admonitions, definition lists, footnotes, abbr, attr_list, md_in_html
-**Status (2026-12-05):** partial: definition lists (PR #38), admonitions and abbr (PR #51) done. Admonitions and abbreviation definitions are also found in block quotes and in a list item's indented blocks (golden file `containers`), and on an item's first line, `- !!! note` (PR #75; golden file `list-admonitions`). attr_list done (PR #52; `attr_list.rs`, golden file `attr-list`); md_in_html block mode done (PR #52; `md_in_html.rs`, golden file `md-in-html`), span mode partial (`markdown="span"`, and `markdown="1"` on `p`, `li`, `td`, `dd`…, read as inline Markdown; headings, multi-block or unclosed span content stay raw); footnote markup is Python-Markdown's (PR #52; golden file `footnotes`).
+**Status (2026-12-08):** partial: definition lists (PR #38), admonitions and abbr (PR #51) done. Admonitions and abbreviation definitions are also found in block quotes and in a list item's indented blocks (golden file `containers`), and on an item's first line, `- !!! note` (PR #75; golden file `list-admonitions`). attr_list done (PR #52; `attr_list.rs`, golden file `attr-list`; class order PR #69, after emphasis PR #80); md_in_html block mode done (PR #52; `md_in_html.rs`, golden file `md-in-html`; comments and fences PR #65, `markdown="0"` PR #67, any tag and split tags PR #80), span mode done (PR #77: `markdown="span"`, and `markdown="1"` on `p`, `li`, `td`, `dd`…, read as inline Markdown; headings PR #86; multi-block or unclosed span content stays raw); lists in a block-mode `<ul>`/`<ol>` (PR #83, PR #86); footnote markup is Python-Markdown's (PR #52; golden file `footnotes`), the marker placed as py-md-view does (PR #59, #68, #80; a marker under a paragraph is left as it is, decided 2026-12-08, PR #82). Still open: the body of an admonition in a tight list item (section 11). Left in md_in_html, recorded in section 11: `markdown="0"`/`"block"` on a heading, and a plain child's `markdown` attributes inside a block-mode element.
 
 Pre-pass over source lines (like the mermaid preprocessor) or tree post-pass:
 - `!!! type "Title"` + 4-space body → `<div class="admonition type"><p class="admonition-title">Title</p>…</div>`;
@@ -246,7 +257,7 @@ Port `tests/test_mermaid_fence.py` cases. (A fence inside a list item is a diagr
 the diagram, note in PARITY.md.)
 
 ### T2.8 Raw HTML
-**Status (2026-12-04):** done.
+**Status (2026-12-08):** done (PR #36, #38; unclosed `<script>` escaped PR #57). A raw block ends at its end tag as in Python-Markdown (PR #90); the differences left are listed in section 11.
 
 Passes through (the browser renders it) **after** the sanitiser of T1.4. Nothing else to implement; add regression tests
 for the README-style snippets (`<p align="center">`, `<details>`, `<kbd>`, inline `<svg>`, `<img width=…>`).
@@ -294,7 +305,7 @@ the tab and keeps the scroll (JS restores scroll — see T4.1). Tests exist; ext
 **Tests:** SHA mismatch rejected, cache hit, fetch failure leaves no partial file (atomic rename), flag plumbing.
 
 ### T3.4 Images and SVG
-**Status (2026-12-05):** done (PR #52). `.svgz` is served inflated (`flate2`, capped at `MAX_SERVED_BYTES` of SVG; a truncated or non-gzip file is refused and the page shows "Cannot display this image") and `svg_dimensions` reads its viewBox through gzip (py-md-view reads the raw gzip bytes there and gets none). Raster dimensions and EXIF orientation need no Rust code: py-md-view never decodes images, `viewer_js.py:184-209` takes `naturalWidth`/`naturalHeight` from the engine, which applies EXIF orientation, and `assets/viewer.js` does the same, so the `image` crate stays out. Left: check a rotated JPEG and the size line in the running app.
+**Status (2026-12-08):** done (PR #39, PR #52). `.svgz` is served inflated (`flate2`, capped at `MAX_SERVED_BYTES` of SVG; a truncated or non-gzip file is refused and the page shows "Cannot display this image") and `svg_dimensions` reads its viewBox through gzip (py-md-view reads the raw gzip bytes there and gets none). Raster dimensions and EXIF orientation need no Rust code: py-md-view never decodes images, `viewer_js.py:184-209` takes `naturalWidth`/`naturalHeight` from the engine, which applies EXIF orientation, and `assets/viewer.js` does the same, so the `image` crate stays out. A rotated-JPEG check in the running app is not needed (decided by the person 2026-12-08, PR #82).
 
 `mode-image`: Python (read `documents.py`/`viewer_js.py`) decides what to send (data URI vs file URL; dimensions;
 SVG natural size from `svg_dimensions`; subtitle = `human_size`; decode-failure page "Cannot display this image").
@@ -330,7 +341,7 @@ fallback).
 **Tests:** port the semantics (current test covers a trivial lifecycle; its global history is wrong).
 
 ### T4.2 Document cache and async rendering
-**Status (2026-12-05):** partial (PR #51): documents cached by path, mtime, length and CSV alignment (32), folder listings by mtime (128); reload drops the entry. **Async (PR #52):** every call from the page runs in order on one call thread (as pywebview runs API calls off the UI thread), the watcher applies changes on its own thread, and the UI thread only loads URLs and runs scripts; a load older than the page shown is dropped (`newer_page`). As in Python there is no loading state: the old page stays until the new one is built. Done in PR #78: the window opens first and the first page is built after it, like later pages.
+**Status (2026-12-08):** done (PR #51, #52, #78). Cache (PR #51): documents cached by path, mtime, length and CSV alignment (32), folder listings by mtime (128); reload drops the entry. **Async (PR #52):** every call from the page runs in order on one call thread (as pywebview runs API calls off the UI thread), the watcher applies changes on its own thread, and the UI thread only loads URLs and runs scripts; a load older than the page shown is dropped (`newer_page`). As in Python there is no loading state: the old page stays until the new one is built. Done in PR #78: the window opens first and the first page is built after it, like later pages.
 
 Cache `(canonical path, mtime, csv_align)` → payload, max 32 (evict oldest). Reload (F5/button) invalidates that path and
 keeps scroll. Tab switch never re-parses. Reading, parsing and highlighting run on a worker thread; the UI thread only
@@ -449,9 +460,9 @@ system`, zoom `args.zoom || prefs.zoom || 1.0` clamped) → resolve paths (`~` e
 **Tests:** port `test_single_instance.py` (token, ok/empty/denied, stale record, lock contention), loopback only.
 
 ### T6.3 Windows file associations (`windows_assoc.py`) — rewrite `association.rs`
-**Not possible under the house rules (2026-12-08):** the Explorer notify after registration (`SHChangeNotify`) needs `unsafe`, which AGENTS.md forbids, so it is not done. The output says a sign-out or Explorer restart may be needed. It is out of scope unless the house rules change.
+**Not possible under the house rules (2026-12-08, PR #81):** the Explorer notify after registration (`SHChangeNotify`) needs `unsafe`, which AGENTS.md forbids, so it is not done. The output says a sign-out or Explorer restart may be needed. It is out of scope unless the house rules change.
 
-**Status (2026-12-05):** done (PR #51): `winreg` behind a trait with an in-memory fake in tests; ProgIDs, extension defaults, `OpenWithProgids`, right-click verbs, unregister resets only our defaults. Not done: Explorer notify (`SHChangeNotify` needs `unsafe`; the output says a sign-out may be needed). The icon and version resource are embedded by `build.rs` (`winresource`, PR #52).
+**Status (2026-12-08):** done (PR #51): `winreg` behind a trait with an in-memory fake in tests; ProgIDs, extension defaults, `OpenWithProgids`, right-click verbs, unregister resets only our defaults. Not done: Explorer notify (`SHChangeNotify` needs `unsafe`; the output says a sign-out may be needed). The icon and version resource are embedded by `build.rs` (`winresource`, PR #52).
 
 HKCU only, no admin. Behaviour (read the file above; it is short):
 - ProgIDs `md-view.markdown` ("Markdown Document", `.md .markdown .mdown .mkd .mkdn .mdtext` — take the list from
@@ -487,7 +498,7 @@ Same file as Python (`%LOCALAPPDATA%\md-view\prefs.json`, XDG/macOS equivalents)
 ## 7. Verification, polish, release
 
 ### T7.1 Side-by-side visual parity (do it, attach evidence in the PR)
-**Status (2026-12-08):** done. Accepted by the person without a side-by-side run.
+**Status (2026-12-08):** done. Accepted by the person without a side-by-side run (PR #84).
 
 With the page identical, differences should be only the engine. Run Python
 `E:\dev\perso\py-md-view\.venv\Scripts\python.exe md-view.py <file> --new-window --style <s>` and Rust
@@ -499,12 +510,12 @@ def-list document, 5 000-row aligned CSV. Any layout/colour difference is a bug 
 tolerance. Keep screenshots out of the repo.
 
 ### T7.2 Performance and robustness
-**Decision (2026-12-08):** accepted by the person without a performance measurement.
+**Decision (2026-12-08, PR #81):** accepted by the person without a performance measurement.
 
-**Status (2026-12-05):** robustness done (`tests/robustness.rs`: empty, invalid UTF-8, binary, BOMs, 10 MB single line,
+**Status (2026-12-08):** done. Robustness (PR #52) (`tests/robustness.rs`: empty, invalid UTF-8, binary, BOMs, 10 MB single line,
 10 000-deep quote/list/HTML/emphasis/links, indented nesting up to the 5 MB read cap, 1 000 000 markers, tabs, odd file
 names, folder/missing/deleted/dangling paths, malformed IPC); no panic or unbounded growth found. Performance (first
-paint, off-thread rendering, idle CPU) not measured.
+paint, off-thread rendering, idle CPU) not measured; accepted without it (decision above).
 
 Window visible quickly (<300 ms to first paint for a small `.md`; webview creation is the floor — measure); 5 MB markdown
 renders off-thread; no per-frame/per-poll disk I/O beyond the 0.7 s mtime poll; idle CPU ≈ 0. Robustness tests (Rust side):
@@ -522,7 +533,7 @@ for every asset/icon/syntax/theme; delete the dead modules listed under Status t
 `graphify-out/` out of git (`.gitignore`).
 
 ### T7.4 Release (ask the person before publishing — rule 10)
-**Status (2026-12-08):** the person tested the release and accepted it. CI builds a Windows `.exe` artifact (PR #37) without static CRT; the icon and version resource are now embedded by `build.rs`.
+**Status (2026-12-08):** done: the person tested the release and accepted it (PR #81). CI builds a Windows `.exe` artifact (PR #37) without static CRT; the icon and version resource are now embedded by `build.rs`.
 
 `cargo build --release` → single `md-view.exe` (static CRT `-C target-feature=+crt-static`, embedded icon + version
 resource, `windows_subsystem` per T6.1), tested on a clean Windows machine **without** extra runtimes; macOS/Linux build
@@ -532,15 +543,8 @@ sanity (Linux: `webkit2gtk-4.1`, `libgtk-3` packages documented). CI is a separa
 
 ## 8. Suggested order for what is left (each bullet = one or more small PRs)
 
-0. Section 10, findings 1 and 2 first (small, safe).
-1. Make `PARITY.md` and `README.md` true (T7.3).
-2. T3.3 mermaid (the largest visible gap).
-3. T2.3 highlight CSS → T2.2 heading ids/permalinks → T2.6 task lists → T2.5 admonitions, abbr, attr_list,
-   footnotes → T2.4 golden files checked into the repo.
-4. T4.1 history + scroll (with the `go_back`/`go_forward` bridge calls) → T4.3 watcher → T4.2 cache/async (and move
-   dialogs off the UI thread).
-5. T6.1 remaining options → T6.2 single instance → T6.3 associations.
-6. T3.4, T4.5, T1.1 leftovers → section 5 checks → T7.1/T7.2 → T7.4.
+Steps 0 to 6 of the earlier order are done (sections 1 to 7 and 10). What is left is the open Markdown differences
+in section 11, "Still open", one small PR each.
 
 ---
 
@@ -639,32 +643,37 @@ audit-findings pull request; "PR #52" ported the remaining T-tasks.
 Recorded when #52 merged. Each is a finding from the CodeRabbit CLI review that was not fixed in that pull request.
 
 ### Behaviour
-- [x] `--no-mermaid` (`src/host.rs`, `render_document`): the callback text is replaced across the whole document, and `applyStyle` still calls `renderMermaid`, so diagrams are not fully disabled. Pass the setting into the page template and guard every Mermaid entry point.
-- [x] Newer page load discarded (`src/host.rs`, Load guard): a failed newer load does not settle the discarded older page, so its bridge calls fail with "stale page". Settle it through the pending-state path. Done in #51 (commit `2f27c3d`): a superseded load is settled as failed; `a_superseded_page_that_never_loaded_gives_the_screen_back` checks the page on screen comes back.
-- [x] `~//a.md` (`src/cli.rs`): repeated separators after `~` drop the home directory. Strip leading separators before joining.
-- [x] Heading inline code id: `## Use `code`{.x}` gets id `use`, not `use-code`.
-- [x] Heading ids with attribute lists in edge cases (`src/markdown_render.rs`, `heading_names`): a heading's names do not follow attr_list's run rules after an element that starts a run inside emphasis. Fixed in commit `f10922f`: a heading, term or cell takes its attribute list before the inline elements inside it, as attr_list.py walks the tree parent first (`# c *d*{.y} e {.z}` gets class `z`, id `c-d-e`). Raw HTML inside a quoted attribute value (`{.x title="<b>"}`) already gives py-md-view's id; only the value differs, escaped here (`&lt;b&gt;`) where Python writes `<b>` raw.
+- [x] `--no-mermaid` (`src/host.rs`, `render_document`): the callback text is replaced across the whole document, and `applyStyle` still calls `renderMermaid`, so diagrams are not fully disabled. Pass the setting into the page template and guard every Mermaid entry point. Done in PR #60.
+- [x] Newer page load discarded (`src/host.rs`, Load guard): a failed newer load does not settle the discarded older page, so its bridge calls fail with "stale page". Settle it through the pending-state path. Done in PR #61: a superseded load is settled as failed; `a_superseded_page_that_never_loaded_gives_the_screen_back` checks the page on screen comes back.
+- [x] `~//a.md` (`src/cli.rs`): repeated separators after `~` drop the home directory. Strip leading separators before joining. Done in PR #54.
+- [x] Heading inline code id: `## Use `code`{.x}` gets id `use`, not `use-code`. Done in PR #62.
+- [x] Heading ids with attribute lists in edge cases (`src/markdown_render.rs`, `heading_names`): a heading's names do not follow attr_list's run rules after an element that starts a run inside emphasis. Fixed in PR #80: a heading, term or cell takes its attribute list before the inline elements inside it, as attr_list.py walks the tree parent first (`# c *d*{.y} e {.z}` gets class `z`, id `c-d-e`). Raw HTML inside a quoted attribute value (`{.x title="<b>"}`) already gives py-md-view's id; only the value differs, escaped here (`&lt;b&gt;`) where Python writes `<b>` raw.
 - [x] An attribute list split across a soft line break (`{.x` newline `.y}`) only arises in a setext heading of several lines, which Python-Markdown does not read as a heading at all (`a` newline `b` newline `===` is one paragraph there, a heading here). A setext difference, not an attr_list one (`src/markdown_render.rs`). Fixed in PR #83: `setext_paragraphs` rewrites the underline under a paragraph of several lines, `---` (three or more) to a thematic break after the paragraph and any other underline to text in it, as Python-Markdown reads them, also in block quotes and list items.
-- [x] A heading after a list item without a blank line does not end the list before an indented `!!! note` (`src/markdown_render.rs`).
+- [x] A heading after a list item without a blank line does not end the list before an indented `!!! note` (`src/markdown_render.rs`). Done in PR #63.
 - [x] `#Heading` (no space after the hashes) is a heading in Python-Markdown but a paragraph in pulldown-cmark, so it does not end a list and an indented `!!! note` after it becomes an admonition inside the item (`src/markdown_render.rs`, `lists::is_atx_heading`). Fixed in PR #79: `hash_headings` adds the space to lines that start with `#` at column 0, outside code blocks, raw HTML blocks and tables, so `#word` lines become headings, also mid-paragraph, as in Python-Markdown. Closing hashes fixed in PR #83: the `#` run that ends the line is dropped with or without a space before it (`#Heading#`, `# Heading#`), and kept as text when spaces follow it, as hashheader does (`heading_edits`). `#` lines inside a container fixed in PR #85: `hash_headings` also reads the paragraph lines pulldown-cmark finds in block quotes and list items when what comes before them is exactly what Python-Markdown strips (`container_heading`): any line of a block quote, even mid-paragraph (`> a` / `> #b`), a list item's first line (`- #x`, `1. #x`), and its lines indented four spaces or a tab after a blank line; the later lines of an item's first paragraph (`- a` / `    #b`) and a line with spaces left over (`- a`, blank, `  #b`, which ends the list) stay text, as in Python-Markdown. `#` lines in definitions and footnote definitions fixed in PR #89: `container_heading` also strips a definition's marker (`: `, one to three spaces or a tab after the colon) and a footnote definition's (`[^1]:`) on their first line, and four spaces or a tab on their other lines, and reads any of their lines, even mid-paragraph (`: a` / `    #b`), as Python-Markdown parses their whole text as blocks. Still different: `- #a` then `    #b` (Python-Markdown makes both headings); `: a`, blank, `  #b` (Python-Markdown ends the definition list, pulldown-cmark keeps the paragraph in the `dd`; block structure, not heading detection).
 - [x] Markdown straight after a raw HTML block closed on its line, with no blank line (`<li>x</li>`, `<div>x</div>`, `<p>x</p>` or `<ul><li>x</li></ul>`, then `- a`, a paragraph or `# h`): Python-Markdown ends the raw block at its end tag and reads the next line as Markdown; here it stays raw (pulldown-cmark's HTML block runs to the blank line). Checked in PR #85 and left: it is not specific to `<li>` but the general end of a raw HTML block, so the fix belongs in `src/markdown_render/md_in_html.rs`, not a narrow change. Fixed in PR #90: after a top-level raw block's end tag, when nothing else is on its line and the next line is not blank, md_in_html writes a blank line so pulldown-cmark ends the block there, and its rewrite runs for every document with a `<` (`markdown_straight_after_a_raw_block_end_tag_is_read_like_python`). Still different: text after the end tag on the same line (`<div>x</div> tail`, `<div>x</div><p>y</p>`), where Python starts a new block with it; `<hr>`; tags that are not CommonMark HTML-block tags (`<video>x</video>` is a paragraph here); raw tags inside a block quote or indented in a list item; and blank lines inside a raw block.
-- [x] Footnote marker sharing a paragraph with other text: py-md-view drops that text and we keep it, showing the marker as literal text. Kept on purpose, since dropping text loses data (`src/markdown_render/footnotes.rs`, `place_section`). A marker on its own paragraph, in a loose list item or in a blockquote is replaced by the section (`the_footnote_marker_paragraph_is_replaced_by_the_section`).
-- [x] Footnote marker in a tight list item (`- ///Footnotes Go Here///`, no blank line): the marker stays literal and the section goes at the end of the document, where py-md-view places it inside the list (`src/markdown_render/footnotes.rs`, `place_section`). Fixed: `place_section` replaces a tight `<li>` holding only the marker with the section, as Python-Markdown 3.11 does (the div sits straight in the `<ul>`).
-- [x] Footnote marker in a list item that is not only the marker: py-md-view replaces any element whose text contains `///Footnotes Go Here///`, we replace only one that holds just the marker, so `- foo ///Footnotes Go Here///` and a tight item with a nested list after the marker differ (`src/markdown_render/footnotes.rs`, `place_section`). Fixed in commit `32a7377`: a tight item whose leading text holds the marker is replaced whole, its other text and nested list included, as py-md-view does. A paragraph sharing the marker with text is still kept (item above).
-- [x] Footnote marker directly under a paragraph with no blank line (`A[^a]` then `- ///Footnotes Go Here///`): py-md-view replaces the whole paragraph, dropping its text and reference; we keep both (`src/markdown_render/footnotes.rs`, `place_section`). **Decision (2026-12-08), by the person: leave it as it is.** Keeping the text is deliberate, so this is not an open item.
-- [x] md_in_html: `address` takes block content only with `markdown="block"` (`1` stays span mode); an unclosed `<!--` is text; comments in top-level raw text are skipped; a fence inside a comment is not a fence, at top level and in a block; `-->` comments are skipped when finding the closing tag (`src/markdown_render/md_in_html.rs`).
-- [x] md_in_html: a `markdown="0"` subtree is not kept raw, so its blank lines are parsed as Markdown. Fixed: the element is found with the block-mode tag and nesting logic, its blank lines become `<!---->` so it stays one raw HTML block (nested block-mode elements included), and a blank line after its end tag lets Markdown resume only when the element starts its own block, so an enclosing plain raw block is not split (`src/markdown_render/md_in_html.rs`).
-- [x] md_in_html: `markdown="0"` and `"block"` on span tags other than `address` (for example `p`), any `markdown` value on tags beyond `BLOCK_TAGS` and `SPAN_TAGS` (for example `table`, `ul`), and an opening tag split over several lines are not read (`src/markdown_render/md_in_html.rs`, `BLOCK_TAGS`, `OPEN`). Fixed in commit `b53a07a`: `BLOCK_TAGS` is Python-Markdown 3.11's `block_tags`, the modes follow `get_state`, and a tag split over lines (before a blank line, at most 64 lines) is read whole.
-- [x] md_in_html, still different: span-mode headings are not read; a `markdown` attribute inside a plain raw HTML block is read, where Python-Markdown leaves it raw (`src/markdown_render/md_in_html.rs`). Fixed in PR #83: a Markdown list straight inside a block-mode `<ul>`/`<ol>` adds its items to the element, with no `<p>` from blank lines between them, as Python-Markdown does (`merge_lists`); a later paragraph in such an item is still a `<p>` in it, where Python-Markdown makes it code after the item. All three fixed on `fix/md-in-html-remaining`: a span-mode heading (`markdown="1"` or `"span"` on `h1`…`h6`) is read as inline Markdown and gets an id and a permalink; a plain raw HTML block at the top level stays raw up to its end tag, `markdown` attributes inside it included; a block indented 4 spaces after a blank line following an item in a block-mode `<ul>`/`<ol>` is code after the item. Left: `markdown="0"`/`"block"` on a heading is not read, and inside a block-mode element a plain child's `markdown` attributes are still read where Python-Markdown drops them.
-- [x] `tag_end` can be quadratic on a line of many unterminated `<a` tags, and the code spans are recounted after each comment on a line, so a line of many comments is quadratic too (`src/markdown_render/md_in_html.rs`, `end_of`, `opens_comment`). Fixed in commit `170c323`: tag ends come from one table per line, code spans are read once and restarted after a comment; output is unchanged (`long_lines_of_tags_or_comments_render_in_linear_time`).
-- [x] Heading class order (`{: .first class=replace .last }`): `class=` now replaces the classes before it and later `.x` append, as Python-Markdown does (`attr_list.rs`, `block`).
+- [x] Footnote marker sharing a paragraph with other text: py-md-view drops that text and we keep it, showing the marker as literal text. Kept on purpose (PR #64), since dropping text loses data (`src/markdown_render/footnotes.rs`, `place_section`). A marker on its own paragraph, in a loose list item or in a blockquote is replaced by the section (`the_footnote_marker_paragraph_is_replaced_by_the_section`).
+- [x] Footnote marker in a tight list item (`- ///Footnotes Go Here///`, no blank line): the marker stays literal and the section goes at the end of the document, where py-md-view places it inside the list (`src/markdown_render/footnotes.rs`, `place_section`). Fixed in PR #68: `place_section` replaces a tight `<li>` holding only the marker with the section, as Python-Markdown 3.11 does (the div sits straight in the `<ul>`).
+- [x] Footnote marker in a list item that is not only the marker: py-md-view replaces any element whose text contains `///Footnotes Go Here///`, we replace only one that holds just the marker, so `- foo ///Footnotes Go Here///` and a tight item with a nested list after the marker differ (`src/markdown_render/footnotes.rs`, `place_section`). Fixed in PR #80: a tight item whose leading text holds the marker is replaced whole, its other text and nested list included, as py-md-view does. A paragraph sharing the marker with text is still kept (item above).
+- [x] Footnote marker directly under a paragraph with no blank line (`A[^a]` then `- ///Footnotes Go Here///`): py-md-view replaces the whole paragraph, dropping its text and reference; we keep both (`src/markdown_render/footnotes.rs`, `place_section`). **Decision (2026-12-08), by the person: leave it as it is (PR #82).** Keeping the text is deliberate, so this is not an open item.
+- [x] md_in_html: `address` takes block content only with `markdown="block"` (`1` stays span mode); an unclosed `<!--` is text; comments in top-level raw text are skipped; a fence inside a comment is not a fence, at top level and in a block; `-->` comments are skipped when finding the closing tag (`src/markdown_render/md_in_html.rs`). Done in PR #65.
+- [x] md_in_html: a `markdown="0"` subtree is not kept raw, so its blank lines are parsed as Markdown. Fixed in PR #67: the element is found with the block-mode tag and nesting logic, its blank lines become `<!---->` so it stays one raw HTML block (nested block-mode elements included), and a blank line after its end tag lets Markdown resume only when the element starts its own block, so an enclosing plain raw block is not split (`src/markdown_render/md_in_html.rs`).
+- [x] md_in_html: `markdown="0"` and `"block"` on span tags other than `address` (for example `p`), any `markdown` value on tags beyond `BLOCK_TAGS` and `SPAN_TAGS` (for example `table`, `ul`), and an opening tag split over several lines are not read (`src/markdown_render/md_in_html.rs`, `BLOCK_TAGS`, `OPEN`). Fixed in PR #80: `BLOCK_TAGS` is Python-Markdown 3.11's `block_tags`, the modes follow `get_state`, and a tag split over lines (before a blank line, at most 64 lines) is read whole.
+- [x] md_in_html, still different: span-mode headings are not read; a `markdown` attribute inside a plain raw HTML block is read, where Python-Markdown leaves it raw (`src/markdown_render/md_in_html.rs`). Fixed in PR #83: a Markdown list straight inside a block-mode `<ul>`/`<ol>` adds its items to the element, with no `<p>` from blank lines between them, as Python-Markdown does (`merge_lists`); a later paragraph in such an item is still a `<p>` in it, where Python-Markdown makes it code after the item. All three fixed in PR #86: a span-mode heading (`markdown="1"` or `"span"` on `h1`…`h6`) is read as inline Markdown and gets an id and a permalink; a plain raw HTML block at the top level stays raw up to its end tag, `markdown` attributes inside it included; a block indented 4 spaces after a blank line following an item in a block-mode `<ul>`/`<ol>` is code after the item. Left: `markdown="0"`/`"block"` on a heading is not read, and inside a block-mode element a plain child's `markdown` attributes are still read where Python-Markdown drops them.
+- [x] `tag_end` can be quadratic on a line of many unterminated `<a` tags, and the code spans are recounted after each comment on a line, so a line of many comments is quadratic too (`src/markdown_render/md_in_html.rs`, `end_of`, `opens_comment`). Fixed in PR #80: tag ends come from one table per line, code spans are read once and restarted after a comment; output is unchanged (`long_lines_of_tags_or_comments_render_in_linear_time`).
+- [x] Heading class order (`{: .first class=replace .last }`): `class=` now replaces the classes before it and later `.x` append, as Python-Markdown does (`attr_list.rs`, `block`). Done in PR #69.
+
+### Still open
+- [ ] List items, differences from Python-Markdown that remain (`src/markdown_render/lists.rs`, PARITY.md): lazy text after an indented block in an item; a bullet change with a nested item; `1)` and a list interrupting a paragraph inside a block quote; a list right after a table row, a footnote definition or a raw HTML line with no blank line.
+- [ ] Admonition in a tight list item: Python-Markdown leaves the body's paragraphs without `<p>`, the port wraps them.
+- [ ] `- #a` then `    #b`: Python-Markdown makes both headings; the second line stays text here.
 
 ### Tests and docs
-- [x] The hostile-document test accepts an unclosed `<script>` verbatim and does not check that `window.__MDV__` still initialises (`src/security.rs`). Done in commit `61909a7`: unclosed-script variants are built into a whole page, and the first script must be the nonced `window.__MDV__` initialiser, after the content.
-- [x] The `directive` test helper falls back to `default-src` for `base-uri` and `form-action`. Done in commit `7a41913`: the fallback was already gone (`0734d90`); the stale comment is fixed and two `should_panic` tests pin it.
-- [x] Two Windows drive-probe test races (`src/sidebar.rs`); the deduplication test does not prove deduplication. Done in commit `ed753d9`: blocked probes are released through a channel and the receiver is drained until it closes; the dedup test anchors at the drive root.
-- [x] README limitations are out of date against PARITY.md. Done in commit `56a410f`.
+- [x] The hostile-document test accepts an unclosed `<script>` verbatim and does not check that `window.__MDV__` still initialises (`src/security.rs`). Done in PR #76: unclosed-script variants are built into a whole page, and the first script must be the nonced `window.__MDV__` initialiser, after the content.
+- [x] The `directive` test helper falls back to `default-src` for `base-uri` and `form-action`. Done in PR #76: the fallback was already gone (`0734d90`); the stale comment is fixed and two `should_panic` tests pin it.
+- [x] Two Windows drive-probe test races (`src/sidebar.rs`); the deduplication test does not prove deduplication. Done in PR #76: blocked probes are released through a channel and the receiver is drained until it closes; the dedup test anchors at the drive root.
+- [x] README limitations are out of date against PARITY.md. Done in PR #76.
 
 ### Open questions
-- [x] `.svgz` gzip header allocation (`src/documents.rs`): **Decision (2026-12-08), by the person: not needed.** Not checked further.
-- [x] `base-uri` for `mdview://localhost` on non-Windows webviews: **Decision (2026-12-08), by the person: accepted as it is.** Not run on WebKitGTK.
+- [x] `.svgz` gzip header allocation (`src/documents.rs`): **Decision (2026-12-08), by the person: not needed (PR #82).** Not checked further.
+- [x] `base-uri` for `mdview://localhost` on non-Windows webviews: **Decision (2026-12-08), by the person: accepted as it is (PR #82).** Not run on WebKitGTK.
