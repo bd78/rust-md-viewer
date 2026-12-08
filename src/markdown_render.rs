@@ -194,8 +194,6 @@ pub fn render_markdown(text: &str) -> String {
                     CodeBlockKind::Fenced(info) => info.as_ref(),
                     CodeBlockKind::Indented => "",
                 };
-                let lang_str = info.split_whitespace().next().unwrap_or("");
-                let mermaid = MERMAID_INFO.as_ref().is_some_and(|re| re.is_match(info));
                 let mut code = String::new();
                 for next_event in iter.by_ref() {
                     match next_event {
@@ -204,57 +202,7 @@ pub fn render_markdown(text: &str) -> String {
                         _ => {}
                     }
                 }
-                if mermaid {
-                    events.push(Event::Html(mermaid_block(&code).into()));
-                } else if lang_str.is_empty()
-                    || code.len() > 1_000_000
-                    || code.lines().any(|l| l.len() > 100_000)
-                {
-                    let escaped = html::escape(&code);
-                    let block_html = format!(
-                        r#"<div class="codehilite"><pre><span></span><code>{}</code></pre></div>"#,
-                        escaped
-                    );
-                    events.push(Event::Html(block_html.into()));
-                } else {
-                    let syntax = SYNTAX_SET
-                        .find_syntax_by_token(lang_str)
-                        .unwrap_or_else(|| SYNTAX_SET.find_syntax_plain_text());
-                    let mut html_generator =
-                        syntect::html::ClassedHTMLGenerator::new_with_class_style(
-                            syntax,
-                            &SYNTAX_SET,
-                            CLASS_STYLE,
-                        );
-                    let mut highlighted = Ok(());
-                    for line in code.lines() {
-                        let line_with_nl = format!("{}\n", line);
-                        if html_generator
-                            .parse_html_for_line_which_includes_newline(&line_with_nl)
-                            .is_err()
-                        {
-                            highlighted = Err(());
-                            break;
-                        }
-                    }
-                    let block_html = match highlighted {
-                        Ok(()) => {
-                            let html_output = html_generator.finalize();
-                            format!(
-                                r#"<div class="codehilite"><pre><span></span><code>{}</code></pre></div>"#,
-                                html_output
-                            )
-                        }
-                        Err(()) => {
-                            let escaped = html::escape(&code);
-                            format!(
-                                r#"<div class="codehilite"><pre><span></span><code>{}</code></pre></div>"#,
-                                escaped
-                            )
-                        }
-                    };
-                    events.push(Event::Html(block_html.into()));
-                }
+                events.push(Event::Html(code_block_html(info, &code).into()));
             }
             _ => {
                 events.push(event);
@@ -860,6 +808,42 @@ fn setext_paragraphs(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+/// The HTML of a code block with the info string `info`: a mermaid diagram, or codehilite's
+/// markup, highlighted when a language is given.
+fn code_block_html(info: &str, code: &str) -> String {
+    let lang_str = info.split_whitespace().next().unwrap_or("");
+    if MERMAID_INFO.as_ref().is_some_and(|re| re.is_match(info)) {
+        return mermaid_block(code);
+    }
+    let plain = || {
+        format!(
+            r#"<div class="codehilite"><pre><span></span><code>{}</code></pre></div>"#,
+            html::escape(code)
+        )
+    };
+    if lang_str.is_empty() || code.len() > 1_000_000 || code.lines().any(|l| l.len() > 100_000) {
+        return plain();
+    }
+    let syntax = SYNTAX_SET
+        .find_syntax_by_token(lang_str)
+        .unwrap_or_else(|| SYNTAX_SET.find_syntax_plain_text());
+    let mut html_generator =
+        syntect::html::ClassedHTMLGenerator::new_with_class_style(syntax, &SYNTAX_SET, CLASS_STYLE);
+    for line in code.lines() {
+        let line_with_nl = format!("{}\n", line);
+        if html_generator
+            .parse_html_for_line_which_includes_newline(&line_with_nl)
+            .is_err()
+        {
+            return plain();
+        }
+    }
+    format!(
+        r#"<div class="codehilite"><pre><span></span><code>{}</code></pre></div>"#,
+        html_generator.finalize()
+    )
+}
+
 /// A title is inline Markdown, as admonition.py's `p.text`. One that pulldown-cmark reads as
 /// another block (`# x`, `- x`, raw HTML) stays plain text.
 fn render_title(title: &str, abbreviations: &Abbreviations, refs: &RefDefs) -> String {
@@ -895,11 +879,8 @@ fn inline_events<'a>(text: &'a str, refs: &RefDefs) -> Option<Vec<Event<'a>>> {
     }
 }
 
-/// toc.py's name for a heading whose content is the inline Markdown `text`.
-fn inline_name(text: &str, refs: &RefDefs) -> String {
-    let Some(inner) = inline_events(text, refs) else {
-        return String::new();
-    };
+/// toc.py's name for a heading whose content is the inline events `inner`.
+fn inline_name(inner: Vec<Event>) -> String {
     let level = pulldown_cmark::HeadingLevel::H1;
     let start = Tag::Heading {
         level,
