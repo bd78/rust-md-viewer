@@ -241,8 +241,8 @@ pub fn mermaid_block(source: &str) -> String {
 /// Returns the text and the fence (character, length) still open at its end.
 ///
 /// Block quotes and the blocks of a list item that follow a blank line (4-space indent, as
-/// Python-Markdown's ListIndentProcessor) are processed too, without their prefix.
-/// shortcut: the first block of a list item (`- !!! note`) is not; upgrade if documents need it.
+/// Python-Markdown's ListIndentProcessor) are processed too, without their prefix, and so
+/// is an item that starts with an admonition (`- !!! note`).
 fn preprocess(
     text: &str,
     depth: usize,
@@ -364,6 +364,48 @@ fn preprocess(
                     i += 1;
                 }
             }
+            continue;
+        } else if let Some(item) = list_item.filter(|m| {
+            depth < MAX_ADMONITION_DEPTH
+                && ADMONITION
+                    .as_ref()
+                    .zip(line.get(m.end()..))
+                    .is_some_and(|(re, rest)| re.is_match(rest))
+        }) {
+            // `- !!! note`: the item's content, as Python-Markdown's list processor gives it to
+            // admonition.py. Its first block keeps its indent; later indented blocks lose 4.
+            let mut inner = format!("{}\n", line.get(item.end()..).unwrap_or_default());
+            let mut first_block = true;
+            let mut end = i;
+            for (j, l) in lines.iter().enumerate().skip(i) {
+                if l.trim().is_empty() {
+                    first_block = false;
+                    continue;
+                }
+                let Some(dedented) = dedent(l) else { break };
+                for _ in end..j {
+                    inner.push('\n');
+                }
+                inner.push_str(if first_block { l } else { dedented });
+                inner.push('\n');
+                end = j + 1;
+            }
+            i = end;
+            let (body, _) = preprocess(&inner, depth + 1, titles, defs);
+            // One space after the marker: a wider gap would make the `<div>` line code.
+            out.push_str(item.as_str().trim_end());
+            out.push(' ');
+            for (n, l) in body.trim_end_matches('\n').lines().enumerate() {
+                if n > 0 && !l.is_empty() {
+                    // Python-Markdown's 4 spaces; `lists` maps them to the content column.
+                    out.push_str("    ");
+                }
+                out.push_str(l);
+                out.push('\n');
+            }
+            // The raw `</div>` block ends only at a blank line.
+            out.push('\n');
+            after_blank = true;
             continue;
         } else if let Some(ends) = opens_html_block(line) {
             if !ends_html_block(line, ends) {
@@ -1285,6 +1327,43 @@ mod tests {
         for (md, want) in cases {
             assert_renders(md, want);
         }
+    }
+
+    #[test]
+    fn an_admonition_on_a_list_items_first_line_matches_python() {
+        let cases = [
+            (
+                "- a\n\n- !!! tip \"T\"\n    body\n\n    after\n",
+                "<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n<div class=\"admonition tip\">\n<p class=\"admonition-title\">T</p>\n<p>body</p>\n</div>\n<p>after</p>\n</li>\n</ul>",
+            ),
+            // After a blank line, the admonition goes on at 8 spaces, as Python's does.
+            (
+                "* !!! note\n        b\n\n        c\n",
+                "<ul>\n<li>\n<div class=\"admonition note\">\n<p class=\"admonition-title\">Note</p>\n<div class=\"codehilite\"><pre><span></span><code>b\n</code></pre></div>\n<p>c</p>\n</div>\n</li>\n</ul>",
+            ),
+            (
+                "- !!! note\n\n    body\n",
+                "<ul>\n<li>\n<div class=\"admonition note\">\n<p class=\"admonition-title\">Note</p>\n</div>\n<p>body</p>\n</li>\n</ul>",
+            ),
+        ];
+        for (md, want) in cases {
+            assert_renders_like(md, want);
+        }
+        assert!(!render_markdown("- text !!! note\n    b\n").contains("admonition"));
+        // A wide gap or a tab after the marker is still the item's content, not code.
+        for md in ["-      !!! note\n    x\n", "1.\t!!! note\n    x\n"] {
+            let body = render_markdown(md);
+            assert!(
+                body.contains("<div class=\"admonition note\">"),
+                "{md:?}: {body}"
+            );
+            assert!(!body.contains("<code>"), "{md:?}: {body}");
+        }
+        // Items nested in first-line admonitions are bounded.
+        let deep: String = (0..200)
+            .map(|k| format!("{}- !!! note\n", "    ".repeat(k)))
+            .collect();
+        assert!(render_markdown(&deep).matches("admonition note").count() <= MAX_ADMONITION_DEPTH);
     }
 
     #[test]
