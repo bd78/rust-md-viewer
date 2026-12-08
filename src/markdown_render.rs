@@ -1911,6 +1911,38 @@ Content
                 &[],
             ),
             (
+                "table alignment",
+                "| a | b |\n|:-|-:|\n| c | d |\n",
+                &[
+                    r#"<th style="text-align: left">a</th>"#,
+                    r#"<th style="text-align: right">b</th>"#,
+                    r#"<td style="text-align: left">c</td>"#,
+                    r#"<td style="text-align: right">d</td>"#,
+                ],
+                &["text-align: left;", "text-align: right;"],
+            ),
+            (
+                "heading attributes",
+                "## Title {: .x #y }\n",
+                &[r#"<h2 class="x" id="y">Title"#],
+                &["{:"],
+            ),
+            (
+                "tight task list",
+                "- [ ] open\n- [x] done\n",
+                &[
+                    r#"<li class="task-item"><input type="checkbox" disabled> open</li>"#,
+                    r#"<li class="task-item"><input type="checkbox" disabled checked> done</li>"#,
+                ],
+                &["[ ]", "[x]"],
+            ),
+            (
+                "loose task list keeps the brackets",
+                "- [ ] open\n\n- [x] done\n",
+                &["<p>[ ] open</p>", "<p>[x] done</p>"],
+                &["<input", "task-item"],
+            ),
+            (
                 "footnote",
                 "x[^1]\n\n[^1]: note\n",
                 &[r##"<sup id="fnref:1"><a class="footnote-ref" href="#fn:1">1</a></sup>"##],
