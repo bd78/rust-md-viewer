@@ -1844,6 +1844,20 @@ mod tests {
     }
 
     #[test]
+    fn a_heading_takes_its_attribute_list_before_emphasis_inside_it() {
+        // py-md-view output: attr_list walks the tree parent first, so the heading, term or
+        // cell takes ` {.z}` before the emphasis reads its tail.
+        assert_renders(
+            "# c *d*{.y} e {.z}",
+            "<h1 class=\"z\" id=\"c-d-e\">c <em class=\"y\">d</em> e<a class=\"headerlink\" href=\"#c-d-e\" title=\"Permanent link\"></a></h1>",
+        );
+        assert_renders_like(
+            "| a |\n|---|\n| c *d*{.y} e {.z} |\n\nTerm *d*{.y} e {.z}\n:   def\n",
+            "<table><thead><tr><th>a</th></tr></thead><tbody><tr><td class=\"z\">c <em class=\"y\">d</em> e</td></tr></tbody></table><dl><dt class=\"z\">Term <em class=\"y\">d</em> e</dt><dd>def</dd></dl>",
+        );
+    }
+
+    #[test]
     fn a_heading_ends_a_list_item_without_a_blank_line() {
         let body = render_markdown("- item\n# Heading\n\n    code\n");
         assert!(body.contains("<code>code\n</code>"), "{body}");
@@ -1885,6 +1899,23 @@ mod tests {
             &format!(
                 "{reference}<ul><li><p>item</p></li><li>{section}</li><li><p>last</p></li></ul>"
             ),
+        );
+    }
+
+    #[test]
+    fn a_tight_item_holding_the_footnote_marker_with_more_is_replaced_like_python() {
+        let section = "<div class=\"footnote\">\n<hr />\n<ol>\n<li id=\"fn:a\">\n<p>note&#160;<a class=\"footnote-backref\" href=\"#fnref:a\" title=\"Jump back to footnote 1 in the text\">&#8617;</a></p>\n</li>\n</ol>\n</div>";
+        let reference =
+            "<p>A<sup id=\"fnref:a\"><a class=\"footnote-ref\" href=\"#fn:a\">1</a></sup></p>";
+        // py-md-view output: footnotes.py replaces the `<li>` whose text holds the marker,
+        // with its other text and its nested list.
+        assert_renders_like(
+            "- foo ///Footnotes Go Here///\n\nA[^a]\n\n[^a]: note\n",
+            &format!("<ul>{section}</ul>{reference}"),
+        );
+        assert_renders_like(
+            "- ///Footnotes Go Here///\n    - nested\n- other\n\nA[^a]\n\n[^a]: note\n",
+            &format!("<ul>{section}<li>other</li></ul>{reference}"),
         );
     }
 
