@@ -7,13 +7,23 @@ use super::{
     closes_fence, content_column, dedent, ends_html_block, opens_fence, opens_html_block,
     LIST_ITEM, MAX_ADMONITION_DEPTH,
 };
+use regex::Regex;
 use std::borrow::Cow;
+use std::sync::LazyLock;
+
+/// CommonMark's `1)` ordered marker, which Python-Markdown reads as text.
+static PAREN_ITEM: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^ {0,3}[0-9]{1,9}\)(?:[ \t]|$)").ok());
+
+fn is_paren_item(line: &str) -> bool {
+    PAREN_ITEM.as_ref().is_some_and(|re| re.is_match(line))
+}
 
 pub(super) fn python_indents(text: &str) -> Cow<'_, str> {
     let Some(re) = LIST_ITEM.as_ref() else {
         return Cow::Borrowed(text);
     };
-    if !text.lines().any(|l| re.is_match(l)) {
+    if !text.lines().any(|l| re.is_match(l) || is_paren_item(l)) {
         return Cow::Borrowed(text);
     }
     let lines: Vec<&str> = text.lines().collect();
@@ -116,6 +126,7 @@ fn rewrite(lines: &[&str], depth: usize, out: &mut String) {
             after_blank = false;
             continue;
         }
+        let paren = !indented && is_paren_item(line);
         let line = if indented {
             Cow::Borrowed(line)
         } else if let Some(m) = LIST_ITEM
@@ -159,6 +170,11 @@ fn rewrite(lines: &[&str], depth: usize, out: &mut String) {
                 item = None;
             }
             Cow::Borrowed(line)
+        };
+        let line = if paren {
+            Cow::Owned(escape_marker(&line))
+        } else {
+            line
         };
         push(out, &line);
         after_blank = false;
@@ -254,6 +270,24 @@ mod tests {
             (
                 "<div markdown=\"1\">\n- a\n* b\n1. c\n</div>\n",
                 "<div>\n<ul>\n<li>a</li>\n<li>b\n1. c</li>\n</ul>\n</div>",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_parenthesis_after_a_number_is_not_a_list_marker() {
+        assert_like_python(&[
+            ("1) a\n2) b\n", "<p>1) a\n2) b</p>"),
+            ("1)\n", "<p>1)</p>"),
+            ("1. a\n2) b\n", "<ol>\n<li>a\n2) b</li>\n</ol>"),
+            ("1. a\n\n1) b\n", "<ol>\n<li>a</li>\n</ol>\n<p>1) b</p>"),
+            (
+                "- a\n\n    1) b\n    2) c\n",
+                "<ul>\n<li>\n<p>a</p>\n<p>1) b\n2) c</p>\n</li>\n</ul>",
+            ),
+            (
+                "```\n1) a\n```\n",
+                "<div class=\"codehilite\"><pre><span></span><code>1) a\n</code></pre></div>",
             ),
         ]);
     }

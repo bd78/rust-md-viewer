@@ -48,9 +48,9 @@ static MERMAID_INFO: LazyLock<Option<Regex>> =
 static ABBR_DEF: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^\*\[([^\\]*?)\] ?: *(.*)$").ok());
 
-/// A list item's marker and the space after it.
+/// A list item's marker and the space after it. Python-Markdown has no `1)` marker.
 static LIST_ITEM: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^ {0,3}(?:[-*+]|[0-9]{1,9}[.)])(?:[ \t]+|$)").ok());
+    LazyLock::new(|| Regex::new(r"^ {0,3}(?:[-*+]|[0-9]{1,9}\.)(?:[ \t]+|$)").ok());
 
 /// Admonitions, block quotes and list items nested deeper than this stay text.
 const MAX_ADMONITION_DEPTH: usize = 16;
