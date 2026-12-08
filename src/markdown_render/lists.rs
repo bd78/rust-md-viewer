@@ -28,7 +28,7 @@ pub(super) fn python_indents(text: &str) -> Cow<'_, str> {
     }
     let lines: Vec<&str> = text.lines().collect();
     let mut out = String::with_capacity(text.len() + 16);
-    rewrite(&lines, 0, &mut out);
+    rewrite(&lines, 0, false, &mut out);
     Cow::Owned(out)
 }
 
@@ -41,7 +41,7 @@ pub(super) fn is_atx_heading(line: &str) -> bool {
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
 }
 
-fn rewrite(lines: &[&str], depth: usize, out: &mut String) {
+fn rewrite(lines: &[&str], depth: usize, continues: bool, out: &mut String) {
     let push = |out: &mut String, line: &str| {
         out.push_str(line);
         out.push('\n');
@@ -54,6 +54,11 @@ fn rewrite(lines: &[&str], depth: usize, out: &mut String) {
     // that ends at a blank line.
     let mut html: Option<Option<&[&str]>> = None;
     let mut after_blank = true;
+    // The last line was paragraph text; in a table, after its delimiter row.
+    let mut para = false;
+    let mut table = false;
+    // `lines` go on an item's first paragraph: a list may start in it, until a blank line.
+    let mut continues = continues;
     let mut i = 0;
     while let Some(&line) = lines.get(i) {
         i += 1;
@@ -78,12 +83,14 @@ fn rewrite(lines: &[&str], depth: usize, out: &mut String) {
         if line.trim().is_empty() {
             push(out, line);
             after_blank = true;
+            (para, table, continues) = (false, false, false);
             continue;
         }
         if let Some(open) = opens_fence(line) {
             fence = Some(open);
             push(out, line);
             after_blank = false;
+            para = false;
             continue;
         }
         let indented = dedent(line).is_some();
@@ -105,7 +112,7 @@ fn rewrite(lines: &[&str], depth: usize, out: &mut String) {
                 .map(|l| dedent(l).unwrap_or(""))
                 .collect();
             let mut nested = String::new();
-            rewrite(&inner, depth + 1, &mut nested);
+            rewrite(&inner, depth + 1, !after_blank, &mut nested);
             for l in nested.lines() {
                 if !l.is_empty() {
                     out.extend(std::iter::repeat_n(' ', column));
@@ -114,6 +121,7 @@ fn rewrite(lines: &[&str], depth: usize, out: &mut String) {
             }
             i = end;
             after_blank = false;
+            para = false;
             continue;
         }
         if !indented && after_blank && starts_html(line) {
@@ -124,14 +132,20 @@ fn rewrite(lines: &[&str], depth: usize, out: &mut String) {
             item = None;
             push(out, line);
             after_blank = false;
+            para = false;
             continue;
         }
         let paren = !indented && is_paren_item(line);
+        // Whether this line is paragraph text a list marker on the next line cannot interrupt.
+        let mut text = false;
         let line = if indented {
+            // Indented: the paragraph's continuation, or code.
+            text = para;
             Cow::Borrowed(line)
         } else if let Some(m) = LIST_ITEM
             .as_ref()
-            .filter(|_| !is_thematic_break(line))
+            // A rule, or a setext underline (`text` then `-`), is not an item.
+            .filter(|_| !is_thematic_break(line) && !line.trim().bytes().all(|b| b == b'-'))
             .and_then(|re| re.find(line))
         {
             // In a list, a marker indented less than 4 spaces is the next item.
@@ -147,6 +161,11 @@ fn rewrite(lines: &[&str], depth: usize, out: &mut String) {
                 c => c.unwrap_or('-'),
             };
             match item {
+                // Python-Markdown: a list does not interrupt a paragraph; the marker is text.
+                None if para => {
+                    text = true;
+                    Cow::Owned(escape_marker(line))
+                }
                 // sane_lists: a marker of the other list type is text in the item's paragraph.
                 Some((_, list)) if (list == '.') != (marker == '.') && !after_blank => {
                     Cow::Owned(escape_marker(line))
@@ -161,16 +180,21 @@ fn rewrite(lines: &[&str], depth: usize, out: &mut String) {
                     Cow::Borrowed(line)
                 }
             }
-        } else if after_blank && item.is_some() {
-            // A paragraph after a blank line, indented less than 4 spaces, ends the list.
-            item = None;
-            Cow::Borrowed(line.trim_start_matches(' '))
         } else {
-            if after_blank || is_atx_heading(line) || is_thematic_break(line) {
+            table |= is_table_delimiter(line);
+            text = !continues && !table && is_paragraph_text(line);
+            if after_blank && item.is_some() {
+                // A paragraph after a blank line, indented less than 4 spaces, ends the list.
                 item = None;
+                Cow::Borrowed(line.trim_start_matches(' '))
+            } else {
+                if after_blank || is_atx_heading(line) || is_thematic_break(line) {
+                    item = None;
+                }
+                Cow::Borrowed(line)
             }
-            Cow::Borrowed(line)
         };
+        para = text;
         let line = if paren {
             Cow::Owned(escape_marker(&line))
         } else {
@@ -189,6 +213,28 @@ fn starts_html(line: &str) -> bool {
             .strip_prefix('<')
             .and_then(|r| r.chars().next())
             .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'))
+}
+
+/// A line a list marker on the next line cannot interrupt in Python-Markdown: not a heading,
+/// a setext underline, raw HTML, a block quote or a link definition, after which a list starts.
+fn is_paragraph_text(line: &str) -> bool {
+    let rest = line.trim_start_matches(' ');
+    let underline = rest.trim_end();
+    !(is_atx_heading(line)
+        || is_thematic_break(line)
+        || underline.bytes().all(|b| b == b'=')
+        || underline.bytes().all(|b| b == b'-')
+        || rest.starts_with(['<', '>'])
+        || (rest.starts_with('[') && rest.contains("]:")))
+}
+
+/// A table's delimiter row, `|---|:--:|`: the rows after it are not paragraph text.
+fn is_table_delimiter(line: &str) -> bool {
+    line.contains('|')
+        && line.contains('-')
+        && line
+            .bytes()
+            .all(|b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t'))
 }
 
 /// `***`, `- - -`, `___`: a rule, not a list item.
@@ -290,5 +336,51 @@ mod tests {
                 "<div class=\"codehilite\"><pre><span></span><code>1) a\n</code></pre></div>",
             ),
         ]);
+    }
+
+    #[test]
+    fn a_list_does_not_interrupt_a_paragraph() {
+        let h2 = "<h2 id=\"text\">text<a class=\"headerlink\" href=\"#text\" title=\"Permanent link\"></a></h2>";
+        assert_like_python(&[
+            ("text\n- a\n- b\n", "<p>text\n- a\n- b</p>"),
+            ("text\n1. a\n", "<p>text\n1. a</p>"),
+            (
+                "text\n1. a\n2. b\n\n- c\n",
+                "<p>text\n1. a\n2. b</p>\n<ul>\n<li>c</li>\n</ul>",
+            ),
+            ("text\n- a\n\n- b\n", "<p>text\n- a</p>\n<ul>\n<li>b</li>\n</ul>"),
+            ("- a\n\npara\n- b\n", "<ul>\n<li>a</li>\n</ul>\n<p>para\n- b</p>"),
+            (
+                "- a\n\n    text\n    - b\n",
+                "<ul>\n<li>\n<p>a</p>\n<p>text\n- b</p>\n</li>\n</ul>",
+            ),
+            (
+                "!!! note\n    text\n    - a\n",
+                "<div class=\"admonition note\">\n<p class=\"admonition-title\">Note</p>\n<p>text\n- a</p>\n</div>",
+            ),
+            ("a | b\n- c\n", "<p>a | b\n- c</p>"),
+            // A list may start after these.
+            ("text\n-\n", h2),
+            ("text\n- \n", h2),
+            ("text\n* * *\n", "<p>text</p>\n<hr />"),
+            (
+                "# h\n- a\n",
+                "<h1 id=\"h\">h<a class=\"headerlink\" href=\"#h\" title=\"Permanent link\"></a></h1>\n<ul>\n<li>a</li>\n</ul>",
+            ),
+            (
+                "text\n===\n- a\n",
+                "<h1 id=\"text\">text<a class=\"headerlink\" href=\"#text\" title=\"Permanent link\"></a></h1>\n<ul>\n<li>a</li>\n</ul>",
+            ),
+            ("[x]: http://e.com\n- a\n", "<ul>\n<li>a</li>\n</ul>"),
+            (
+                "```\ncode\n```\n- a\n",
+                "<div class=\"codehilite\"><pre><span></span><code>code\n</code></pre></div>\n<ul>\n<li>a</li>\n</ul>",
+            ),
+            ("text\n<div>\n- a\n", "<p>text</p>\n<div>\n- a"),
+        ]);
+        // In an item's first paragraph a nested list may start (Python keeps the 4 spaces
+        // before `text`, which pulldown-cmark drops).
+        let body = render_markdown("- a\n    text\n    - b\n");
+        assert!(body.contains("text\n<ul>\n<li>b</li>"), "{body}");
     }
 }
