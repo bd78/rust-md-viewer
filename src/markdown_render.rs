@@ -588,10 +588,11 @@ fn heading_edits(text: &str) -> [Option<(usize, char)>; 2] {
 /// after the hashes, even inside a paragraph; CommonMark needs the space. It is added to
 /// such lines, and the closing hashes are read as Python-Markdown does (`heading_edits`),
 /// outside the code blocks, raw HTML blocks and tables pulldown-cmark finds, so those stay
-/// as written. Lines inside a container (`> #x`, `- #x`, indented) are not read.
+/// as written. Paragraph lines inside block quotes and list items are read too, where
+/// Python-Markdown reads them (`container_heading`).
 fn hash_headings(text: &str) -> std::borrow::Cow<'_, str> {
-    // The byte offsets where a character is inserted, in order.
-    let mut edits = std::iter::once(0)
+    // The byte offsets where a character is inserted.
+    let mut edits: Vec<(usize, char)> = std::iter::once(0)
         .chain(text.match_indices('\n').map(|(i, _)| i + 1))
         .flat_map(|i| {
             heading_edits(text.get(i..).unwrap_or_default())
@@ -599,21 +600,80 @@ fn hash_headings(text: &str) -> std::borrow::Cow<'_, str> {
                 .flatten()
                 .map(move |(at, c)| (i + at, c))
         })
-        .peekable();
-    if edits.peek().is_none() {
+        .collect();
+    let nested = text.lines().any(|line| {
+        !line.starts_with('#')
+            && line
+                .trim_start_matches(|c: char| " \t>-*+.".contains(c) || c.is_ascii_digit())
+                .starts_with('#')
+    });
+    if edits.is_empty() && !nested {
         return std::borrow::Cow::Borrowed(text);
     }
     // Code, raw HTML and tables (which tables.py reads before hashheader) are kept.
-    let mut kept = Parser::new_ext(text, options())
-        .into_offset_iter()
-        .filter(|(event, _)| {
-            matches!(
-                event,
-                Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::Table(_))
-            )
-        })
-        .map(|(_, range)| range)
-        .peekable();
+    let mut kept = Vec::new();
+    // The open block quotes (`None`) and list items (the offset of their marker), outermost first.
+    let mut containers = Vec::new();
+    // Where the first line of the paragraph being read starts, whether the last event ended
+    // one of its lines, and whether it opened a list item.
+    let mut paragraph = None;
+    let mut after_break = false;
+    let mut after_item = false;
+    for (event, range) in Parser::new_ext(text, options()).into_offset_iter() {
+        let at = range.start;
+        let inline = match &event {
+            Event::Start(tag) => matches!(
+                tag,
+                Tag::Emphasis
+                    | Tag::Strong
+                    | Tag::Strikethrough
+                    | Tag::Link { .. }
+                    | Tag::Image { .. }
+            ),
+            Event::End(tag) => matches!(
+                tag,
+                TagEnd::Emphasis
+                    | TagEnd::Strong
+                    | TagEnd::Strikethrough
+                    | TagEnd::Link
+                    | TagEnd::Image
+            ),
+            Event::Rule | Event::Html(_) => false,
+            _ => true,
+        };
+        // pulldown-cmark's headings are read too: their closing hashes, and a setext
+        // heading's lines, which Python-Markdown reads for `#` first. A tight item's text
+        // has no paragraph around it.
+        let opens = matches!(event, Event::Start(Tag::Paragraph | Tag::Heading { .. }))
+            || (inline && after_item);
+        if !inline {
+            paragraph = None;
+        }
+        if opens || (after_break && paragraph.is_some()) {
+            let line = text
+                .get(..at)
+                .and_then(|before| before.rfind('\n'))
+                .map_or(0, |i| i + 1);
+            let first = *paragraph.get_or_insert(line);
+            if container_heading(text, at, line, &containers, first) {
+                let line = heading_edits(text.get(at..).unwrap_or_default());
+                edits.extend(line.into_iter().flatten().map(|(i, c)| (at + i, c)));
+            }
+        }
+        after_item = matches!(event, Event::Start(Tag::Item));
+        after_break = paragraph.is_some() && matches!(event, Event::SoftBreak | Event::HardBreak);
+        match event {
+            Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::Table(_)) => kept.push(range),
+            Event::Start(Tag::BlockQuote(_)) => containers.push(None),
+            Event::Start(Tag::Item) => containers.push(Some(at)),
+            Event::End(TagEnd::BlockQuote(..) | TagEnd::Item) => {
+                containers.pop();
+            }
+            _ => {}
+        }
+    }
+    edits.sort_by_key(|&(at, _)| at);
+    let mut kept = kept.into_iter().peekable();
     let mut out = String::with_capacity(text.len() + 16);
     let mut copied = 0;
     // Both run in document order, and the kept blocks do not overlap.
@@ -630,6 +690,75 @@ fn hash_headings(text: &str) -> std::borrow::Cow<'_, str> {
     }
     out.push_str(text.get(copied..).unwrap_or_default());
     std::borrow::Cow::Owned(out)
+}
+
+/// Whether Python-Markdown reads the paragraph line whose text starts at `at` for a `#`
+/// heading: what comes before it on its line must be exactly what Python-Markdown strips for
+/// each container pulldown-cmark found around it, outermost first (`containers`, see
+/// `hash_headings`). A block quote strips `[ ]{0,3}>[ ]?`, so any of its lines is read, even
+/// mid-paragraph. A list item strips its marker and the spaces after it on its first line, and
+/// four spaces or a tab on its other lines, but the later lines of a paragraph that starts on
+/// the marker line are the item's text (`- a` then `    #b`). A line with spaces left over is
+/// not read (`- a`, a blank line, `  #b`, which ends the list there), nor one at column 0,
+/// which `hash_headings` reads anyway.
+/// `line_start` and `paragraph` are where the line and the paragraph's first line start.
+fn container_heading(
+    text: &str,
+    at: usize,
+    line_start: usize,
+    containers: &[Option<usize>],
+    paragraph: usize,
+) -> bool {
+    let mut rest = text.get(line_start..at).unwrap_or_default();
+    if rest.is_empty() || containers.is_empty() {
+        return false;
+    }
+    for container in containers {
+        let stripped = match *container {
+            None => {
+                let quote = rest.trim_start_matches(' ');
+                (rest.len() - quote.len() <= 3)
+                    .then_some(quote)
+                    .and_then(|quote| quote.strip_prefix('>'))
+                    .map(|quote| quote.strip_prefix(' ').unwrap_or(quote))
+            }
+            Some(marker) if marker >= line_start => list_marker(rest),
+            // A lazy line at column 0 of a block quote's text (`> - a` then `> #b`) ends the
+            // item, as a line at column 0 of the document does.
+            Some(_) if rest.is_empty() => return true,
+            Some(_) => Some(
+                rest.strip_prefix("    ")
+                    .or_else(|| rest.strip_prefix('\t'))
+                    .unwrap_or(rest),
+            ),
+        };
+        match stripped {
+            Some(stripped) => rest = stripped,
+            None => return false,
+        }
+    }
+    let item_text = matches!(containers.last(), Some(Some(marker)) if *marker >= paragraph);
+    rest.is_empty() && (line_start == paragraph || !item_text)
+}
+
+/// What is left of `line` after a list marker Python-Markdown reads (`-`, `*`, `+` or `1.`, up
+/// to three spaces before it) and the spaces after it, or `None` when it does not start with one.
+fn list_marker(line: &str) -> Option<&str> {
+    let marker = line.trim_start_matches(' ');
+    if line.len() - marker.len() > 3 {
+        return None;
+    }
+    let digits = marker.len()
+        - marker
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .len();
+    let after = match digits {
+        0 => marker.strip_prefix(['-', '*', '+'])?,
+        1..=9 => marker.get(digits..)?.strip_prefix('.')?,
+        _ => return None,
+    };
+    let rest = after.trim_start_matches([' ', '\t']);
+    (rest.len() < after.len()).then_some(rest)
 }
 
 /// Python-Markdown's setext heading is one line of text and its underline; under a paragraph of
@@ -2272,6 +2401,61 @@ Content
         assert_renders(
             "```\n#a#\n```\n",
             "<div class=\"codehilite\"><pre><span></span><code>#a#\n</code></pre></div>",
+        );
+    }
+
+    #[test]
+    fn hash_lines_in_block_quotes_and_list_items_are_read_like_python() {
+        // Expected values are py-md-view's render_markdown output, whitespace between tags aside.
+        let h = |id: &str| {
+            format!(
+                r##"<h1 id="{id}">{id}<a class="headerlink" href="#{id}" title="Permanent link"></a></h1>"##
+            )
+        };
+        let (a, b) = (h("a"), h("b"));
+        let quote = |inner: &str| format!("<blockquote>{inner}</blockquote>");
+        let item = |inner: &str| format!("<ul><li>{inner}</li></ul>");
+        // In a block quote, any line, even mid-paragraph.
+        assert_renders_like("> #b\n", &quote(&b));
+        assert_renders_like(">#b\n", &quote(&b));
+        assert_renders_like("> > #b\n", &quote(&quote(&b)));
+        assert_renders_like("> a\n> #b\n> c\n", &quote(&format!("<p>a</p>{b}<p>c</p>")));
+        assert_renders_like("> # b#\n", &quote(&b));
+        assert_renders_like("> #b\n> ===\n", &quote(&format!("{b}<p>===</p>")));
+        assert_renders_like("> - a\n> #b\n", &quote(&format!("<ul><li>a</li></ul>{b}")));
+        // In a list item, its first line and lines indented four spaces after a blank line.
+        assert_renders_like("- #b\n", &item(&b));
+        assert_renders_like("-  #b\n", &item(&b));
+        assert_renders_like("1. #b\n", &format!("<ol><li>{b}</li></ol>"));
+        assert_renders_like("- a\n- #b\n", &format!("<ul><li>a</li><li>{b}</li></ul>"));
+        assert_renders_like("> - #b\n", &quote(&item(&b)));
+        assert_renders_like("- > #b\n", &item(&quote(&b)));
+        assert_renders_like("- a\n    - #b\n", &item(&format!("a\n{}", item(&b))));
+        assert_renders_like("- a\n\n    #b\n", &item(&format!("<p>a</p>{b}")));
+        assert_renders_like("- a\n\n\t#b\n", &item(&format!("<p>a</p>{b}")));
+        assert_renders_like(
+            "- a\n\n    c\n    #b\n",
+            &item(&format!("<p>a</p><p>c</p>{b}")),
+        );
+        assert_renders_like(
+            "- a\n\n    #b\n    c\n",
+            &item(&format!("<p>a</p>{b}<p>c</p>")),
+        );
+        assert_renders_like("- > a\n  > #b\n", &item(&quote(&format!("<p>a</p>{b}"))));
+        assert_renders_like(
+            "- a\n    - b\n    #a\n",
+            &format!("<ul><li>a\n<ul><li>b</li></ul>{a}</li></ul>"),
+        );
+        // Kept as text: an item's later lines, a line with spaces left over, code.
+        assert_renders_like("- a\n    #b\n", &item("a\n#b"));
+        assert_renders_like("- a\n  #b\n", &item("a\n#b"));
+        assert_renders_like("- a\n\n  #b\n", "<ul><li>a</li></ul><p>#b</p>");
+        assert_renders_like("- a\n\n     #b\n", &item("<p>a</p><p>#b</p>"));
+        assert_renders_like("1. a\n\n   #b\n", "<ol><li>a</li></ol><p>#b</p>");
+        assert_renders_like(">  #b\n", &quote("<p>#b</p>"));
+        assert_renders_like(
+            "    > #b\n",
+            "<div class=\"codehilite\"><pre><span></span><code>&gt; #b\n</code></pre></div>",
         );
     }
 
