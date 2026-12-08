@@ -636,7 +636,7 @@ Recorded when #52 merged. Each is a finding from the CodeRabbit CLI review that 
 
 ### Behaviour
 - [x] `--no-mermaid` (`src/host.rs`, `render_document`): the callback text is replaced across the whole document, and `applyStyle` still calls `renderMermaid`, so diagrams are not fully disabled. Pass the setting into the page template and guard every Mermaid entry point.
-- [ ] Newer page load discarded (`src/host.rs`, Load guard): a failed newer load does not settle the discarded older page, so its bridge calls fail with "stale page". Settle it through the pending-state path. Not yet checked: the failed-load tests cover the shown page, not a superseded older page; verify before ticking.
+- [x] Newer page load discarded (`src/host.rs`, Load guard): a failed newer load does not settle the discarded older page, so its bridge calls fail with "stale page". Settle it through the pending-state path. Done in #51 (commit `2f27c3d`): a superseded load is settled as failed; `a_superseded_page_that_never_loaded_gives_the_screen_back` checks the page on screen comes back.
 - [x] `~//a.md` (`src/cli.rs`): repeated separators after `~` drop the home directory. Strip leading separators before joining.
 - [x] Heading inline code id: `## Use `code`{.x}` gets id `use`, not `use-code`.
 - [ ] Heading ids with attribute lists in edge cases (`src/markdown_render.rs`, `heading_names`): names come from the events after attr_list, so a list split across a soft line break (`{.x` newline `.y}`) is read as one list; a heading with raw HTML inside a quoted attribute value (`{.x title="<b>"}`) keeps the wrong id; a heading's names do not follow attr_list's run rules after an element that starts a run inside emphasis.
