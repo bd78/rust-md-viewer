@@ -109,9 +109,8 @@ const CLOSE: &str = "<!--md_in_html:end--!>";
 /// Python-Markdown's list processor adds the items of a list straight inside a block-mode
 /// `<ul>`/`<ol>` to that element, with no list of their own, and their text is never put in
 /// a `<p>` because blank lines separate them. pulldown-cmark nests a new list there, so its
-/// start and end, and the first paragraph tags of each item, are dropped here.
-/// shortcut: a later paragraph in such an item stays in a `<p>`, where Python-Markdown reads
-/// it as code outside the item; upgrade if documents use it.
+/// start and end, and the first paragraph tags of each item, are dropped here, and so are the
+/// `BREAK` lines that make an indented block after an item code (`ItemCode`).
 pub(super) fn merge_lists(events: Vec<Event<'_>>) -> Vec<Event<'_>> {
     #[derive(PartialEq)]
     enum Open {
@@ -134,6 +133,12 @@ pub(super) fn merge_lists(events: Vec<Event<'_>>) -> Vec<Event<'_>> {
             }
         }
         match event {
+            Event::Html(text) if text.contains(BREAK) => {
+                let rest = text.replace(BREAK, "");
+                if !rest.trim().is_empty() {
+                    out.push(Event::Html(rest.into()));
+                }
+            }
             Event::Html(text) if text.contains("<!--md_in_html:") => {
                 let parent = stack.len().saturating_sub(1);
                 if text.contains(CLOSE) {
@@ -183,17 +188,63 @@ pub(super) fn apply<'t>(text: &'t str, headings: &mut Vec<SpanHeading>) -> Cow<'
             .get_or_init(|| Parser::new_ext(text, super::options()))
             .reference_definitions()
     };
-    rewrite(&lines, 0, &refs, headings, &mut out);
+    rewrite(&lines, 0, false, &refs, headings, &mut out);
     Cow::Owned(out)
 }
 
+/// A line that ends a list and renders nothing; `merge_lists` removes it.
+const BREAK: &str = "<!--md_in_html:break-->";
+
+/// Python-Markdown's list processor in a block-mode `<ul>`/`<ol>`: a line indented 4 spaces or
+/// more after a blank line is a code block after the item, not part of it, because the items
+/// have no list of their own for it to continue.
+#[derive(Default)]
+struct ItemCode {
+    /// A list item is open.
+    open: bool,
+    /// The line before was blank.
+    blank: bool,
+}
+
+impl ItemCode {
+    /// Reads `line`: whether `BREAK` goes before it, to end the list so it reads as code.
+    fn breaks_before(&mut self, line: &str) -> bool {
+        if line.trim().is_empty() {
+            self.blank = true;
+            return false;
+        }
+        let blank = std::mem::take(&mut self.blank);
+        let mut indent = 0;
+        for c in line.chars() {
+            match c {
+                ' ' => indent += 1,
+                '\t' => indent += 4 - indent % 4,
+                _ => break,
+            }
+        }
+        if indent < 4
+            && super::LIST_ITEM
+                .as_ref()
+                .is_some_and(|re| re.is_match(line))
+        {
+            self.open = true;
+        } else if blank && (indent == 0 || indent >= 4) {
+            return std::mem::take(&mut self.open) && indent >= 4;
+        }
+        false
+    }
+}
+
+/// Rewrites `lines`; `list` says they are the content of a block-mode `<ul>`/`<ol>`.
 fn rewrite<'r>(
     lines: &[&str],
     depth: usize,
+    list: bool,
     refs: &dyn Fn() -> &'r RefDefs<'r>,
     headings: &mut Vec<SpanHeading>,
     out: &mut String,
 ) {
+    let mut item_code = ItemCode::default();
     let mut fence: Option<(char, usize)> = None;
     // The last line with a `-->`: a comment opened on a line can close only on a later one.
     let last_close = lines.iter().rposition(|l| l.contains("-->"));
@@ -207,6 +258,7 @@ fn rewrite<'r>(
         let (tag_line, extra) = joined
             .as_ref()
             .map_or((line, 0), |(text, n)| (text.as_str(), *n));
+        let fenced = fence.is_some();
         if in_comment {
             // A comment's text is not a fence, nor a tag; after its closer the line is read again.
             in_comment = match line.find("-->") {
@@ -226,6 +278,8 @@ fn rewrite<'r>(
             element_open(tag_line).filter(|_| depth < MAX_ADMONITION_DEPTH)
         {
             i += extra;
+            // An element ends the list item it follows.
+            item_code = ItemCode::default();
             let line = tag_line;
             let (inner, end, used) = element(first, lines.get(i..).unwrap_or(&[]), &tag, |n| {
                 may_close(i - 1 + n)
@@ -294,7 +348,7 @@ fn rewrite<'r>(
                     _ => OPEN_BLOCK,
                 };
                 out.push_str(&format!("<{tag}{attrs}>{open}\n\n"));
-                rewrite(&inner, depth + 1, refs, headings, out);
+                rewrite(&inner, depth + 1, open == OPEN_LIST, refs, headings, out);
                 // A blank line ends the raw HTML block, so the Markdown after it is not part of it.
                 out.push_str(&format!("\n</{tag}>{CLOSE}\n\n"));
             }
@@ -325,6 +379,10 @@ fn rewrite<'r>(
                 in_comment = opens_comment(&after, may_close(i - 1));
             }
             continue;
+        }
+        if list && !fenced && item_code.breaks_before(line) {
+            out.push_str(BREAK);
+            out.push('\n');
         }
         out.push_str(line);
         out.push('\n');
@@ -834,6 +892,49 @@ mod tests {
             render("<ul markdown=\"1\">\n<div markdown=\"1\">\n- a\n</div>\n</ul>\n").trim_end(),
             "<ul>\n<div>\n<ul>\n<li>a</li>\n</ul>\n</div>\n</ul>"
         );
+    }
+
+    #[test]
+    fn an_indented_block_after_an_item_in_a_block_mode_list_is_code_like_python() {
+        // Expected values are py-md-view's render_markdown output, whitespace between tags
+        // squeezed.
+        let code = |text: &str| {
+            format!("<div class=\"codehilite\"><pre><span></span><code>{text}</code></pre></div>")
+        };
+        let cases = [
+            (
+                "<ul markdown=\"1\">\n- a\n\n    para\n</ul>\n",
+                format!("<ul><li>a</li>{}</ul>", code("para\n")),
+            ),
+            (
+                "<ul markdown=\"1\">\n- a\n\n    para\n- b\n</ul>\n",
+                format!("<ul><li>a</li>{}<li>b</li></ul>", code("para\n")),
+            ),
+            (
+                "<ul markdown=\"1\">\n- a\n\n    p1\n\n    p2\n</ul>\n",
+                format!("<ul><li>a</li>{}</ul>", code("p1\n\np2\n")),
+            ),
+            (
+                "<ul markdown=\"1\">\n- a\n\n    - nested\n</ul>\n",
+                format!("<ul><li>a</li>{}</ul>", code("- nested\n")),
+            ),
+            (
+                "<ol markdown=\"1\">\n1. a\n\n    para *x*\n</ol>\n",
+                format!("<ol><li>a</li>{}</ol>", code("para *x*\n")),
+            ),
+            // Not after a list item, or in a fence, nothing changes.
+            (
+                "<ul markdown=\"1\">\n- a\n\n  para\n</ul>\n",
+                "<ul><li>a</li><p>para</p></ul>".to_string(),
+            ),
+            (
+                "<ul markdown=\"1\">\n```\n- a\n\n    x\n```\n</ul>\n",
+                format!("<ul>{}</ul>", code("- a\n\n    x\n")),
+            ),
+        ];
+        for (md, want) in cases {
+            assert_eq!(squeezed(md), want, "{md}");
+        }
     }
 
     #[test]
