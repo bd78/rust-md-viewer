@@ -9,8 +9,8 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,12 @@ const HAND_OFF_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_PAUSE: Duration = Duration::from_millis(200);
 /// `instance.json` holds a port, a token and a pid: anything larger is not ours.
 const MAX_RECORD: u64 = 4096;
+/// Connections served at once, one thread each. Any local process can connect, so this bounds
+/// the threads silent clients can pin (each for up to `SERVE_TIMEOUT`). 16 covers Explorer
+/// opening 15 files at once (its default before it asks); a launch turned away retries after
+/// `RETRY_PAUSE`. shortcut: a flood of silent clients still delays hand-offs, revisit if a
+/// real launch is ever seen being turned away.
+const MAX_CONNECTIONS: usize = 16;
 
 fn instance_file(dir: &Path) -> PathBuf {
     dir.join("instance.json")
@@ -289,7 +295,7 @@ pub struct InstanceServer {
 
 impl InstanceServer {
     /// Listens on a random loopback port, records it in `dir`, and calls `open` with the paths
-    /// each accepted message brings, on the listener's thread.
+    /// each accepted message brings, one call at a time, on that connection's thread.
     ///
     /// Fails when the record cannot be written: later launches would wait for this window
     /// without finding it, so the caller must release the lock.
@@ -304,7 +310,10 @@ impl InstanceServer {
         fs::write(&record, payload.to_string())?;
         let closed = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&closed);
-        let served = token.clone();
+        let served: Arc<str> = token.as_str().into();
+        // `open` only needs `Send`; the mutex shares it and keeps opens one at a time.
+        let open = Arc::new(Mutex::new(open));
+        let busy = Arc::new(AtomicUsize::new(0));
         thread::Builder::new()
             .name("mdview-instance".into())
             .spawn(move || {
@@ -313,9 +322,28 @@ impl InstanceServer {
                         return;
                     }
                     match conn {
-                        // One bad connection must not end the listener.
+                        // Each on its own thread: a silent client must not hold up the next.
                         Ok(stream) => {
-                            let _ = serve_one(stream, &served, &open);
+                            if busy.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                                busy.fetch_sub(1, Ordering::SeqCst);
+                                continue;
+                            }
+                            let (slot, served, open) =
+                                (Arc::clone(&busy), Arc::clone(&served), Arc::clone(&open));
+                            let spawned = thread::Builder::new()
+                                .name("mdview-instance-conn".into())
+                                .spawn(move || {
+                                    // One bad connection must not end the listener.
+                                    let _ = serve_one(stream, &served, &move |paths| {
+                                        if let Ok(open) = open.lock() {
+                                            open(paths);
+                                        }
+                                    });
+                                    slot.fetch_sub(1, Ordering::SeqCst);
+                                });
+                            if spawned.is_err() {
+                                busy.fetch_sub(1, Ordering::SeqCst);
+                            }
                         }
                         // A failing accept is retried, not spun on.
                         Err(_) => thread::sleep(Duration::from_millis(50)),
@@ -403,6 +431,43 @@ mod tests {
         let docs = vec![doc(dir.path(), "a.md"), doc(dir.path(), "b.md")];
         let (server, rx) = server(dir.path());
         assert!(hand_off(dir.path(), &docs, HAND_OFF_TIMEOUT));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), docs);
+        server.close();
+    }
+
+    #[test]
+    fn a_silent_client_does_not_hold_up_a_hand_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = vec![doc(dir.path(), "a.md")];
+        let (server, rx) = server(dir.path());
+        let (port, _) = read_record(dir.path()).unwrap();
+        // Connected first and silent for longer than the sender waits.
+        let _silent = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        assert!(hand_off(dir.path(), &docs, HAND_OFF_TIMEOUT));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), docs);
+        server.close();
+    }
+
+    #[test]
+    fn connections_beyond_the_cap_are_turned_away_until_a_slot_frees() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = vec![doc(dir.path(), "a.md")];
+        let (server, rx) = server(dir.path());
+        let (port, _) = read_record(dir.path()).unwrap();
+        let silent: Vec<TcpStream> = (0..MAX_CONNECTIONS)
+            .map(|_| TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap())
+            .collect();
+        // Every slot is held: the next sender is turned away at once, not left waiting.
+        let start = Instant::now();
+        assert!(!hand_off(dir.path(), &docs, HAND_OFF_TIMEOUT));
+        assert!(start.elapsed() < HAND_OFF_TIMEOUT, "{:?}", start.elapsed());
+        // The slots come back once the silent clients leave.
+        drop(silent);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !hand_off(dir.path(), &docs, HAND_OFF_TIMEOUT) {
+            assert!(Instant::now() < deadline);
+            thread::sleep(RETRY_PAUSE);
+        }
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), docs);
         server.close();
     }
