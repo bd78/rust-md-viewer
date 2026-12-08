@@ -8,8 +8,7 @@
 //! Markdown, rendered here, and the element stays one raw HTML block.
 //!
 //! shortcut: span content pulldown-cmark does not read as one paragraph (a blank line, a `#` or
-//! `-` line), an unclosed span element and span-mode headings are left as they are; upgrade if
-//! documents use them.
+//! `-` line) and an unclosed span element are left as they are; upgrade if documents use them.
 
 use super::{closes_fence, opens_fence, render_inline, Abbreviations, MAX_ADMONITION_DEPTH};
 use pulldown_cmark::{Event, Parser, RefDefs, Tag};
@@ -62,10 +61,26 @@ const BLOCK_TAGS: &[&str] = &[
 ];
 
 /// md_in_html's span tags: `markdown="1"` reads their content as inline Markdown. Its `h1`…`h6`
-/// are left out: Python-Markdown gives them an id and a permalink, which raw HTML would lose.
+/// are `HEADING_TAGS`.
 const SPAN_TAGS: &[&str] = &[
     "address", "dd", "dt", "legend", "li", "p", "summary", "td", "th",
 ];
+
+/// md_in_html's heading span tags, read in span mode only: `render_markdown` gives them an id
+/// and a permalink, as toc.py does. shortcut: `markdown="0"` or `"block"` on a heading is not
+/// read; upgrade if documents use them.
+const HEADING_TAGS: &[&str] = &["h1", "h2", "h3", "h4", "h5", "h6"];
+
+/// Markers after a span-mode heading's start tag and before its end tag, where `render_markdown`
+/// writes its id and permalink; it removes them.
+pub(super) const HEADING: &str = "<!--md_in_html:heading--!>";
+pub(super) const PERMALINK: &str = "<!--md_in_html:permalink--!>";
+
+/// A span-mode heading, in document order: its toc name and the id written on it, if any.
+pub(super) struct SpanHeading {
+    pub(super) name: String,
+    pub(super) id: Option<String>,
+}
 
 /// How an element's content is read.
 #[derive(Clone, Copy, PartialEq)]
@@ -94,9 +109,8 @@ const CLOSE: &str = "<!--md_in_html:end--!>";
 /// Python-Markdown's list processor adds the items of a list straight inside a block-mode
 /// `<ul>`/`<ol>` to that element, with no list of their own, and their text is never put in
 /// a `<p>` because blank lines separate them. pulldown-cmark nests a new list there, so its
-/// start and end, and the first paragraph tags of each item, are dropped here.
-/// shortcut: a later paragraph in such an item stays in a `<p>`, where Python-Markdown reads
-/// it as code outside the item; upgrade if documents use it.
+/// start and end, and the first paragraph tags of each item, are dropped here, and so are the
+/// `BREAK` lines that make an indented block after an item code (`ItemCode`).
 pub(super) fn merge_lists(events: Vec<Event<'_>>) -> Vec<Event<'_>> {
     #[derive(PartialEq)]
     enum Open {
@@ -119,6 +133,12 @@ pub(super) fn merge_lists(events: Vec<Event<'_>>) -> Vec<Event<'_>> {
             }
         }
         match event {
+            Event::Html(text) if text.contains(BREAK) => {
+                let rest = text.replace(BREAK, "");
+                if !rest.trim().is_empty() {
+                    out.push(Event::Html(rest.into()));
+                }
+            }
             Event::Html(text) if text.contains("<!--md_in_html:") => {
                 let parent = stack.len().saturating_sub(1);
                 if text.contains(CLOSE) {
@@ -153,8 +173,9 @@ pub(super) fn merge_lists(events: Vec<Event<'_>>) -> Vec<Event<'_>> {
     out
 }
 
-/// Rewrites `text`, putting blank lines around the content of each block-mode element.
-pub(super) fn apply(text: &str) -> Cow<'_, str> {
+/// Rewrites `text`, putting blank lines around the content of each block-mode element, and
+/// adds each span-mode heading to `headings`.
+pub(super) fn apply<'t>(text: &'t str, headings: &mut Vec<SpanHeading>) -> Cow<'t, str> {
     if !text.to_ascii_lowercase().contains("markdown") {
         return Cow::Borrowed(text);
     }
@@ -167,11 +188,63 @@ pub(super) fn apply(text: &str) -> Cow<'_, str> {
             .get_or_init(|| Parser::new_ext(text, super::options()))
             .reference_definitions()
     };
-    rewrite(&lines, 0, &refs, &mut out);
+    rewrite(&lines, 0, false, &refs, headings, &mut out);
     Cow::Owned(out)
 }
 
-fn rewrite<'r>(lines: &[&str], depth: usize, refs: &dyn Fn() -> &'r RefDefs<'r>, out: &mut String) {
+/// A line that ends a list and renders nothing; `merge_lists` removes it.
+const BREAK: &str = "<!--md_in_html:break-->";
+
+/// Python-Markdown's list processor in a block-mode `<ul>`/`<ol>`: a line indented 4 spaces or
+/// more after a blank line is a code block after the item, not part of it, because the items
+/// have no list of their own for it to continue.
+#[derive(Default)]
+struct ItemCode {
+    /// A list item is open.
+    open: bool,
+    /// The line before was blank.
+    blank: bool,
+}
+
+impl ItemCode {
+    /// Reads `line`: whether `BREAK` goes before it, to end the list so it reads as code.
+    fn breaks_before(&mut self, line: &str) -> bool {
+        if line.trim().is_empty() {
+            self.blank = true;
+            return false;
+        }
+        let blank = std::mem::take(&mut self.blank);
+        let mut indent = 0;
+        for c in line.chars() {
+            match c {
+                ' ' => indent += 1,
+                '\t' => indent += 4 - indent % 4,
+                _ => break,
+            }
+        }
+        if indent < 4
+            && super::LIST_ITEM
+                .as_ref()
+                .is_some_and(|re| re.is_match(line))
+        {
+            self.open = true;
+        } else if blank && (indent == 0 || indent >= 4) {
+            return std::mem::take(&mut self.open) && indent >= 4;
+        }
+        false
+    }
+}
+
+/// Rewrites `lines`; `list` says they are the content of a block-mode `<ul>`/`<ol>`.
+fn rewrite<'r>(
+    lines: &[&str],
+    depth: usize,
+    list: bool,
+    refs: &dyn Fn() -> &'r RefDefs<'r>,
+    headings: &mut Vec<SpanHeading>,
+    out: &mut String,
+) {
+    let mut item_code = ItemCode::default();
     let mut fence: Option<(char, usize)> = None;
     // The last line with a `-->`: a comment opened on a line can close only on a later one.
     let last_close = lines.iter().rposition(|l| l.contains("-->"));
@@ -185,6 +258,7 @@ fn rewrite<'r>(lines: &[&str], depth: usize, refs: &dyn Fn() -> &'r RefDefs<'r>,
         let (tag_line, extra) = joined
             .as_ref()
             .map_or((line, 0), |(text, n)| (text.as_str(), *n));
+        let fenced = fence.is_some();
         if in_comment {
             // A comment's text is not a fence, nor a tag; after its closer the line is read again.
             in_comment = match line.find("-->") {
@@ -204,6 +278,8 @@ fn rewrite<'r>(lines: &[&str], depth: usize, refs: &dyn Fn() -> &'r RefDefs<'r>,
             element_open(tag_line).filter(|_| depth < MAX_ADMONITION_DEPTH)
         {
             i += extra;
+            // An element ends the list item it follows.
+            item_code = ItemCode::default();
             let line = tag_line;
             let (inner, end, used) = element(first, lines.get(i..).unwrap_or(&[]), &tag, |n| {
                 may_close(i - 1 + n)
@@ -240,8 +316,20 @@ fn rewrite<'r>(lines: &[&str], depth: usize, refs: &dyn Fn() -> &'r RefDefs<'r>,
                     _ => format!("<{tag}{attrs}>"),
                 };
                 let end_tag = end.as_ref().map_or("", |(tag, _)| tag.as_str());
+                let (heading, permalink) = match &span {
+                    Some(_) if HEADING_TAGS.contains(&tag.as_str()) => {
+                        headings.push(SpanHeading {
+                            name: super::inline_name(inner.join("\n").trim(), refs()),
+                            id: find_attr(&attrs, "id")
+                                .and_then(|(_, id)| id)
+                                .map(String::from),
+                        });
+                        (HEADING, PERMALINK)
+                    }
+                    _ => ("", ""),
+                };
                 let content = span.unwrap_or_else(|| inner.join("\n"));
-                let whole = format!("{open}{content}{end_tag}");
+                let whole = format!("{open}{heading}{content}{permalink}{end_tag}");
                 for raw_line in whole.lines() {
                     out.push_str(if raw_line.trim().is_empty() {
                         "<!---->"
@@ -260,7 +348,7 @@ fn rewrite<'r>(lines: &[&str], depth: usize, refs: &dyn Fn() -> &'r RefDefs<'r>,
                     _ => OPEN_BLOCK,
                 };
                 out.push_str(&format!("<{tag}{attrs}>{open}\n\n"));
-                rewrite(&inner, depth + 1, refs, out);
+                rewrite(&inner, depth + 1, open == OPEN_LIST, refs, headings, out);
                 // A blank line ends the raw HTML block, so the Markdown after it is not part of it.
                 out.push_str(&format!("\n</{tag}>{CLOSE}\n\n"));
             }
@@ -272,6 +360,29 @@ fn rewrite<'r>(lines: &[&str], depth: usize, refs: &dyn Fn() -> &'r RefDefs<'r>,
                 in_comment = opens_comment(after, may_close(i - 1));
             }
             continue;
+        } else if let Some((tag, first)) = plain_block(tag_line).filter(|_| depth == 0) {
+            // A block-level element without a `markdown` attribute md_in_html reads is raw HTML
+            // up to its end tag, as in Python: a `markdown` attribute inside it is not read.
+            // shortcut: inside a block-mode element Python also drops such an attribute, which
+            // is read here; upgrade if documents use it.
+            let start = i - 1;
+            i += extra;
+            let (_, end, used) = element(first, lines.get(i..).unwrap_or(&[]), &tag, |n| {
+                may_close(i - 1 + n)
+            });
+            i += used - 1;
+            for raw_line in lines.get(start..i).unwrap_or(&[]) {
+                out.push_str(raw_line);
+                out.push('\n');
+            }
+            if let Some((_, after)) = end {
+                in_comment = opens_comment(&after, may_close(i - 1));
+            }
+            continue;
+        }
+        if list && !fenced && item_code.breaks_before(line) {
+            out.push_str(BREAK);
+            out.push('\n');
         }
         out.push_str(line);
         out.push('\n');
@@ -337,7 +448,10 @@ fn opens_comment_from(line: &str, from: usize, may_close: bool) -> bool {
 fn block_tag(line: &str) -> Option<(String, &str, &str)> {
     let caps = OPEN.as_ref()?.captures(line)?;
     let tag = caps.get(1)?.as_str().to_ascii_lowercase();
-    if !BLOCK_TAGS.contains(&tag.as_str()) && !SPAN_TAGS.contains(&tag.as_str()) {
+    if ![BLOCK_TAGS, SPAN_TAGS, HEADING_TAGS]
+        .iter()
+        .any(|tags| tags.contains(&tag.as_str()))
+    {
         return None;
     }
     Some((
@@ -347,13 +461,34 @@ fn block_tag(line: &str) -> Option<(String, &str, &str)> {
     ))
 }
 
+/// md_in_html's raw tags: block-level, but their content is never Markdown.
+const RAW_TAGS: &[&str] = &[
+    "canvas", "math", "option", "pre", "script", "style", "textarea",
+];
+
+/// A block-level tag (Python-Markdown's `block_level_elements` that have content) opening at
+/// the start of `line`: its lower-case name and the text after `>`.
+fn plain_block(line: &str) -> Option<(String, &str)> {
+    let caps = OPEN.as_ref()?.captures(line)?;
+    let tag = caps.get(1)?.as_str().to_ascii_lowercase();
+    let known = [BLOCK_TAGS, SPAN_TAGS, HEADING_TAGS, RAW_TAGS]
+        .iter()
+        .any(|tags| tags.contains(&tag.as_str()));
+    known.then(|| (tag, caps.get(3).map_or("", |m| m.as_str())))
+}
+
 /// A tag opening with a `markdown` attribute: its name, the other attributes, the text after
 /// `>`, and how its content is read. As md_in_html's `get_state`: `1` is block mode on a block
 /// tag and span mode on a span tag, `block` and `span` apply to both, `0` keeps it raw.
 fn element_open(line: &str) -> Option<(String, String, &str, Mode)> {
     let (tag, attrs, rest) = block_tag(line)?;
-    let (found, value) = markdown_attr(attrs)?;
+    let (found, value) = find_attr(attrs, "markdown")?;
+    // No value means `1`.
+    let value = value.unwrap_or("1");
+    let heading = HEADING_TAGS.contains(&tag.as_str());
     let mode = match value {
+        "1" | "span" if heading => Mode::Span,
+        _ if heading => return None,
         "1" if SPAN_TAGS.contains(&tag.as_str()) => Mode::Span,
         "1" | "block" => Mode::Block,
         "span" => Mode::Span,
@@ -435,17 +570,17 @@ fn element(
     (inner, None, used)
 }
 
-/// The `markdown` attribute's range and value (quotes removed; no value means `1`). Only an
+/// The attribute `name`'s range and value (quotes removed; `None` when it has none). Only an
 /// attribute name counts, so the text of another attribute's value never does.
-fn markdown_attr(attrs: &str) -> Option<(Range<usize>, &str)> {
+fn find_attr<'a>(attrs: &'a str, name: &str) -> Option<(Range<usize>, Option<&'a str>)> {
     let re = ATTR.as_ref()?;
     for caps in re.captures_iter(attrs) {
-        if !caps[1].eq_ignore_ascii_case("markdown") {
+        if !caps[1].eq_ignore_ascii_case(name) {
             continue;
         }
         let value = caps
             .get(2)
-            .map_or("1", |v| v.as_str().trim_matches(|c| c == '"' || c == '\''));
+            .map(|v| v.as_str().trim_matches(|c| c == '"' || c == '\''));
         return caps.get(0).map(|m| (m.range(), value));
     }
     None
@@ -722,7 +857,9 @@ mod tests {
     fn apply(text: &str) -> String {
         [super::OPEN_LIST, super::OPEN_BLOCK, super::CLOSE]
             .iter()
-            .fold(super::apply(text).into_owned(), |t, m| t.replace(m, ""))
+            .fold(super::apply(text, &mut Vec::new()).into_owned(), |t, m| {
+                t.replace(m, "")
+            })
     }
 
     #[test]
@@ -755,6 +892,49 @@ mod tests {
             render("<ul markdown=\"1\">\n<div markdown=\"1\">\n- a\n</div>\n</ul>\n").trim_end(),
             "<ul>\n<div>\n<ul>\n<li>a</li>\n</ul>\n</div>\n</ul>"
         );
+    }
+
+    #[test]
+    fn an_indented_block_after_an_item_in_a_block_mode_list_is_code_like_python() {
+        // Expected values are py-md-view's render_markdown output, whitespace between tags
+        // squeezed.
+        let code = |text: &str| {
+            format!("<div class=\"codehilite\"><pre><span></span><code>{text}</code></pre></div>")
+        };
+        let cases = [
+            (
+                "<ul markdown=\"1\">\n- a\n\n    para\n</ul>\n",
+                format!("<ul><li>a</li>{}</ul>", code("para\n")),
+            ),
+            (
+                "<ul markdown=\"1\">\n- a\n\n    para\n- b\n</ul>\n",
+                format!("<ul><li>a</li>{}<li>b</li></ul>", code("para\n")),
+            ),
+            (
+                "<ul markdown=\"1\">\n- a\n\n    p1\n\n    p2\n</ul>\n",
+                format!("<ul><li>a</li>{}</ul>", code("p1\n\np2\n")),
+            ),
+            (
+                "<ul markdown=\"1\">\n- a\n\n    - nested\n</ul>\n",
+                format!("<ul><li>a</li>{}</ul>", code("- nested\n")),
+            ),
+            (
+                "<ol markdown=\"1\">\n1. a\n\n    para *x*\n</ol>\n",
+                format!("<ol><li>a</li>{}</ol>", code("para *x*\n")),
+            ),
+            // Not after a list item, or in a fence, nothing changes.
+            (
+                "<ul markdown=\"1\">\n- a\n\n  para\n</ul>\n",
+                "<ul><li>a</li><p>para</p></ul>".to_string(),
+            ),
+            (
+                "<ul markdown=\"1\">\n```\n- a\n\n    x\n```\n</ul>\n",
+                format!("<ul>{}</ul>", code("- a\n\n    x\n")),
+            ),
+        ];
+        for (md, want) in cases {
+            assert_eq!(squeezed(md), want, "{md}");
+        }
     }
 
     #[test]
@@ -793,6 +973,38 @@ mod tests {
         // As in py-md-view: the enclosing `<div>` is raw HTML, so `**y**` stays in it.
         let text = "<div>\n<div markdown=\"0\">\nx\n</div>\n**y**\n</div>\n";
         assert_eq!(apply(text), text);
+    }
+
+    #[test]
+    fn a_markdown_attribute_inside_a_plain_raw_block_is_not_read_like_python() {
+        // Expected values are py-md-view's render_markdown output.
+        let render = super::super::render_markdown;
+        let cases = [
+            (
+                "<ul>\n<li markdown=\"1\">*a*</li>\n</ul>\n",
+                "<ul>\n<li markdown=\"1\">*a*</li>\n</ul>",
+            ),
+            (
+                "<div>\n<div markdown=\"1\">\n*a*\n</div>\n</div>\n\n*b*\n",
+                "<div>\n<div markdown=\"1\">\n*a*\n</div>\n</div>\n<p><em>b</em></p>",
+            ),
+            (
+                "<pre>\n<p markdown=\"1\">*a*</p>\n</pre>\n",
+                "<pre>\n<p markdown=\"1\">*a*</p>\n</pre>",
+            ),
+            // After the raw block's end tag, a `markdown` attribute is read again.
+            (
+                "<div>\n<p markdown=\"1\">*a*</p>\n</div>\n<p markdown=\"1\">*b*</p>\n",
+                "<div>\n<p markdown=\"1\">*a*</p>\n</div>\n<p><em>b</em></p>",
+            ),
+            (
+                "<div>x</div>\n<p markdown=\"1\">*a*</p>\n",
+                "<div>x</div>\n<p><em>a</em></p>",
+            ),
+        ];
+        for (md, want) in cases {
+            assert_eq!(render(md).trim_end(), want, "{md}");
+        }
     }
 
     #[test]
@@ -875,6 +1087,44 @@ mod tests {
             render_markdown("<div markdown=\"1\">\n<p markdown=\"1\">*a*</p>\n</div>\n"),
             "<div>\n<p><em>a</em></p>\n</div>\n"
         );
+    }
+
+    #[test]
+    fn a_span_mode_heading_is_inline_markdown_with_an_id_like_python() {
+        let link = |id: &str| {
+            format!(r##"<a class="headerlink" href="#{id}" title="Permanent link"></a>"##)
+        };
+        let cases = [
+            ("<h2 markdown=\"1\">*a* b</h2>\n", format!("<h2 id=\"a-b\"><em>a</em> b{}</h2>\n", link("a-b"))),
+            ("<h2 markdown=\"span\">*a* b</h2>\n", format!("<h2 id=\"a-b\"><em>a</em> b{}</h2>\n", link("a-b"))),
+            ("<h2 markdown=\"1\">\n*a* b\n</h2>\n", format!("<h2 id=\"a-b\">\n<em>a</em> b\n{}</h2>\n", link("a-b"))),
+            ("<h2 markdown=\"1\"></h2>\n", format!("<h2 id=\"_1\">{}</h2>\n", link("_1"))),
+            (
+                "<h2 class=\"c\" markdown=\"1\">`x` [l](http://e) &amp; <b>y</b></h2>\n",
+                format!("<h2 class=\"c\" id=\"x-l-y\"><code>x</code> <a href=\"http://e\">l</a> &amp; <b>y</b>{}</h2>\n", link("x-l-y")),
+            ),
+            (
+                "<div markdown=\"1\">\n<h3 markdown=\"1\">*a*</h3>\n</div>\n",
+                format!("<div>\n<h3 id=\"a\"><em>a</em>{}</h3>\n</div>\n", link("a")),
+            ),
+            // Ids are unique across Markdown and span-mode headings, in document order.
+            (
+                "# A\n\n<h2 markdown=\"1\">*a* b</h2>\n\n## a b\n",
+                format!("<h1 id=\"a\">A{}</h1>\n<h2 id=\"a-b\"><em>a</em> b{}</h2>\n<h2 id=\"a-b_1\">a b{}</h2>\n", link("a"), link("a-b"), link("a-b_1")),
+            ),
+            // A written id is kept, and no generated id takes it.
+            (
+                "# x\n\n<h2 id=\"x\" markdown=\"1\">*a*</h2>\n",
+                format!("<h1 id=\"x_1\">x{}</h1>\n<h2 id=\"x\"><em>a</em>{}</h2>\n", link("x_1"), link("x")),
+            ),
+            ("<h2 markdown=\"0\">*a*</h2>\n", "<h2 markdown=\"0\">*a*</h2>\n".to_string()),
+        ];
+        for (md, want) in cases {
+            assert_eq!(render_markdown(md), want, "{md}");
+        }
+        // A written id cannot break out of the permalink's `href`.
+        let out = render_markdown("<h2 id='a\"b' markdown=\"1\">*a*</h2>\n");
+        assert!(out.contains("href=\"#a&quot;b\""), "{out}");
     }
 
     #[test]
