@@ -1862,4 +1862,85 @@ Content
         assert!(!body.contains("admonition"), "{body}");
         assert!(body.contains("!!! note"), "{body}");
     }
+
+    /// todo.md T2.1, bullet by bullet: (case, markdown, markup present, markup absent).
+    #[test]
+    fn dialect_matches_python_markdown() {
+        let cases: &[(&str, &str, &[&str], &[&str])] = &[
+            (
+                "no strikethrough",
+                "~~x~~\n",
+                &["<p>~~x~~</p>"],
+                &["<del>", "<s>"],
+            ),
+            (
+                "no smart quotes",
+                "\"a\"\n",
+                &["<p>\"a\"</p>"],
+                &["\u{201C}", "\u{201D}", "&ldquo;", "&rdquo;"],
+            ),
+            (
+                "no smart dashes",
+                "a -- b --- c\n",
+                &["a -- b --- c"],
+                &["\u{2013}", "\u{2014}", "&ndash;", "&mdash;"],
+            ),
+            (
+                "angle autolink",
+                "<https://x>\n",
+                &[r#"<a href="https://x">https://x</a>"#],
+                &[],
+            ),
+            (
+                "no bare-URL autolink",
+                "see https://x now\n",
+                &["<p>see https://x now</p>"],
+                &["<a "],
+            ),
+            ("no mark", "==mark==\n", &["<p>==mark==</p>"], &["<mark>"]),
+            (
+                "no GitHub alert",
+                "> [!NOTE]\n> body\n",
+                &["<blockquote>", "[!NOTE]"],
+                &["admonition", "markdown-alert"],
+            ),
+            (
+                "table",
+                "| a |\n|---|\n| b |\n",
+                &["<table>", "<thead>", "<tr>", "<th>a</th>", "<td>b</td>"],
+                &[],
+            ),
+            (
+                "footnote",
+                "x[^1]\n\n[^1]: note\n",
+                &[r##"<sup id="fnref:1"><a class="footnote-ref" href="#fn:1">1</a></sup>"##],
+                &["[^1]"],
+            ),
+            (
+                "definition list",
+                "Term\n:   Definition\n",
+                &["<dl>", "<dt>Term</dt>", "<dd>Definition</dd>", "</dl>"],
+                &[],
+            ),
+            ("hard break", "a  \nb\n", &["a<br />\nb"], &[]),
+            (
+                "HTML comment",
+                "a\n\n<!-- hidden -->\n\nb\n",
+                &["<p>a</p>", "<p>b</p>"],
+                &[">hidden", "hidden<", "<p><!--"],
+            ),
+        ];
+        for (case, md, present, absent) in cases {
+            let body = render_markdown(md);
+            for want in *present {
+                assert!(body.contains(want), "{case}: missing {want:?} in {body:?}");
+            }
+            for unwanted in *absent {
+                assert!(
+                    !body.contains(unwanted),
+                    "{case}: found {unwanted:?} in {body:?}"
+                );
+            }
+        }
+    }
 }
