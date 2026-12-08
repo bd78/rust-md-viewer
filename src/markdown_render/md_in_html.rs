@@ -306,6 +306,25 @@ fn rewrite<'r>(
                 in_comment = opens_comment(after, may_close(i - 1));
             }
             continue;
+        } else if let Some((tag, first)) = plain_block(tag_line).filter(|_| depth == 0) {
+            // A block-level element without a `markdown` attribute md_in_html reads is raw HTML
+            // up to its end tag, as in Python: a `markdown` attribute inside it is not read.
+            // shortcut: inside a block-mode element Python also drops such an attribute, which
+            // is read here; upgrade if documents use it.
+            let start = i - 1;
+            i += extra;
+            let (_, end, used) = element(first, lines.get(i..).unwrap_or(&[]), &tag, |n| {
+                may_close(i - 1 + n)
+            });
+            i += used - 1;
+            for raw_line in lines.get(start..i).unwrap_or(&[]) {
+                out.push_str(raw_line);
+                out.push('\n');
+            }
+            if let Some((_, after)) = end {
+                in_comment = opens_comment(&after, may_close(i - 1));
+            }
+            continue;
         }
         out.push_str(line);
         out.push('\n');
@@ -382,6 +401,22 @@ fn block_tag(line: &str) -> Option<(String, &str, &str)> {
         caps.get(2).map_or("", |m| m.as_str()),
         caps.get(3).map_or("", |m| m.as_str()),
     ))
+}
+
+/// md_in_html's raw tags: block-level, but their content is never Markdown.
+const RAW_TAGS: &[&str] = &[
+    "canvas", "math", "option", "pre", "script", "style", "textarea",
+];
+
+/// A block-level tag (Python-Markdown's `block_level_elements` that have content) opening at
+/// the start of `line`: its lower-case name and the text after `>`.
+fn plain_block(line: &str) -> Option<(String, &str)> {
+    let caps = OPEN.as_ref()?.captures(line)?;
+    let tag = caps.get(1)?.as_str().to_ascii_lowercase();
+    let known = [BLOCK_TAGS, SPAN_TAGS, HEADING_TAGS, RAW_TAGS]
+        .iter()
+        .any(|tags| tags.contains(&tag.as_str()));
+    known.then(|| (tag, caps.get(3).map_or("", |m| m.as_str())))
 }
 
 /// A tag opening with a `markdown` attribute: its name, the other attributes, the text after
@@ -837,6 +872,38 @@ mod tests {
         // As in py-md-view: the enclosing `<div>` is raw HTML, so `**y**` stays in it.
         let text = "<div>\n<div markdown=\"0\">\nx\n</div>\n**y**\n</div>\n";
         assert_eq!(apply(text), text);
+    }
+
+    #[test]
+    fn a_markdown_attribute_inside_a_plain_raw_block_is_not_read_like_python() {
+        // Expected values are py-md-view's render_markdown output.
+        let render = super::super::render_markdown;
+        let cases = [
+            (
+                "<ul>\n<li markdown=\"1\">*a*</li>\n</ul>\n",
+                "<ul>\n<li markdown=\"1\">*a*</li>\n</ul>",
+            ),
+            (
+                "<div>\n<div markdown=\"1\">\n*a*\n</div>\n</div>\n\n*b*\n",
+                "<div>\n<div markdown=\"1\">\n*a*\n</div>\n</div>\n<p><em>b</em></p>",
+            ),
+            (
+                "<pre>\n<p markdown=\"1\">*a*</p>\n</pre>\n",
+                "<pre>\n<p markdown=\"1\">*a*</p>\n</pre>",
+            ),
+            // After the raw block's end tag, a `markdown` attribute is read again.
+            (
+                "<div>\n<p markdown=\"1\">*a*</p>\n</div>\n<p markdown=\"1\">*b*</p>\n",
+                "<div>\n<p markdown=\"1\">*a*</p>\n</div>\n<p><em>b</em></p>",
+            ),
+            (
+                "<div>x</div>\n<p markdown=\"1\">*a*</p>\n",
+                "<div>x</div>\n<p><em>a</em></p>",
+            ),
+        ];
+        for (md, want) in cases {
+            assert_eq!(render(md).trim_end(), want, "{md}");
+        }
     }
 
     #[test]
