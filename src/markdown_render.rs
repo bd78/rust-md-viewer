@@ -67,6 +67,7 @@ fn options() -> Options {
 pub fn render_markdown(text: &str) -> String {
     let options = options();
     let text = md_in_html::apply(text);
+    let text = hash_headings(text.as_ref());
     let text = text.as_ref();
     // Admonitions and abbreviation definitions are rewritten in the source. Abbreviations
     // apply document-wide (also in admonition titles), so a first pass collects them.
@@ -501,6 +502,57 @@ fn preprocess(
         out.push('\n');
     }
     (out, fence)
+}
+
+/// Where the space goes in a line Python-Markdown's hashheader reads as a heading and
+/// CommonMark does not: `#` to `######` with no space or tab after them (`#Heading`, `#!`),
+/// or more than six (`#######x` is an `h6` of `#x`).
+fn missing_heading_space(line: &str) -> Option<usize> {
+    let level = line.bytes().take_while(|&b| b == b'#').count().min(6);
+    let next = line.as_bytes().get(level)?;
+    (level > 0 && !matches!(next, b' ' | b'\t' | b'\r' | b'\n')).then_some(level)
+}
+
+/// Python-Markdown reads a line starting with `#` as a heading with or without a space
+/// after the hashes, even inside a paragraph; CommonMark needs the space. It is added to
+/// such lines outside the code blocks, raw HTML blocks and tables pulldown-cmark finds, so
+/// those stay as written. Lines inside a container (`> #x`, `- #x`, indented) are not read.
+fn hash_headings(text: &str) -> std::borrow::Cow<'_, str> {
+    // The byte offsets where a space is missing.
+    let mut spaces = std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+        .filter_map(|i| Some(i + text.get(i..).and_then(missing_heading_space)?))
+        .peekable();
+    if spaces.peek().is_none() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    // Code, raw HTML and tables (which tables.py reads before hashheader) are kept.
+    let mut kept = Parser::new_ext(text, options())
+        .into_offset_iter()
+        .filter(|(event, _)| {
+            matches!(
+                event,
+                Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::Table(_))
+            )
+        })
+        .map(|(_, range)| range)
+        .peekable();
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut copied = 0;
+    // Both run in document order, and the kept blocks do not overlap.
+    for at in spaces {
+        while kept.next_if(|r| r.end <= at).is_some() {}
+        if kept.peek().is_some_and(|r| r.start < at) {
+            continue;
+        }
+        if let Some(before) = text.get(copied..at) {
+            out.push_str(before);
+            out.push(' ');
+            copied = at;
+        }
+    }
+    out.push_str(text.get(copied..).unwrap_or_default());
+    std::borrow::Cow::Owned(out)
 }
 
 /// A title is inline Markdown, as admonition.py's `p.text`. One that pulldown-cmark reads as
@@ -1949,6 +2001,59 @@ Content
         let body = render_markdown("- item\n# Heading\n\n    !!! note\n        body\n");
         assert!(!body.contains("admonition"), "{body}");
         assert!(body.contains("!!! note"), "{body}");
+    }
+
+    #[test]
+    fn a_hash_heading_without_a_space_is_a_heading_like_python() {
+        let h = |tag: &str, id: &str, text: &str| {
+            format!(
+                r##"<{tag} id="{id}">{text}<a class="headerlink" href="#{id}" title="Permanent link"></a></{tag}>"##
+            )
+        };
+        assert_renders("#Heading\n", &h("h1", "heading", "Heading"));
+        assert_renders("##Sub heading\n", &h("h2", "sub-heading", "Sub heading"));
+        assert_renders("#\n", &h("h1", "_1", ""));
+        assert_renders("#!\n", &h("h1", "_1", "!"));
+        assert_renders("#######x\n", &h("h6", "x", "#x"));
+        assert_renders(
+            "para line\n#word mid\nmore\n",
+            &format!(
+                "<p>para line</p>\n{}\n<p>more</p>",
+                h("h1", "word-mid", "word mid")
+            ),
+        );
+        // Not at the start of a line, in a fence or in raw HTML: kept as written.
+        assert_renders("   #Heading\n", "<p>#Heading</p>");
+        assert_renders(
+            "```\n#Heading\n```\n",
+            "<div class=\"codehilite\"><pre><span></span><code>#Heading\n</code></pre></div>",
+        );
+        assert_renders("<div>\n#Heading\n</div>\n", "<div>\n#Heading\n</div>");
+        assert_renders("<!--\n#x\n-->\n", "<!--\n#x\n-->");
+        assert_renders_like(
+            "#a|b\n-|-\n1|2\n",
+            "<table><thead><tr><th>#a</th><th>b</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>",
+        );
+        // hashheader comes before setext headings and ends a lazy block quote line.
+        assert_renders(
+            "#Heading\n===\n",
+            &format!("{}\n<p>===</p>", h("h1", "heading", "Heading")),
+        );
+        assert_renders(
+            "> a\n#b\n",
+            &format!(
+                "<blockquote>\n<p>a</p>\n</blockquote>\n{}",
+                h("h1", "b", "b")
+            ),
+        );
+        // The heading ends the list, so the indented note after it is code.
+        assert_renders_like(
+            "- item\n#Heading\n    !!! note\n        body\n",
+            &format!(
+                "<ul><li>item</li></ul>{}<div class=\"codehilite\"><pre><span></span><code>!!! note\n    body\n</code></pre></div>",
+                h("h1", "heading", "Heading")
+            ),
+        );
     }
 
     /// todo.md T2.1, bullet by bullet: (case, markdown, markup present, markup absent).
