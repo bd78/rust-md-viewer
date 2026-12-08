@@ -62,7 +62,6 @@ macOS both options print a message and exit with status 2.
   `/x.png` do not load.
 - Raster image sizes and EXIF orientation come from the webview and are not yet checked in the running app.
 - A `mermaid.min.js` cached before the hash was pinned is not adopted.
-- `~user` is not expanded on the command line.
 - The side-by-side comparison of the page features with py-md-view is not done yet.
 
 ## Running Tests & Checks

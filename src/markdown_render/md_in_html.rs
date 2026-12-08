@@ -8,12 +8,11 @@
 //! Markdown, rendered here, and the element stays one raw HTML block.
 //!
 //! shortcut: span content pulldown-cmark does not read as one paragraph (a blank line, a `#` or
-//! `-` line), an unclosed span element and span-mode headings are left as they are, and a
-//! Markdown list straight inside a block-mode `<ul>`/`<ol>` nests a new list where Python-Markdown
-//! adds its items to the element; upgrade if documents use them.
+//! `-` line), an unclosed span element and span-mode headings are left as they are; upgrade if
+//! documents use them.
 
 use super::{closes_fence, opens_fence, render_inline, Abbreviations, MAX_ADMONITION_DEPTH};
-use pulldown_cmark::{Parser, RefDefs};
+use pulldown_cmark::{Event, Parser, RefDefs, Tag};
 use regex::Regex;
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -84,6 +83,75 @@ static OPEN: LazyLock<Option<Regex>> = LazyLock::new(|| {
 /// One attribute of an opening tag: its name and its value with quotes.
 static ATTR: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"\s+([^\s>"'=]+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s>"']+))?"#).ok());
+
+/// Comments after a block-mode element's tags, so `merge_lists` finds its content after parsing;
+/// it removes them. One written in a document has the same (harmless) effect. They end with
+/// `--!>`, not `-->`, so they never close a comment the document left open.
+const OPEN_LIST: &str = "<!--md_in_html:list--!>";
+const OPEN_BLOCK: &str = "<!--md_in_html:block--!>";
+const CLOSE: &str = "<!--md_in_html:end--!>";
+
+/// Python-Markdown's list processor adds the items of a list straight inside a block-mode
+/// `<ul>`/`<ol>` to that element, with no list of their own, and their text is never put in
+/// a `<p>` because blank lines separate them. pulldown-cmark nests a new list there, so its
+/// start and end, and the first paragraph tags of each item, are dropped here.
+/// shortcut: a later paragraph in such an item stays in a `<p>`, where Python-Markdown reads
+/// it as code outside the item; upgrade if documents use it.
+pub(super) fn merge_lists(events: Vec<Event<'_>>) -> Vec<Event<'_>> {
+    #[derive(PartialEq)]
+    enum Open {
+        Dropped,
+        Item { fresh: bool },
+        Other,
+    }
+    let mut out = Vec::with_capacity(events.len());
+    // The open tags, and the depth of each enclosing block-mode element with whether it is a list.
+    let mut stack: Vec<Open> = Vec::new();
+    let mut elements: Vec<(usize, bool)> = Vec::new();
+    for event in events {
+        if let Some(Open::Item { fresh }) = stack.last_mut() {
+            if matches!(event, Event::Start(_)) {
+                let first = std::mem::take(fresh);
+                if first && matches!(event, Event::Start(Tag::Paragraph)) {
+                    stack.push(Open::Dropped);
+                    continue;
+                }
+            }
+        }
+        match event {
+            Event::Html(text) if text.contains("<!--md_in_html:") => {
+                let parent = stack.len().saturating_sub(1);
+                if text.contains(CLOSE) {
+                    elements.pop();
+                } else {
+                    elements.push((parent, text.contains(OPEN_LIST)));
+                }
+                let text = [OPEN_LIST, OPEN_BLOCK, CLOSE]
+                    .iter()
+                    .fold(text.to_string(), |t, m| t.replace(m, ""));
+                out.push(Event::Html(text.into()));
+            }
+            Event::Start(Tag::List(_)) if elements.last() == Some(&(stack.len(), true)) => {
+                stack.push(Open::Dropped);
+            }
+            Event::Start(Tag::Item) if stack.last() == Some(&Open::Dropped) => {
+                stack.push(Open::Item { fresh: true });
+                out.push(event);
+            }
+            Event::Start(_) => {
+                stack.push(Open::Other);
+                out.push(event);
+            }
+            Event::End(_) => {
+                if stack.pop() != Some(Open::Dropped) {
+                    out.push(event);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
 
 /// Rewrites `text`, putting blank lines around the content of each block-mode element.
 pub(super) fn apply(text: &str) -> Cow<'_, str> {
@@ -187,10 +255,14 @@ fn rewrite<'r>(lines: &[&str], depth: usize, refs: &dyn Fn() -> &'r RefDefs<'r>,
                 }
             } else {
                 let inner: Vec<&str> = inner.iter().map(String::as_str).collect();
-                out.push_str(&format!("<{tag}{attrs}>\n\n"));
+                let open = match tag.to_ascii_lowercase().as_str() {
+                    "ul" | "ol" => OPEN_LIST,
+                    _ => OPEN_BLOCK,
+                };
+                out.push_str(&format!("<{tag}{attrs}>{open}\n\n"));
                 rewrite(&inner, depth + 1, refs, out);
                 // A blank line ends the raw HTML block, so the Markdown after it is not part of it.
-                out.push_str(&format!("\n</{tag}>\n\n"));
+                out.push_str(&format!("\n</{tag}>{CLOSE}\n\n"));
             }
             // Text after the end tag is a block of its own, as in Python.
             if let Some(after) = after.filter(|a| !a.trim().is_empty()) {
@@ -646,7 +718,44 @@ fn split_open_tag(line: &str, rest: &[&str]) -> Option<(String, usize)> {
 
 #[cfg(test)]
 mod tests {
-    use super::apply;
+    /// The rewritten text without the markers `merge_lists` removes after parsing.
+    fn apply(text: &str) -> String {
+        [super::OPEN_LIST, super::OPEN_BLOCK, super::CLOSE]
+            .iter()
+            .fold(super::apply(text).into_owned(), |t, m| t.replace(m, ""))
+    }
+
+    #[test]
+    fn a_list_inside_a_block_mode_ul_adds_its_items_to_it_like_python() {
+        // Expected values are py-md-view's render_markdown output.
+        let render = super::super::render_markdown;
+        assert_eq!(
+            render("<ul markdown=\"1\">\n- a\n- b\n</ul>\n").trim_end(),
+            "<ul>\n<li>a</li>\n<li>b</li>\n</ul>"
+        );
+        assert_eq!(
+            render("<ol markdown=\"1\">\n- a\n</ol>\n").trim_end(),
+            "<ol>\n<li>a</li>\n</ol>"
+        );
+        // Blank lines between the items do not put their text in a `<p>`.
+        assert_eq!(
+            render("<ul markdown=\"1\">\n- a\n- b\n\n- c\n</ul>\n").trim_end(),
+            "<ul>\n<li>a</li>\n<li>b</li>\n<li>c</li>\n</ul>"
+        );
+        assert_eq!(
+            render("<ul markdown=\"1\">\npara\n\n- a\n</ul>\n").trim_end(),
+            "<ul>\n<p>para</p>\n<li>a</li>\n</ul>"
+        );
+        // A list inside another block-mode element is a list of its own.
+        assert_eq!(
+            render("<div markdown=\"1\">\n<ul markdown=\"1\">\n- a\n</ul>\n</div>\n").trim_end(),
+            "<div>\n<ul>\n<li>a</li>\n</ul>\n</div>"
+        );
+        assert_eq!(
+            render("<ul markdown=\"1\">\n<div markdown=\"1\">\n- a\n</div>\n</ul>\n").trim_end(),
+            "<ul>\n<div>\n<ul>\n<li>a</li>\n</ul>\n</div>\n</ul>"
+        );
+    }
 
     #[test]
     fn a_valueless_markdown_attribute_means_block_markdown() {
