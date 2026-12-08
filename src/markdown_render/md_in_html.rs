@@ -205,7 +205,13 @@ pub(super) fn apply<'t>(text: &'t str, headings: &mut Vec<SpanHeading>) -> Cow<'
             .get_or_init(|| Parser::new_ext(text, super::options()))
             .reference_definitions()
     };
-    rewrite(&lines, 0, false, &refs, headings, &mut out);
+    // Python-Markdown adds two line ends to the document; `lines` lost its last one.
+    let trailing = if text.ends_with('\n') {
+        "\n\n\n"
+    } else {
+        "\n\n"
+    };
+    rewrite(&lines, 0, false, trailing, &refs, headings, &mut out);
     Cow::Owned(out)
 }
 
@@ -257,11 +263,13 @@ impl ItemCode {
 /// shortcut: past it, later raw blocks on the line stay in the last one; upgrade if documents need it.
 const MAX_CARRY_BYTES: usize = 64 * 1024;
 
-/// Rewrites `lines`; `list` says they are the content of a block-mode `<ul>`/`<ol>`.
+/// Rewrites `lines`; `list` says they are the content of a block-mode `<ul>`/`<ol>`, and `trailing`
+/// is the text Python's source has after them, which an unclosed span-mode element takes.
 fn rewrite<'r>(
     lines: &[&str],
     depth: usize,
     list: bool,
+    trailing: &str,
     refs: &dyn Fn() -> &'r RefDefs<'r>,
     headings: &mut Vec<SpanHeading>,
     out: &mut String,
@@ -322,8 +330,11 @@ fn rewrite<'r>(
                 may_close(i - 1 + n)
             });
             let span = match mode {
-                Mode::Span => match end.as_ref().and_then(|_| {
-                    let (text, stash) = stash_fences(&inner)?;
+                Mode::Span => match stash_fences(&inner).and_then(|(mut text, stash)| {
+                    // Unclosed, the element takes the rest of Python's source.
+                    if end.is_none() {
+                        text.push_str(trailing);
+                    }
                     Some((span_content(&text, &stash, refs())?, text))
                 }) {
                     Some(span) => Some(span),
@@ -355,7 +366,13 @@ fn rewrite<'r>(
                         .to_string(),
                     _ => format!("<{tag}{attrs}>"),
                 };
-                let end_tag = end.as_ref().map_or("", |(tag, _)| tag.as_str());
+                // Python closes an unclosed span-mode element at the end.
+                let closed_by_python = format!("</{tag}>");
+                let end_tag = match (&end, &span) {
+                    (Some((tag, _)), _) => tag.as_str(),
+                    (None, Some(_)) => closed_by_python.as_str(),
+                    (None, None) => "",
+                };
                 let (heading, permalink) = match &span {
                     Some((_, text)) if HEADING_TAGS.contains(&tag.as_str()) => {
                         headings.push(SpanHeading {
@@ -405,7 +422,15 @@ fn rewrite<'r>(
                     _ => OPEN_BLOCK,
                 };
                 out.push_str(&format!("<{tag}{attrs}>{open}\n\n"));
-                rewrite(&inner, depth + 1, open == OPEN_LIST, refs, headings, out);
+                rewrite(
+                    &inner,
+                    depth + 1,
+                    open == OPEN_LIST,
+                    "",
+                    refs,
+                    headings,
+                    out,
+                );
                 // A blank line ends the raw HTML block, so the Markdown after it is not part of it.
                 out.push_str(&format!("\n</{tag}>{CLOSE}\n\n"));
             }
@@ -1912,6 +1937,31 @@ mod tests {
         ];
         for (md, want) in cases {
             assert_eq!(render_markdown(&md), want, "{md}");
+        }
+    }
+
+    #[test]
+    fn an_unclosed_span_element_runs_to_the_end_like_python() {
+        // py-md-view output for each: the element takes the rest of the document and the two
+        // line ends Python-Markdown adds to it, and is closed there.
+        let cases = [
+            ("<p markdown=\"1\">a *b*\nc", "<p>a <em>b</em>\nc\n\n</p>\n"),
+            ("<p markdown=\"1\">a *b*\nc\n", "<p>a <em>b</em>\nc\n\n\n</p>\n"),
+            ("<p markdown=\"1\">a *b*\nc\n\nd *e*\n", "<p>a <em>b</em>\nc\n\nd <em>e</em>\n\n\n</p>\n"),
+            ("<li markdown=\"1\">x *y*", "<li>x <em>y</em>\n\n</li>\n"),
+            ("<p markdown=\"span\">a\n\n# h\n", "<p>a\n\n# h\n\n\n</p>\n"),
+            (
+                "<h2 markdown=\"1\">x *y*\n",
+                "<h2 id=\"x-y\">x <em>y</em>\n\n\n<a class=\"headerlink\" href=\"#x-y\" title=\"Permanent link\"></a></h2>\n",
+            ),
+            // Inside a block-mode element it runs to that element's end tag.
+            (
+                "<div markdown=\"1\">\n<p markdown=\"1\">a *b*\n</div>\n\nafter\n",
+                "<div>\n<p>a <em>b</em>\n</p>\n</div>\n<p>after</p>\n",
+            ),
+        ];
+        for (md, want) in cases {
+            assert_eq!(render_markdown(md), want, "{md}");
         }
     }
 
