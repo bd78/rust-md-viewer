@@ -7,8 +7,8 @@
 //! Span mode (`markdown="span"`, or `markdown="1"` on `p`, `li`, `td`…): the content is inline
 //! Markdown, rendered here, and the element stays one raw HTML block.
 //!
-//! shortcut: span content pulldown-cmark does not read as one paragraph (a blank line, a `#` or
-//! `-` line) and an unclosed span element are left as they are; upgrade if documents use them.
+//! shortcut: span content with a blank line or a fence, and an unclosed span element, are left
+//! as they are; upgrade if documents use them. A line that would start a block stays text.
 
 use super::{closes_fence, opens_fence, render_inline, Abbreviations, MAX_ADMONITION_DEPTH};
 use pulldown_cmark::{Event, Parser, RefDefs, Tag};
@@ -356,7 +356,7 @@ fn rewrite<'r>(
                 let (heading, permalink) = match &span {
                     Some(_) if HEADING_TAGS.contains(&tag.as_str()) => {
                         headings.push(SpanHeading {
-                            name: super::inline_name(inner.join("\n").trim(), refs()),
+                            name: super::inline_name(&inline_only(inner.join("\n").trim()), refs()),
                             id: find_attr(&attrs, "id")
                                 .and_then(|(_, id)| id)
                                 .map(String::from),
@@ -622,10 +622,67 @@ fn span_content(inner: &[String], refs: &RefDefs) -> Option<String> {
         return Some(content);
     }
     let start = content.len() - content.trim_start().len();
-    let html = render_inline(text, &Abbreviations::default(), refs)?;
+    let html = render_inline(&inline_only(text), &Abbreviations::default(), refs)?;
     let lead = content.get(..start)?;
     let trail = content.get(start + text.len()..)?;
     Some(format!("{lead}{}{trail}", html.trim_end()))
+}
+
+/// Span content as pulldown-cmark should read it. Python-Markdown runs only inline patterns
+/// there, so a line that would start a block (`# h`, `- x`, `> q`, `1. x`, `: d`, a setext
+/// underline or a thematic break) gets its marker escaped and stays text.
+/// shortcut: a marker in a code span, a fence and a blank line still make the content raw
+/// (`span_content`), and a marker line inside a tag split over lines keeps the backslash;
+/// upgrade if documents use them.
+fn inline_only(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut code = CodeSpans::new(text);
+    let mut at = 0;
+    for line in text.split('\n') {
+        let body = line.trim_start_matches([' ', '\t']);
+        let indent = line.len() - body.len();
+        let split = block_marker(body)
+            .map(|m| indent + m)
+            .filter(|&m| !code.contains(at + m));
+        match split.and_then(|m| Some((line.get(..m)?, line.get(m..)?))) {
+            Some((before, marker)) => {
+                out.push_str(before);
+                out.push('\\');
+                out.push_str(marker);
+            }
+            None => out.push_str(line),
+        }
+        out.push('\n');
+        at += line.len() + 1;
+    }
+    out.pop();
+    out
+}
+
+/// Where the block marker starting `body` (a line without its indent) is, when pulldown-cmark
+/// may read the line as the start of a block: a backslash before it keeps the line text.
+fn block_marker(body: &str) -> Option<usize> {
+    let bytes = body.as_bytes();
+    let spaced = |n: usize| bytes.get(n).is_none_or(|b| matches!(b, b' ' | b'\t'));
+    // A line of only `c` and spaces: a setext underline or a thematic break.
+    let rule = |c: u8| bytes.iter().all(|&b| b == c || b == b' ' || b == b'\t');
+    match bytes.first()? {
+        b'>' => Some(0),
+        b'#' => {
+            let hashes = bytes.iter().take_while(|&&b| b == b'#').count();
+            (hashes <= 6 && spaced(hashes)).then_some(0)
+        }
+        b'=' => rule(b'=').then_some(0),
+        // A list item, a definition, a setext underline or a thematic break.
+        &c @ (b'-' | b'+' | b'*' | b':' | b'_') => (spaced(1) || rule(c)).then_some(0),
+        // An ordered list marker: the `.` or `)` after at most 9 digits.
+        b'0'..=b'9' => {
+            let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+            let delimited = digits <= 9 && matches!(bytes.get(digits), Some(b'.' | b')'));
+            (delimited && spaced(digits + 1)).then_some(digits)
+        }
+        _ => None,
+    }
 }
 
 /// The content of the element whose opening tag ends with `first`, read from `first` then
@@ -1386,8 +1443,11 @@ mod tests {
 
     #[test]
     fn address_with_markdown_one_stays_span_mode() {
-        let text = "<address markdown=\"1\">\n# Contact\n</address>\n";
-        assert_eq!(apply(text), text);
+        // py-md-view output: the `#` line is text, not a heading.
+        assert_eq!(
+            super::super::render_markdown("<address markdown=\"1\">\n# Contact\n</address>\n"),
+            "<address>\n# Contact\n</address>\n"
+        );
     }
 
     // Span mode: each expected value is py-md-view's `render_markdown` output.
@@ -1563,8 +1623,35 @@ mod tests {
         let none = super::super::Abbreviations::default();
         let refs = parser.reference_definitions();
         assert_eq!(super::super::render_inline("a\n# h\nb", &none, refs), None);
-        let text = "<p markdown=\"1\">\na\n# h\nb\n</p>\n";
+        let text = "<p markdown=\"1\">\na\n\nb\n</p>\n";
         assert_eq!(apply(text), text);
+    }
+
+    #[test]
+    fn span_content_lines_that_would_start_a_block_stay_text_like_python() {
+        // py-md-view output for each: span content gets inline patterns only.
+        let cases = [
+            ("<p markdown=\"1\"># not *a* heading</p>\n", "<p># not <em>a</em> heading</p>\n"),
+            (
+                "<p markdown=\"1\">\na *b*\n# c\n- d\n> e\n1. f\n2) g\n: h\n===\n---\n+ i\n* j\n</p>\n",
+                "<p>\na <em>b</em>\n# c\n- d\n&gt; e\n1. f\n2) g\n: h\n===\n---\n+ i\n* j\n</p>\n",
+            ),
+            ("<td markdown=\"1\">1. one *x*</td>\n", "<td>1. one <em>x</em></td>\n"),
+            ("<li markdown=\"1\">- x *y*</li>\n", "<li>- x <em>y</em></li>\n"),
+            ("<p markdown=\"1\">***\n___\n</p>\n", "<p>***\n___\n</p>\n"),
+            ("<p markdown=\"span\">*a\n- b*</p>\n", "<p><em>a\n- b</em></p>\n"),
+            ("<p markdown=\"1\">a\n#b\n-c\n</p>\n", "<p>a\n#b\n-c\n</p>\n"),
+            // A marker inside a code span is not escaped, which would show in the code: the
+            // content stays raw, where Python gives `<p><code>a\n- b</code></p>`.
+            ("<p markdown=\"1\">`a\n- b`</p>\n", "<p markdown=\"1\">`a\n- b`</p>\n"),
+            (
+                "<h2 markdown=\"1\"># x *y*</h2>\n",
+                "<h2 id=\"x-y\"># x <em>y</em><a class=\"headerlink\" href=\"#x-y\" title=\"Permanent link\"></a></h2>\n",
+            ),
+        ];
+        for (md, want) in cases {
+            assert_eq!(render_markdown(md), want, "{md}");
+        }
     }
 
     #[test]
