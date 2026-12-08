@@ -209,6 +209,13 @@ pub(super) fn apply(events: &mut [Event<'_>]) -> HashSet<String> {
                     Tag::Table(alignments) => table.alignments = alignments.clone(),
                     Tag::TableHead => (table.in_head, table.cell) = (true, 0),
                     Tag::TableRow => table.cell = 0,
+                    // attr_list.py walks the tree parent first, so a heading's list is taken
+                    // before an inline list inside it reads the same tail (`*d*{.y} e {.z}`).
+                    Tag::Heading { .. } | Tag::DefinitionListTitle | Tag::TableCell => {
+                        if let Some(end) = matching_end(events, i) {
+                            ids.extend(block(events, i, end, HEADER_RE.as_ref(), &table));
+                        }
+                    }
                     Tag::List(_) => {
                         // An item's text ends where its nested list starts.
                         if let Some((s, checked)) = open.last_mut() {
@@ -236,9 +243,6 @@ pub(super) fn apply(events: &mut [Event<'_>]) -> HashSet<String> {
                     TagEnd::Item if !checked => {
                         ids.extend(block(events, s, i, BLOCK_RE.as_ref(), &table));
                     }
-                    TagEnd::Heading(_) | TagEnd::DefinitionListTitle | TagEnd::TableCell => {
-                        ids.extend(block(events, s, i, HEADER_RE.as_ref(), &table));
-                    }
                     TagEnd::Emphasis | TagEnd::Strong | TagEnd::Link | TagEnd::Image => {
                         ids.extend(inline(events, s, i));
                     }
@@ -255,6 +259,24 @@ pub(super) fn apply(events: &mut [Event<'_>]) -> HashSet<String> {
         }
     }
     ids
+}
+
+/// The index of the end event closing the tag that starts at `start`.
+fn matching_end(events: &[Event<'_>], start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (at, event) in events.iter().enumerate().skip(start) {
+        match event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The block from `start` to `end` (exclusive) takes an attribute list at the end of its text.

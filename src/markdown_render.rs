@@ -1844,6 +1844,20 @@ mod tests {
     }
 
     #[test]
+    fn a_heading_takes_its_attribute_list_before_emphasis_inside_it() {
+        // py-md-view output: attr_list walks the tree parent first, so the heading, term or
+        // cell takes ` {.z}` before the emphasis reads its tail.
+        assert_renders(
+            "# c *d*{.y} e {.z}",
+            "<h1 class=\"z\" id=\"c-d-e\">c <em class=\"y\">d</em> e<a class=\"headerlink\" href=\"#c-d-e\" title=\"Permanent link\"></a></h1>",
+        );
+        assert_renders_like(
+            "| a |\n|---|\n| c *d*{.y} e {.z} |\n\nTerm *d*{.y} e {.z}\n:   def\n",
+            "<table><thead><tr><th>a</th></tr></thead><tbody><tr><td class=\"z\">c <em class=\"y\">d</em> e</td></tr></tbody></table><dl><dt class=\"z\">Term <em class=\"y\">d</em> e</dt><dd>def</dd></dl>",
+        );
+    }
+
+    #[test]
     fn a_heading_ends_a_list_item_without_a_blank_line() {
         let body = render_markdown("- item\n# Heading\n\n    code\n");
         assert!(body.contains("<code>code\n</code>"), "{body}");
