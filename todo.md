@@ -40,7 +40,7 @@ the feature-by-feature state.
 | T2 Markdown | partial | see section 2; golden files in `tests/golden/` |
 | T3.1 text, T3.2 CSV, T3.5 start/error pages | done | |
 | T3.3 mermaid | done | PR #46; `--fetch-assets`, background fetch, repaint, `--no-mermaid` (PR #52) |
-| T3.4 images / SVG | done | PR #52; size and EXIF orientation not checked in the running app |
+| T3.4 images / SVG | done | PR #52; size and EXIF orientation not checked in the running app (Decision 2026-12-08, by the person: no rotated-JPEG check is needed) |
 | T4.1 tabs | done | history (PR #47), scroll (PR #48) |
 | T4.2 cache / async | done | PR #51 (cache), PR #52 (async); the first page renders after the window opens (PR #78) |
 | T4.3 file watching | done | PR #51 |
@@ -650,7 +650,7 @@ Recorded when #52 merged. Each is a finding from the CodeRabbit CLI review that 
 - [x] Footnote marker sharing a paragraph with other text: py-md-view drops that text and we keep it, showing the marker as literal text. Kept on purpose, since dropping text loses data (`src/markdown_render/footnotes.rs`, `place_section`). A marker on its own paragraph, in a loose list item or in a blockquote is replaced by the section (`the_footnote_marker_paragraph_is_replaced_by_the_section`).
 - [x] Footnote marker in a tight list item (`- ///Footnotes Go Here///`, no blank line): the marker stays literal and the section goes at the end of the document, where py-md-view places it inside the list (`src/markdown_render/footnotes.rs`, `place_section`). Fixed: `place_section` replaces a tight `<li>` holding only the marker with the section, as Python-Markdown 3.11 does (the div sits straight in the `<ul>`).
 - [x] Footnote marker in a list item that is not only the marker: py-md-view replaces any element whose text contains `///Footnotes Go Here///`, we replace only one that holds just the marker, so `- foo ///Footnotes Go Here///` and a tight item with a nested list after the marker differ (`src/markdown_render/footnotes.rs`, `place_section`). Fixed in commit `32a7377`: a tight item whose leading text holds the marker is replaced whole, its other text and nested list included, as py-md-view does. A paragraph sharing the marker with text is still kept (item above).
-- [ ] Footnote marker directly under a paragraph with no blank line (`A[^a]` then `- ///Footnotes Go Here///`): py-md-view replaces the whole paragraph, dropping its text and reference; we keep both (`src/markdown_render/footnotes.rs`, `place_section`). Same family as the marker-sharing-a-paragraph item above; keeping the text is deliberate.
+- [x] Footnote marker directly under a paragraph with no blank line (`A[^a]` then `- ///Footnotes Go Here///`): py-md-view replaces the whole paragraph, dropping its text and reference; we keep both (`src/markdown_render/footnotes.rs`, `place_section`). **Decision (2026-12-08), by the person: leave it as it is.** Keeping the text is deliberate, so this is not an open item.
 - [x] md_in_html: `address` takes block content only with `markdown="block"` (`1` stays span mode); an unclosed `<!--` is text; comments in top-level raw text are skipped; a fence inside a comment is not a fence, at top level and in a block; `-->` comments are skipped when finding the closing tag (`src/markdown_render/md_in_html.rs`).
 - [x] md_in_html: a `markdown="0"` subtree is not kept raw, so its blank lines are parsed as Markdown. Fixed: the element is found with the block-mode tag and nesting logic, its blank lines become `<!---->` so it stays one raw HTML block (nested block-mode elements included), and a blank line after its end tag lets Markdown resume only when the element starts its own block, so an enclosing plain raw block is not split (`src/markdown_render/md_in_html.rs`).
 - [x] md_in_html: `markdown="0"` and `"block"` on span tags other than `address` (for example `p`), any `markdown` value on tags beyond `BLOCK_TAGS` and `SPAN_TAGS` (for example `table`, `ul`), and an opening tag split over several lines are not read (`src/markdown_render/md_in_html.rs`, `BLOCK_TAGS`, `OPEN`). Fixed in commit `b53a07a`: `BLOCK_TAGS` is Python-Markdown 3.11's `block_tags`, the modes follow `get_state`, and a tag split over lines (before a blank line, at most 64 lines) is read whole.
@@ -665,5 +665,5 @@ Recorded when #52 merged. Each is a finding from the CodeRabbit CLI review that 
 - [x] README limitations are out of date against PARITY.md. Done in commit `56a410f`.
 
 ### Open questions
-- [ ] `.svgz` gzip header allocation (`src/documents.rs`): `read_capped` bounds the bytes read; flate2's header handling is not checked.
-- [ ] `base-uri` for `mdview://localhost` on non-Windows webviews: needs a WebKitGTK run.
+- [x] `.svgz` gzip header allocation (`src/documents.rs`): **Decision (2026-12-08), by the person: not needed.** Not checked further.
+- [x] `base-uri` for `mdview://localhost` on non-Windows webviews: **Decision (2026-12-08), by the person: accepted as it is.** Not run on WebKitGTK.
