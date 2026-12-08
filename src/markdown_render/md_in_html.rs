@@ -421,11 +421,16 @@ fn rewrite<'r>(
             let raw_lines: Vec<&str> = std::iter::once(line)
                 .chain(lines.get(start + 1..i).unwrap_or(&[]).iter().copied())
                 .collect();
-            // pulldown-cmark starts no HTML block at a tag CommonMark does not list, so the
-            // element goes in comment markers, which make one up to the end tag. A `-->` inside
-            // would end it early: such an element is left as it is.
+            // pulldown-cmark starts no HTML block at a tag CommonMark does not list, and ends one
+            // at a blank line, so the element goes in comment markers, which make one up to the
+            // end tag. A `-->` inside would end it early: such an element is left as it is, and
+            // so is one with a fence, which Python-Markdown reads before raw HTML.
+            // shortcut: an element with a comment or a fence inside stays as pulldown-cmark
+            // reads it; upgrade if documents need it.
+            let blank = raw_lines.iter().any(|l| l.trim().is_empty())
+                && !raw_lines.iter().any(|l| opens_fence(l).is_some());
             let wrap = closed
-                && NOT_COMMONMARK_TAGS.contains(&tag.as_str())
+                && (blank || NOT_COMMONMARK_TAGS.contains(&tag.as_str()))
                 && !raw_lines.iter().any(|l| l.contains("-->"));
             for (n, raw_line) in raw_lines.iter().enumerate() {
                 // The end tag's line stops at the end tag when text follows it.
@@ -1285,6 +1290,47 @@ mod tests {
         ];
         for (md, want) in cases {
             assert_eq!(squeezed(md), want, "{md}");
+        }
+    }
+
+    #[test]
+    fn a_raw_block_stays_raw_across_its_blank_lines_like_python() {
+        // Expected values are py-md-view's render_markdown output (Python-Markdown 3.11).
+        let render = super::super::render_markdown;
+        let cases = [
+            (
+                "<details>\n<summary>S</summary>\n\n*x*\n\n</details>\n",
+                "<details>\n<summary>S</summary>\n\n*x*\n\n</details>",
+            ),
+            (
+                "<details>\n<summary>S</summary>\n\n- a\n- b\n\n</details>\npara\n",
+                "<details>\n<summary>S</summary>\n\n- a\n- b\n\n</details>\n<p>para</p>",
+            ),
+            (
+                "<details>\n<summary>S</summary>\n\n# h\n\n</details>\n",
+                "<details>\n<summary>S</summary>\n\n# h\n\n</details>",
+            ),
+            (
+                "<details>\n\n#h\n\n</details>\n",
+                "<details>\n\n#h\n\n</details>",
+            ),
+            (
+                "<details>\n<summary>S</summary>\n\n    code\n\n</details>\n",
+                "<details>\n<summary>S</summary>\n\n    code\n\n</details>",
+            ),
+            ("<div>\na\n\n*b*\n</div>\n", "<div>\na\n\n*b*\n</div>"),
+            (
+                "<table>\n<tr><td>a</td></tr>\n\n<tr><td>b</td></tr>\n</table>\n",
+                "<table>\n<tr><td>a</td></tr>\n\n<tr><td>b</td></tr>\n</table>",
+            ),
+            ("<p>a\n\nb</p>\n", "<p>a\n\nb</p>"),
+            (
+                "<div>\na\n\n<div>b</div>\n</div>\n- x\n",
+                "<div>\na\n\n<div>b</div>\n</div>\n<ul>\n<li>x</li>\n</ul>",
+            ),
+        ];
+        for (md, want) in cases {
+            assert_eq!(render(md).trim_end(), want, "{md}");
         }
     }
 
