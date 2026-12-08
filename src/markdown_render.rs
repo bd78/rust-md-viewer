@@ -506,20 +506,29 @@ fn preprocess(
 /// A title is inline Markdown, as admonition.py's `p.text`. One that pulldown-cmark reads as
 /// another block (`# x`, `- x`, raw HTML) stays plain text.
 fn render_title(title: &str, abbreviations: &Abbreviations, refs: &RefDefs) -> String {
+    render_inline(title, abbreviations, refs).unwrap_or_else(|| html::escape(title))
+}
+
+/// `text` as inline Markdown, with the document's link definitions; `None` when pulldown-cmark
+/// reads it as anything but one paragraph.
+fn render_inline(text: &str, abbreviations: &Abbreviations, refs: &RefDefs) -> Option<String> {
     let known = |link: BrokenLink| {
         let def = refs.get(&link.reference)?;
         let title = def.title.as_deref().unwrap_or_default();
         Some((def.dest.to_string().into(), title.to_string().into()))
     };
     let events: Vec<Event> =
-        Parser::new_with_broken_link_callback(title, options(), Some(known)).collect();
+        Parser::new_with_broken_link_callback(text, options(), Some(known)).collect();
     match events.as_slice() {
-        [Event::Start(Tag::Paragraph), inner @ .., Event::End(TagEnd::Paragraph)] => {
+        // A paragraph ending inside means the text holds several blocks.
+        [Event::Start(Tag::Paragraph), inner @ .., Event::End(TagEnd::Paragraph)]
+            if !inner.contains(&Event::End(TagEnd::Paragraph)) =>
+        {
             let mut out = String::new();
             cmark_html::push_html(&mut out, abbreviations.apply(inner.to_vec()).into_iter());
-            out
+            Some(out)
         }
-        _ => html::escape(title),
+        _ => None,
     }
 }
 
