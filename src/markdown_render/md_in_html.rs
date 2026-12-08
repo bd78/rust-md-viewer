@@ -17,7 +17,6 @@ use pulldown_cmark::{Parser, RefDefs};
 use regex::Regex;
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::LazyLock;
@@ -223,13 +222,14 @@ fn opens_comment_from(line: &str, from: usize, may_close: bool) -> bool {
     if !may_close {
         return false;
     }
-    let mut code = code_from(line, from);
+    let mut code = CodeSpans::new(line);
+    code.restart(from);
     let mut pos = from;
     while let Some(found) = line.get(pos..).and_then(|rest| rest.find('<')) {
         let at = pos + found;
         let rest = line.get(at..).unwrap_or("");
         // Inside a code span a `<` is text: a comment opener there, or a tag-like `<a`.
-        if in_code_span(&code, at) {
+        if code.contains(at) {
             pos = at + 1;
             continue;
         }
@@ -238,7 +238,7 @@ fn opens_comment_from(line: &str, from: usize, may_close: bool) -> bool {
                 None => return true,
                 Some(end) => {
                     pos = at + 4 + end + 3;
-                    code = code_from(line, pos);
+                    code.restart(pos);
                     continue;
                 }
             }
@@ -402,16 +402,26 @@ fn end_of<'a>(
     }
     // Code spans are found from `pos` on, so a backtick in a comment that just closed is not
     // a span start.
-    let mut code = code_from(line, pos);
+    let mut code = CodeSpans::new(line);
+    code.restart(pos);
+    // Once a `<!--` has no `-->` after it, no later one has: the search is not repeated.
+    let mut unclosed = false;
+    // `tag_end` for each start byte, built the first time a tag is skipped.
+    let mut ends: Option<Vec<Option<usize>>> = None;
     while let Some(found) = lower.get(pos..).and_then(|rest| rest.find('<')) {
         let at = pos + found;
         let rest = lower.get(at..).unwrap_or("");
         if rest.starts_with("<!--") {
-            if in_code_span(&code, at) {
+            if code.contains(at) {
                 pos = at + 1;
                 continue;
             }
-            let Some(end) = lower.get(at + 4..).and_then(|r| r.find("-->")) else {
+            let closer = lower
+                .get(at + 4..)
+                .filter(|_| !unclosed)
+                .and_then(|r| r.find("-->"));
+            let Some(end) = closer else {
+                unclosed = true;
                 if may_close {
                     *in_comment = true;
                     return None;
@@ -421,7 +431,7 @@ fn end_of<'a>(
                 continue;
             };
             pos = at + 4 + end + 3;
-            code = code_from(line, pos);
+            code.restart(pos);
             continue;
         }
         let boundary = |n: usize| {
@@ -442,7 +452,13 @@ fn end_of<'a>(
             .as_bytes()
             .get(1)
             .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'/' || *b == b'!');
-        pos = match starts_tag.then(|| tag_end(line, at)).flatten() {
+        let mut tag_end = || {
+            ends.get_or_insert_with(|| tag_ends(line.as_bytes()))
+                .get(at + 1)
+                .copied()
+                .flatten()
+        };
+        pos = match starts_tag.then(&mut tag_end).flatten() {
             Some(end) => end,
             None => at + 1,
         };
@@ -450,54 +466,93 @@ fn end_of<'a>(
     None
 }
 
-/// Byte ranges of the code spans on `line`, in order: a backtick run and the next run of the
-/// same length. shortcut: a span that closes on a later line is not found; upgrade if documents need it.
-fn code_spans(line: &str) -> Vec<Range<usize>> {
-    let bytes = line.as_bytes();
-    // The backtick runs as (start, length), in order.
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    let mut at = 0;
-    while let Some(found) = bytes
-        .get(at..)
-        .and_then(|b| b.iter().position(|&c| c == b'`'))
-    {
-        let start = at + found;
-        let len = bytes
-            .get(start..)
-            .map_or(0, |b| b.iter().take_while(|&&c| c == b'`').count());
-        runs.push((start, len));
-        at = start + len;
-    }
-    // Each run's next run of the same length, found from the end of the line.
-    let mut next_same: Vec<Option<usize>> = vec![None; runs.len()];
-    let mut last: HashMap<usize, usize> = HashMap::new();
-    for (k, &(_, len)) in runs.iter().enumerate().rev() {
-        if let Some(slot) = next_same.get_mut(k) {
-            *slot = last.insert(len, k);
+/// The code spans of a line, found left to right as later bytes are asked about: a backtick run
+/// and the next run of the same length. Each run is read about once, so a line of many comments
+/// stays linear. shortcut: a span that closes on a later line is not found; upgrade if documents
+/// need it.
+struct CodeSpans<'a> {
+    bytes: &'a [u8],
+    /// The backtick runs as (start, length), in order.
+    runs: Vec<(usize, usize)>,
+    /// Each run's next run of the same length.
+    next_same: Vec<Option<usize>>,
+    /// The next run to read.
+    next: usize,
+    /// The last span read.
+    span: Option<Range<usize>>,
+}
+
+impl<'a> CodeSpans<'a> {
+    fn new(line: &'a str) -> Self {
+        let bytes = line.as_bytes();
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut at = 0;
+        while let Some(found) = bytes
+            .get(at..)
+            .and_then(|b| b.iter().position(|&c| c == b'`'))
+        {
+            let start = at + found;
+            let len = bytes
+                .get(start..)
+                .map_or(0, |b| b.iter().take_while(|&&c| c == b'`').count());
+            runs.push((start, len));
+            at = start + len;
         }
-    }
-    let mut spans = Vec::new();
-    let mut k = 0;
-    while let Some(&(start, _)) = runs.get(k) {
-        // An escaped backtick cannot open a span, though it can close one.
-        if escaped(bytes, start) {
-            k += 1;
-            continue;
-        }
-        let closer = next_same
-            .get(k)
-            .copied()
-            .flatten()
-            .and_then(|j| runs.get(j).map(|&(s, n)| (j, s + n)));
-        match closer {
-            Some((j, end)) => {
-                spans.push(start..end);
-                k = j + 1;
+        // Found from the end of the line.
+        let mut next_same: Vec<Option<usize>> = vec![None; runs.len()];
+        let mut last: HashMap<usize, usize> = HashMap::new();
+        for (k, &(_, len)) in runs.iter().enumerate().rev() {
+            if let Some(slot) = next_same.get_mut(k) {
+                *slot = last.insert(len, k);
             }
-            None => k += 1,
+        }
+        CodeSpans {
+            bytes,
+            runs,
+            next_same,
+            next: 0,
+            span: None,
         }
     }
-    spans
+
+    /// Forgets the spans before byte `from`, as finding them afresh from there would. Callers
+    /// restart right after a `-->`, so no run or escaping backslash crosses `from`.
+    fn restart(&mut self, from: usize) {
+        self.next = self.runs.partition_point(|&(start, _)| start < from);
+        self.span = None;
+    }
+
+    /// Whether byte `at` lies in a span; `at` only grows between restarts.
+    fn contains(&mut self, at: usize) -> bool {
+        loop {
+            if let Some(span) = &self.span {
+                if span.end > at {
+                    return span.start <= at;
+                }
+            }
+            let Some(&(start, _)) = self.runs.get(self.next) else {
+                return false;
+            };
+            // An escaped backtick cannot open a span, though it can close one.
+            if escaped(self.bytes, start) {
+                self.next += 1;
+                continue;
+            }
+            let closer = self
+                .next_same
+                .get(self.next)
+                .copied()
+                .flatten()
+                .and_then(|j| self.runs.get(j).map(|&(s, n)| (j, s + n)));
+            match closer {
+                Some((j, end)) => {
+                    self.span = Some(start..end);
+                    self.next = j + 1;
+                }
+                None => self.next += 1,
+            }
+        }
+    }
 }
 
 /// Whether the byte at `at` follows an odd number of backslashes (so it is escaped).
@@ -505,28 +560,6 @@ fn escaped(bytes: &[u8], at: usize) -> bool {
     bytes
         .get(..at)
         .is_some_and(|before| before.iter().rev().take_while(|&&c| c == b'\\').count() % 2 == 1)
-}
-
-/// `code_spans` of `line` from byte `from` on, as byte ranges of `line`.
-fn code_from(line: &str, from: usize) -> Vec<Range<usize>> {
-    code_spans(line.get(from..).unwrap_or(""))
-        .into_iter()
-        .map(|span| span.start + from..span.end + from)
-        .collect()
-}
-
-/// Whether `at` lies in one of `code`'s spans, which are in order and do not overlap.
-fn in_code_span(code: &[Range<usize>], at: usize) -> bool {
-    code.binary_search_by(|span| {
-        if span.end <= at {
-            Ordering::Less
-        } else if span.start > at {
-            Ordering::Greater
-        } else {
-            Ordering::Equal
-        }
-    })
-    .is_ok()
 }
 
 /// The byte after the `>` that closes the tag starting at `at`, skipping `>` inside quotes.
@@ -549,6 +582,34 @@ fn closing_gt(bytes: &[u8], quote: &mut Option<u8>) -> Option<usize> {
         }
     }
     None
+}
+
+/// For each byte position of `bytes` (and its end), what `tag_end` gives for a tag starting
+/// just before it: the byte after the first `>` outside quotes from there on. Built from the end
+/// in one pass, so a line of many unterminated tags is not scanned once per tag.
+fn tag_ends(bytes: &[u8]) -> Vec<Option<usize>> {
+    let mut ends: Vec<Option<usize>> = vec![None; bytes.len() + 1];
+    // The next `"` and `'` after the current position.
+    let (mut double, mut single) = (None, None);
+    for (p, &b) in bytes.iter().enumerate().rev() {
+        let end = match b {
+            b'>' => Some(p + 1),
+            b'"' | b'\'' => {
+                let close: Option<usize> = if b == b'"' { double } else { single };
+                close.and_then(|c| ends.get(c + 1).copied().flatten())
+            }
+            _ => ends.get(p + 1).copied().flatten(),
+        };
+        if let Some(slot) = ends.get_mut(p) {
+            *slot = end;
+        }
+        match b {
+            b'"' => double = Some(p),
+            b'\'' => single = Some(p),
+            _ => {}
+        }
+    }
+    ends
 }
 
 /// Lines an opening tag reads at most when it is split over several lines.
@@ -884,6 +945,48 @@ mod tests {
     fn a_tag_like_code_span_does_not_stop_the_comment_scan() {
         let text = "`<a` <!--\n<div markdown=\"1\">\n-->\n# Outside\n";
         assert_eq!(apply(text), text);
+    }
+
+    #[test]
+    fn long_lines_of_tags_or_comments_render_in_linear_time() {
+        // Each expected value is what main gave before the scans were made linear (checked
+        // there at 3 and 20 000 repeats); each took over a second there at 20 000.
+        let n = 50_000;
+        let cases = [
+            (
+                format!("<div markdown=\"1\">\n{}\n</div>\n", "<a ".repeat(n)),
+                format!("<div>\n<p>{}</p>\n</div>\n", "&lt;a ".repeat(n).trim_end()),
+            ),
+            (
+                format!("<div markdown=\"1\">\n{}\n</div>\n", "<a \"".repeat(n)),
+                format!("<div>\n<p>{}</p>\n</div>\n", "&lt;a \"".repeat(n)),
+            ),
+            (
+                format!("<div markdown=\"1\">\n{}\n</div>\n", "<!---->`".repeat(n)),
+                format!("<div>\n{}\n</div>\n", "<!---->`".repeat(n)),
+            ),
+            (
+                format!(
+                    "{}\n\n<div markdown=\"1\">\nx\n</div>\n-->\n",
+                    "<!---->`".repeat(n)
+                ),
+                format!(
+                    "{}\n<div>\n<p>x</p>\n</div>\n<p>--&gt;</p>\n",
+                    "<!---->`".repeat(n)
+                ),
+            ),
+            (
+                format!("<div markdown=\"1\">\n{}\n</div>\n", "<!--".repeat(n)),
+                format!("<div>\n{}\n\n\n</div>\n\n", "<!--".repeat(n)),
+            ),
+        ];
+        for (text, want) in cases {
+            let start = std::time::Instant::now();
+            let body = render_markdown(&text);
+            let took = start.elapsed();
+            assert!(body == want, "{:?}", body.get(..200));
+            assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        }
     }
 
     #[test]
