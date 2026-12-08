@@ -106,6 +106,16 @@ const OPEN_LIST: &str = "<!--md_in_html:list--!>";
 const OPEN_BLOCK: &str = "<!--md_in_html:block--!>";
 const CLOSE: &str = "<!--md_in_html:end--!>";
 
+/// Comments around a raw element pulldown-cmark would not read as an HTML block: the first opens
+/// a comment block, which the second ends. `merge_lists` removes them.
+const RAW_OPEN: &str = "<!--md_in_html:raw--!>";
+const RAW_CLOSE: &str = "<!--md_in_html:raw-->";
+
+/// Python-Markdown's block-level tags that CommonMark does not list as HTML block starts.
+const NOT_COMMONMARK_TAGS: &[&str] = &[
+    "canvas", "group", "hgroup", "map", "math", "noscript", "object", "output", "progress", "video",
+];
+
 /// Python-Markdown's list processor adds the items of a list straight inside a block-mode
 /// `<ul>`/`<ol>` to that element, with no list of their own, and their text is never put in
 /// a `<p>` because blank lines separate them. pulldown-cmark nests a new list there, so its
@@ -133,8 +143,14 @@ pub(super) fn merge_lists(events: Vec<Event<'_>>) -> Vec<Event<'_>> {
             }
         }
         match event {
-            Event::Html(text) if text.contains(BREAK) => {
-                let rest = text.replace(BREAK, "");
+            Event::Html(text)
+                if [BREAK, RAW_OPEN, RAW_CLOSE]
+                    .iter()
+                    .any(|m| text.contains(m)) =>
+            {
+                let rest = [BREAK, RAW_OPEN, RAW_CLOSE]
+                    .iter()
+                    .fold(text.to_string(), |t, m| t.replace(m, ""));
                 if !rest.trim().is_empty() {
                     out.push(Event::Html(rest.into()));
                 }
@@ -236,6 +252,11 @@ impl ItemCode {
     }
 }
 
+/// Bytes of text after end tags read again per line at most, as each split scans the rest of the
+/// line again, which keeps a long line of many raw blocks linear.
+/// shortcut: past it, later raw blocks on the line stay in the last one; upgrade if documents need it.
+const MAX_CARRY_BYTES: usize = 64 * 1024;
+
 /// Rewrites `lines`; `list` says they are the content of a block-mode `<ul>`/`<ol>`.
 fn rewrite<'r>(
     lines: &[&str],
@@ -252,9 +273,24 @@ fn rewrite<'r>(
     let may_close = |index: usize| last_close.is_some_and(|c| c > index);
     // Inside an HTML comment that began on an earlier line, no tag is read.
     let mut in_comment = false;
+    // Text after a raw block's end tag, read next as a line of its own (its index stays `i - 1`).
+    let mut carry: Option<String> = None;
+    // Bytes the current line may still carry.
+    let mut budget = MAX_CARRY_BYTES;
     let mut i = 0;
-    while let Some(&line) = lines.get(i) {
-        i += 1;
+    loop {
+        let carried = carry.take();
+        let line = match carried.as_deref() {
+            Some(text) => text,
+            None => match lines.get(i) {
+                Some(&line) => {
+                    i += 1;
+                    budget = MAX_CARRY_BYTES;
+                    line
+                }
+                None => break,
+            },
+        };
         let joined = split_open_tag(line, lines.get(i..).unwrap_or(&[]));
         let (tag_line, extra) = joined
             .as_ref()
@@ -368,23 +404,70 @@ fn rewrite<'r>(
             // is read here; upgrade if documents use it.
             let start = i - 1;
             i += extra;
-            let (_, end, used) = element(first, lines.get(i..).unwrap_or(&[]), &tag, |n| {
-                may_close(i - 1 + n)
-            });
+            let (end, used) = match tag.as_str() {
+                "hr" => (Some((String::new(), first.to_string())), 1),
+                _ => {
+                    let (_, end, used) = element(first, lines.get(i..).unwrap_or(&[]), &tag, |n| {
+                        may_close(i - 1 + n)
+                    });
+                    (end, used)
+                }
+            };
             i += used - 1;
-            for raw_line in lines.get(start..i).unwrap_or(&[]) {
-                out.push_str(raw_line);
+            let closed = end.is_some();
+            let after = end.map(|(_, after)| after).unwrap_or_default();
+            let tail = !after.trim().is_empty() && after.len() <= budget;
+            // `line` may be carried text, so it is written in place of `lines[start]`.
+            let raw_lines: Vec<&str> = std::iter::once(line)
+                .chain(lines.get(start + 1..i).unwrap_or(&[]).iter().copied())
+                .collect();
+            // pulldown-cmark starts no HTML block at a tag CommonMark does not list, and ends one
+            // at a blank line, so the element goes in comment markers, which make one up to the
+            // end tag. A `-->` inside would end it early: such an element is left as it is, and
+            // so is one with a fence, which Python-Markdown reads before raw HTML.
+            // shortcut: an element with a comment or a fence inside stays as pulldown-cmark
+            // reads it; upgrade if documents need it.
+            let blank = raw_lines.iter().any(|l| l.trim().is_empty())
+                && !raw_lines.iter().any(|l| opens_fence(l).is_some());
+            let wrap = closed
+                && (blank || NOT_COMMONMARK_TAGS.contains(&tag.as_str()))
+                && !raw_lines.iter().any(|l| l.contains("-->"));
+            for (n, raw_line) in raw_lines.iter().enumerate() {
+                // The end tag's line stops at the end tag when text follows it.
+                let raw_line = match tail && start + n + 1 == i {
+                    true => raw_line.strip_suffix(after.as_str()).unwrap_or(raw_line),
+                    false => raw_line,
+                };
+                if wrap && n == 0 {
+                    // After the indent, so the line stays in the block it is indented into.
+                    let text = raw_line.trim_start_matches(' ');
+                    out.push_str(raw_line.get(..raw_line.len() - text.len()).unwrap_or(""));
+                    out.push_str(RAW_OPEN);
+                    out.push_str(text);
+                } else {
+                    out.push_str(raw_line);
+                }
+                if wrap && start + n + 1 == i {
+                    out.push_str(RAW_CLOSE);
+                }
                 out.push('\n');
             }
-            if let Some((_, after)) = end {
-                in_comment = opens_comment(&after, may_close(i - 1));
-                // Python-Markdown ends the raw block at its end tag, so the next line is
-                // Markdown; pulldown-cmark's HTML block would run on to a blank line.
-                // shortcut: text after the end tag on its line stays in the block, where Python
-                // starts a new block with it; upgrade if documents need it.
-                if after.trim().is_empty() && lines.get(i).is_some_and(|l| !l.trim().is_empty()) {
-                    out.push('\n');
-                }
+            // Python-Markdown ends the raw block at its end tag, so the next line is Markdown,
+            // and text after the end tag on its line starts a new block; pulldown-cmark's HTML
+            // block would run on to a blank line.
+            if tail {
+                out.push('\n');
+                budget -= after.len();
+                carry = Some(after);
+                continue;
+            }
+            // Text left after the end tag may open a comment that runs on.
+            in_comment = opens_comment(&after, may_close(i - 1));
+            if closed
+                && after.trim().is_empty()
+                && lines.get(i).is_some_and(|l| !l.trim().is_empty())
+            {
+                out.push('\n');
             }
             continue;
         }
@@ -477,12 +560,30 @@ const RAW_TAGS: &[&str] = &[
 /// A block-level tag (Python-Markdown's `block_level_elements` that have content) opening at
 /// the start of `line`: its lower-case name and the text after `>`.
 fn plain_block(line: &str) -> Option<(String, &str)> {
+    if let Some(after) = empty_block(line) {
+        return Some(("hr".to_string(), after));
+    }
     let caps = OPEN.as_ref()?.captures(line)?;
     let tag = caps.get(1)?.as_str().to_ascii_lowercase();
     let known = [BLOCK_TAGS, SPAN_TAGS, HEADING_TAGS, RAW_TAGS]
         .iter()
         .any(|tags| tags.contains(&tag.as_str()));
     known.then(|| (tag, caps.get(3).map_or("", |m| m.as_str())))
+}
+
+/// Python-Markdown's one empty block tag, `<hr>` (or `<hr/>`), at the start of `line`: the text
+/// after it. It has no end tag, so the raw block ends with it.
+fn empty_block(line: &str) -> Option<&str> {
+    let at = line.find('<').filter(|&at| at <= 3)?;
+    let bytes = line.as_bytes();
+    let named = bytes.get(..at)?.iter().all(|&b| b == b' ')
+        && bytes
+            .get(at + 1..at + 3)
+            .is_some_and(|n| n.eq_ignore_ascii_case(b"hr"))
+        && bytes
+            .get(at + 3)
+            .is_some_and(|&b| b.is_ascii_whitespace() || b == b'/' || b == b'>');
+    named.then(|| tag_end(line, at).and_then(|end| line.get(end..)))?
 }
 
 /// A tag opening with a `markdown` attribute: its name, the other attributes, the text after
@@ -1080,6 +1181,173 @@ mod tests {
     }
 
     #[test]
+    fn text_after_a_raw_block_end_tag_on_its_line_starts_a_block_like_python() {
+        // Expected values are py-md-view's render_markdown output (Python-Markdown 3.11),
+        // whitespace between tags squeezed.
+        let code = r#"<div class="codehilite"><pre><span></span><code> tail
+</code></pre></div>"#;
+        let cases = [
+            ("<div>x</div> tail\n", "<div>x</div><p>tail</p>".to_string()),
+            ("<div>x</div><p>y</p>\n", "<div>x</div><p>y</p>".into()),
+            (
+                "<div>x</div> tail\nnext\n",
+                "<div>x</div><p>tail\nnext</p>".into(),
+            ),
+            (
+                "<div>\nx\n</div> tail\n",
+                "<div>\nx\n</div><p>tail</p>".into(),
+            ),
+            ("<div>x</div> *t*\n", "<div>x</div><p><em>t</em></p>".into()),
+            ("<div>x</div>     tail\n", format!("<div>x</div>{code}")),
+            (
+                "<div>x</div><p>y</p>\n- a\n",
+                "<div>x</div><p>y</p><ul><li>a</li></ul>".into(),
+            ),
+            (
+                "<div>x</div> tail\n- a\n",
+                "<div>x</div><p>tail\n- a</p>".into(),
+            ),
+            (
+                "<div>x</div> - a\n",
+                "<div>x</div><ul><li>a</li></ul>".into(),
+            ),
+            (
+                "<div>x</div><div>\ny\n</div>\n- a\n",
+                "<div>x</div><div>\ny\n</div><ul><li>a</li></ul>".into(),
+            ),
+            (
+                "para\n<div>x</div> tail\n",
+                "<p>para</p><div>x</div><p>tail</p>".into(),
+            ),
+            (
+                "<div>x</div> <span>s</span>\n",
+                "<div>x</div><p><span>s</span></p>".into(),
+            ),
+        ];
+        for (md, want) in cases {
+            assert_eq!(squeezed(md), want, "{md}");
+        }
+    }
+
+    #[test]
+    fn an_hr_tag_is_a_raw_block_that_ends_with_it_like_python() {
+        // Expected values are py-md-view's render_markdown output (Python-Markdown 3.11),
+        // whitespace between tags squeezed.
+        let h = r##"<h1 id="h">h<a class="headerlink" href="#h" title="Permanent link"></a></h1>"##;
+        let cases = [
+            ("<hr>\n- a\n", "<hr><ul><li>a</li></ul>".to_string()),
+            ("<hr>\npara\n", "<hr><p>para</p>".into()),
+            ("<hr />\npara\n", "<hr /><p>para</p>".into()),
+            ("<hr/>\n# h\n", format!("<hr/>{h}")),
+            ("<hr>\n#h\n", format!("<hr>{h}")),
+            ("<hr> tail\n", "<hr><p>tail</p>".into()),
+            ("para\n<hr>\nmore\n", "<p>para</p><hr><p>more</p>".into()),
+            (
+                "<hr class=\"x\">\n*a*\n",
+                "<hr class=\"x\"><p><em>a</em></p>".into(),
+            ),
+            ("<HR>\npara\n", "<HR><p>para</p>".into()),
+            (
+                "<hr title=\"a>b\">\npara\n",
+                "<hr title=\"a>b\"><p>para</p>".into(),
+            ),
+            ("<hr><p>y</p>\npara\n", "<hr><p>y</p><p>para</p>".into()),
+            ("<hr>", "<hr>".into()),
+        ];
+        for (md, want) in cases {
+            assert_eq!(squeezed(md), want, "{md}");
+        }
+    }
+
+    #[test]
+    fn a_block_tag_commonmark_does_not_list_stays_raw_like_python() {
+        // Expected values are py-md-view's render_markdown output (Python-Markdown 3.11),
+        // whitespace between tags squeezed.
+        let cases = [
+            ("<video>x</video>\n", "<video>x</video>"),
+            (
+                "<video src=\"a.mp4\"></video>\n",
+                "<video src=\"a.mp4\"></video>",
+            ),
+            (
+                "<video>x</video>\n- a\n",
+                "<video>x</video><ul><li>a</li></ul>",
+            ),
+            ("<canvas>x</canvas>\n", "<canvas>x</canvas>"),
+            ("<math>x</math>\n", "<math>x</math>"),
+            ("<hgroup>x</hgroup>\n", "<hgroup>x</hgroup>"),
+            ("<noscript>*x*</noscript>\n", "<noscript>*x*</noscript>"),
+            ("<object>x</object>\n", "<object>x</object>"),
+            ("<progress>x</progress>\n", "<progress>x</progress>"),
+            ("<output>x</output>\n", "<output>x</output>"),
+            ("<map>x</map>\n", "<map>x</map>"),
+            ("<group>x</group>\n", "<group>x</group>"),
+            ("para\n<video>x</video>\n", "<p>para</p><video>x</video>"),
+            ("<video>x</video> tail\n", "<video>x</video><p>tail</p>"),
+            ("<video>x\n\ny</video>\n", "<video>x\n\ny</video>"),
+            (
+                "<video>x</video><video>y</video>\n",
+                "<video>x</video><video>y</video>",
+            ),
+            // Already raw: an opening tag alone on its line.
+            ("<video>\n*x*\n</video>\n", "<video>\n*x*\n</video>"),
+        ];
+        for (md, want) in cases {
+            assert_eq!(squeezed(md), want, "{md}");
+        }
+    }
+
+    #[test]
+    fn a_raw_block_stays_raw_across_its_blank_lines_like_python() {
+        // Expected values are py-md-view's render_markdown output (Python-Markdown 3.11).
+        let render = super::super::render_markdown;
+        let cases = [
+            (
+                "<details>\n<summary>S</summary>\n\n*x*\n\n</details>\n",
+                "<details>\n<summary>S</summary>\n\n*x*\n\n</details>",
+            ),
+            (
+                "<details>\n<summary>S</summary>\n\n- a\n- b\n\n</details>\npara\n",
+                "<details>\n<summary>S</summary>\n\n- a\n- b\n\n</details>\n<p>para</p>",
+            ),
+            (
+                "<details>\n<summary>S</summary>\n\n# h\n\n</details>\n",
+                "<details>\n<summary>S</summary>\n\n# h\n\n</details>",
+            ),
+            (
+                "<details>\n\n#h\n\n</details>\n",
+                "<details>\n\n#h\n\n</details>",
+            ),
+            (
+                "<details>\n<summary>S</summary>\n\n    code\n\n</details>\n",
+                "<details>\n<summary>S</summary>\n\n    code\n\n</details>",
+            ),
+            ("<div>\na\n\n*b*\n</div>\n", "<div>\na\n\n*b*\n</div>"),
+            (
+                "<table>\n<tr><td>a</td></tr>\n\n<tr><td>b</td></tr>\n</table>\n",
+                "<table>\n<tr><td>a</td></tr>\n\n<tr><td>b</td></tr>\n</table>",
+            ),
+            ("<p>a\n\nb</p>\n", "<p>a\n\nb</p>"),
+            (
+                "<div>\na\n\n<div>b</div>\n</div>\n- x\n",
+                "<div>\na\n\n<div>b</div>\n</div>\n<ul>\n<li>x</li>\n</ul>",
+            ),
+        ];
+        for (md, want) in cases {
+            assert_eq!(render(md).trim_end(), want, "{md}");
+        }
+    }
+
+    #[test]
+    fn a_comment_opened_after_an_end_tag_past_the_carry_budget_hides_later_tags() {
+        // Past `MAX_CARRY_BYTES` the text after the end tag stays on its line, and a comment
+        // it opens still covers the next lines, as before the text was carried.
+        let filler = "a".repeat(super::MAX_CARRY_BYTES + 1);
+        let text = format!("<div>x</div> {filler} <!--\n<div markdown=\"1\">\n*y*\n</div>\n-->\n");
+        assert!(apply(&text).contains("<div markdown=\"1\">"));
+    }
+
+    #[test]
     fn an_unclosed_markdown_zero_element_runs_to_the_end() {
         let out = apply("<div markdown=\"0\">\n**x**\n\nno close\n");
         assert_eq!(out, "<div markdown=\"0\">\n**x**\n<!---->\nno close\n");
@@ -1409,6 +1677,11 @@ mod tests {
             (
                 format!("<div markdown=\"1\">\n{}\n</div>\n", "<!--".repeat(n)),
                 format!("<div>\n{}\n\n\n</div>\n\n", "<!--".repeat(n)),
+            ),
+            // Past `MAX_CARRY_BYTES`, the raw blocks after the first stay in it.
+            (
+                format!("{}\n", "<div><b>x</b></div>".repeat(n)),
+                format!("{}\n", "<div><b>x</b></div>".repeat(n)),
             ),
         ];
         for (text, want) in cases {
