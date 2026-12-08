@@ -112,6 +112,11 @@ pub fn launch(
         return Launch::Window(owner);
     }
     loop {
+        // Only the lock holder serves hand-offs, and the OS frees the lock when it dies: holding
+        // it means any record is a crashed owner's, whose port could cost the whole timeout.
+        if matches!(owner, Some(Owner::Locked(_))) {
+            return Launch::Window(owner);
+        }
         if hand_off(dir, paths, HAND_OFF_TIMEOUT) {
             // The owner drops a path that vanished before it looked: say so here.
             for p in paths.iter().filter(|p| !p.exists()) {
@@ -492,6 +497,27 @@ mod tests {
         let mut paths = docs.clone();
         let launched = launch(dir.path(), &mut paths, false, &mut |_| {});
         assert!(matches!(launched, Launch::Window(Some(Owner::Locked(_)))));
+    }
+
+    #[test]
+    fn a_dead_owners_record_does_not_delay_the_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = vec![doc(dir.path(), "a.md")];
+        // The dead owner's port is taken again by something that never answers: a hand-off
+        // would wait out its whole timeout.
+        let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let record = json!({ "port": port, "token": "t", "pid": u32::MAX }).to_string();
+        fs::write(instance_file(dir.path()), record).unwrap();
+        let start = Instant::now();
+        let mut paths = docs.clone();
+        let launched = launch(dir.path(), &mut paths, false, &mut |_| {});
+        assert!(matches!(launched, Launch::Window(Some(Owner::Locked(_)))));
+        assert!(
+            start.elapsed() < HAND_OFF_TIMEOUT / 2,
+            "{:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
