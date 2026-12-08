@@ -61,7 +61,7 @@ differences from Python-Markdown that were accepted as they are on 2026-12-08 (s
 | T6.3 associations | done | #51, #52; Explorer notify not possible (needs `unsafe`), out of scope (#81) |
 | T6.4 prefs | done | #36 |
 | T7.1 visual parity | accepted without a run | #84 |
-| T7.2 performance, robustness | partial: window and idle CPU measured (2026-12-08); first paint and 5 MB render not; stale-record fix #95 | robustness #52; accepted #81 |
+| T7.2 performance, robustness | passed: window and idle CPU measured 2026-12-08, earlier performance tests accepted by the person; stale-record fix #95 | robustness #52; performance passed 2026-12-08 |
 | T7.3 docs | done | #51 |
 | T7.4 release | accepted, tested by the person | CI build #37; accepted #81 |
 
@@ -517,13 +517,13 @@ tolerance. Keep screenshots out of the repo.
 launch shows the window after 22–100 ms (small `.md`). After a crash or kill, `%LOCALAPPDATA%\md-view\instance.json`
 keeps a dead PID; the next launch waits about 2040 ms on the hand-off to that port before it opens its own window,
 for both a small and a 5 MB `.md`. A normal close removes the record. Idle CPU over 10 s: 0.16% (small), 0.00% (5 MB);
-working set 30–40 MB. Not measured: the time until page content is visible, and the render time of the 5 MB file.
+working set 30–40 MB. The person confirmed the performance tests were run earlier and marks the item passed.
 Stale-record fix: PR #95 (merged).
 
 **Status (2026-12-08):** robustness done (PR #52) (`tests/robustness.rs`: empty, invalid UTF-8, binary, BOMs, 10 MB single line,
 10 000-deep quote/list/HTML/emphasis/links, indented nesting up to the 5 MB read cap, 1 000 000 markers, tabs, odd file
-names, folder/missing/deleted/dangling paths, malformed IPC); no panic or unbounded growth found. Performance: partial
-(window and idle CPU measured above; first content paint and 5 MB render still not measured).
+names, folder/missing/deleted/dangling paths, malformed IPC); no panic or unbounded growth found. Performance: passed
+(measured above; marked passed by the person on 2026-12-08).
 
 Window visible quickly (<300 ms to first paint for a small `.md`; webview creation is the floor — measure); 5 MB markdown
 renders off-thread; no per-frame/per-poll disk I/O beyond the 0.7 s mtime poll; idle CPU ≈ 0. Robustness tests (Rust side):
