@@ -84,8 +84,8 @@ fn show_dialog(text: &str, error: bool) {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
-    let parsed = match parse_args(args.into_iter().skip(1)) {
+    // `args_os`: `args` panics on a file name that is not Unicode.
+    let parsed = match parse_args(std::env::args_os().skip(1)) {
         Ok(p) => p,
         Err(e) => {
             report(&format!("error: {e}"), true);
