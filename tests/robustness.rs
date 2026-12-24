@@ -216,3 +216,16 @@ fn malformed_ipc_messages_are_refused() {
         );
     }
 }
+
+#[test]
+fn a_long_abbreviation_title_used_many_times_stays_bounded() {
+    // Each use repeats the title: 10 KB x 4,000 uses asked for 40 MB, and a 5 MB file for far
+    // more. The uses are in separate paragraphs and admonition titles: one budget for them all.
+    let uses = "AB\n\n!!! note \"AB\"\n    x\n\n".repeat(2000);
+    let body = render_markdown(&format!("{uses}*[AB]: {}\n", "t".repeat(10_000)));
+    assert!(body.len() < 10 << 20, "{} bytes", body.len());
+    assert!(body.contains("<abbr title=\"ttt"));
+    // Past the budget the words stay, unwrapped.
+    assert_eq!(body.matches("AB").count(), 4000);
+    assert!(body.contains("<p>AB</p>"));
+}

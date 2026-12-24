@@ -36,6 +36,13 @@ fn options() -> Options {
 
 pub fn render_markdown(text: &str) -> String {
     let options = options();
+    // Every pass below splits on '\n' alone; Python-Markdown also ends lines at "\r\n" and '\r'.
+    let text = if text.contains('\r') {
+        std::borrow::Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    let text = text.as_ref();
     let mut span_headings = Vec::new();
     let text = md_in_html::apply(text, &mut span_headings);
     let text = hash_headings(text.as_ref());

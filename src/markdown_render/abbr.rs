@@ -3,14 +3,23 @@
 use crate::html;
 use pulldown_cmark::{Event, Tag, TagEnd};
 use regex::Regex;
+use std::cell::Cell;
 use std::collections::HashMap;
+
+/// Bytes of `<abbr>` tags one document may add: each use repeats the title, so a small file
+/// with a long title could otherwise ask for gigabytes. Past it, words stay unwrapped.
+// shortcut: a fixed budget (py-md-view has none); raise it if real files hit it.
+const MAX_ABBR_BYTES: usize = 8 << 20;
 
 /// abbr.py: defined abbreviations, wrapped in `<abbr title>` wherever they stand as whole
 /// words in text (not in code, raw HTML or image alt text).
 #[derive(Default)]
 pub(super) struct Abbreviations {
+    /// Titles, escaped for the attribute.
     titles: HashMap<String, String>,
     re: Option<Regex>,
+    /// What is left of `MAX_ABBR_BYTES`, shared by the body and the admonition titles.
+    budget: Cell<usize>,
 }
 
 impl Abbreviations {
@@ -21,7 +30,9 @@ impl Abbreviations {
             if title == "\"\"" || title == "''" {
                 titles.remove(abbr);
             } else {
-                titles.insert(abbr.clone(), title.clone());
+                // ElementTree leaves `'` as is in attributes.
+                let title = html::escape(title).replace("&#x27;", "'");
+                titles.insert(abbr.clone(), title);
             }
         }
         let mut keys: Vec<&String> = titles.keys().collect();
@@ -35,7 +46,11 @@ impl Abbreviations {
         let re = (!keys.is_empty())
             .then(|| Regex::new(&format!(r"\b(?:{pattern})\b")).ok())
             .flatten();
-        Self { titles, re }
+        Self {
+            titles,
+            re,
+            budget: Cell::new(MAX_ABBR_BYTES),
+        }
     }
 
     pub(super) fn apply<'a>(&self, events: Vec<Event<'a>>) -> Vec<Event<'a>> {
@@ -73,11 +88,14 @@ impl Abbreviations {
             let Some(title) = self.titles.get(m.as_str()) else {
                 continue;
             };
+            let added = title.len() + "<abbr title=\"\"></abbr>".len();
+            let Some(left) = self.budget.get().checked_sub(added) else {
+                break;
+            };
+            self.budget.set(left);
             out.push(Event::Text(
                 text.get(last..m.start()).unwrap_or("").to_string().into(),
             ));
-            // ElementTree leaves `'` as is in attributes.
-            let title = html::escape(title).replace("&#x27;", "'");
             out.push(Event::InlineHtml(
                 format!("<abbr title=\"{title}\">").into(),
             ));

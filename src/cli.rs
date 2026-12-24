@@ -1,6 +1,7 @@
 //! Command-line argument parsing matching py-md-view (T6.1).
 
 use crate::config::STYLES;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -24,7 +25,7 @@ pub struct Args {
 pub fn parse_args<I, T>(iter: I) -> Result<Args, String>
 where
     I: IntoIterator<Item = T>,
-    T: Into<String>,
+    T: Into<OsString>,
 {
     let mut paths = Vec::new();
     let mut style = None;
@@ -45,16 +46,18 @@ where
     let mut args = iter.into_iter().peekable();
 
     while let Some(arg) = args.next() {
-        let s = arg.into();
+        let arg: OsString = arg.into();
+        // Options are ASCII, so a lossy copy can only turn a bad one into an error.
+        let s = arg.to_string_lossy();
         // `--opt=value` is the same as `--opt value`, as with argparse.
         let (name, inline) = match s.split_once('=') {
             Some((n, v)) if n.starts_with("--") => (n, Some(v.to_string())),
-            _ => (s.as_str(), None),
+            _ => (s.as_ref(), None),
         };
         let mut value = |opt: &str| {
             inline
                 .clone()
-                .or_else(|| args.next().map(Into::into))
+                .or_else(|| args.next().map(|v| v.into().to_string_lossy().into_owned()))
                 .ok_or_else(|| format!("{opt} requires an argument"))
         };
         match name {
@@ -120,13 +123,11 @@ where
             other if other.starts_with('-') => {
                 return Err(format!("unknown option: {other}"));
             }
-            other => {
-                paths.push(expand_user(
-                    other,
-                    &crate::config::home(),
-                    current_user().as_deref(),
-                ));
-            }
+            _ => paths.push(match arg.to_str() {
+                Some(path) => expand_user(path, &crate::config::home(), current_user().as_deref()),
+                // shortcut: `~` is not expanded in a non-Unicode name, do it if anyone needs it.
+                None => PathBuf::from(&arg),
+            }),
         }
     }
 
@@ -326,6 +327,18 @@ mod tests {
             parse_args(["a=b.md"]).unwrap().paths,
             vec![PathBuf::from("a=b.md")]
         );
+    }
+
+    #[test]
+    fn a_file_name_that_is_not_unicode_is_kept_unchanged() {
+        #[cfg(unix)]
+        let odd: OsString = std::os::unix::ffi::OsStringExt::from_vec(b"a\xff.md".to_vec());
+        #[cfg(windows)]
+        let odd: OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0x61, 0xd800]);
+        let args = parse_args([odd.clone(), "--dark".into()]).unwrap();
+        assert_eq!(args.paths, vec![PathBuf::from(&odd)]);
+        assert_eq!(args.style.as_deref(), Some("dark"));
+        assert!(parse_args(["--style".into(), odd]).is_err());
     }
 
     #[test]

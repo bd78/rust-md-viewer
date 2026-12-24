@@ -93,22 +93,46 @@ pub fn file_url(path: &Path) -> String {
 }
 
 /// The local path a `/file/…` request path names, decoded; `None` for any other path. Raw bytes
-/// are preserved, so non-UTF-8 file names round-trip unchanged.
+/// are preserved, so non-Unicode file names round-trip unchanged; bytes that cannot be a path
+/// here (NUL, malformed on Windows) give `None`.
 pub fn path_from_request(request_path: &str) -> Option<PathBuf> {
     let bytes = percent_decode_bytes(request_path.strip_prefix(FILE_PREFIX)?);
     if bytes.contains(&0) {
         return None;
     }
-    let text = String::from_utf8_lossy(&bytes);
-    Some(PathBuf::from(if cfg!(windows) {
-        text.replace('/', "\\")
-    } else if text.starts_with('/') {
-        // `file_url` keeps an absolute path's own "/": adding another would give "//tmp/…",
-        // which `is_under` (a string compare) never matches against the root.
-        text.into_owned()
-    } else {
-        format!("/{text}")
-    }))
+    native_path(bytes)
+}
+
+#[cfg(not(windows))]
+fn native_path(mut bytes: Vec<u8>) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+    // `file_url` keeps an absolute path's own "/": adding another would give "//tmp/…",
+    // which `is_under` (a string compare) never matches against the root.
+    if !bytes.starts_with(b"/") {
+        bytes.insert(0, b'/');
+    }
+    Some(std::ffi::OsString::from_vec(bytes).into())
+}
+
+/// Decodes what `file_url` writes: UTF-8, plus an unpaired surrogate as its three-byte form.
+/// Anything else is refused, overlong spellings of a separator or `.` included.
+#[cfg(windows)]
+fn native_path(bytes: Vec<u8>) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt as _;
+    let mut wide = Vec::with_capacity(bytes.len());
+    let mut rest = bytes.as_slice();
+    while let Some(chunk) = rest.utf8_chunks().next() {
+        wide.extend(chunk.valid().replace('/', "\\").encode_utf16());
+        rest = match rest.get(chunk.valid().len()..)? {
+            [] => break,
+            [0xED, hi @ 0xA0..=0xBF, lo @ 0x80..=0xBF, tail @ ..] => {
+                wide.push(0xD000 | u16::from(hi & 0x3F) << 6 | u16::from(lo & 0x3F));
+                tail
+            }
+            _ => return None,
+        };
+    }
+    Some(std::ffi::OsString::from_wide(&wide).into())
 }
 
 /// A link target from the page as a local path. The viewer script hands over `a.href`, which
@@ -511,6 +535,51 @@ mod tests {
         );
         assert_eq!(path_from_request("/page/1"), None);
         assert_eq!(path_from_request("/file/a%00b"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_urls_round_trip_names_that_are_not_unicode() {
+        use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+        // Unpaired surrogates (first, last, reversed pair) next to ordinary and paired characters.
+        let name = [
+            0xd800, 0x61, 0xe9, 0xdfff, 0xdbff, 0x5c, 0xd83d, 0xde00, 0xdc00,
+        ];
+        let path = Path::new(r"C:\docs").join(std::ffi::OsString::from_wide(&name));
+        let back = path_from_request(&file_url(&path)[ORIGIN.len()..]).unwrap();
+        assert!(back
+            .as_os_str()
+            .encode_wide()
+            .eq(path.as_os_str().encode_wide()));
+        // Not something `file_url` writes: stray, truncated and overlong ("/", ".") bytes.
+        for bad in [
+            "%FF",
+            "%ED%A0",
+            "%ED%A0x",
+            "%80",
+            "%C0%AF",
+            "%C0%AE%C0%AE",
+            "%F4%90%80%80",
+        ] {
+            assert_eq!(
+                path_from_request(&format!("/file/C:/a{bad}")),
+                None,
+                "{bad}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_urls_round_trip_names_that_are_not_unicode() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let path = Path::new("/docs").join(std::ffi::OsString::from_vec(
+            b"a\xff\xed\xa0\x80.png".to_vec(),
+        ));
+        assert_eq!(
+            path_from_request(&file_url(&path)[ORIGIN.len()..]).map(PathBuf::into_os_string),
+            Some(path.into_os_string())
+        );
     }
 
     #[test]
